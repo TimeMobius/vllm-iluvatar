@@ -40,6 +40,7 @@ Changes vs the NVIDIA reference:
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable
 
 import torch
@@ -54,6 +55,7 @@ from vllm.distributed.parallel_state import (
     model_parallel_is_initialized,
 )
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     ReplicatedLinear,
@@ -79,9 +81,44 @@ from vllm.v1.attention.backends.linear_attn import LinearAttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
 from vllm_iluvatar.models.rwkv7.configuration_rwkv7 import RWKV7Config
+from vllm_iluvatar.models.rwkv7.triton_ops import (
+    HAS_TRITON,
+    rwkv7_decode_fused_available,
+    rwkv7_decode_shift_mix6,
+    rwkv7_decode_shift_mix_k,
+    rwkv7_epilogue,
+    rwkv7_kk_pre,
+    rwkv7_mix6,
+    rwkv7_recurrent_prefill,
+    rwkv7_recurrent_t1,
+    rwkv7_recurrent_t1_cache,
+)
 
 LOG_DECAY_SCALE = -0.6065306597126334
 RWKV7_STATE_DTYPE = torch.float32
+logger = init_logger(__name__)
+
+
+def _env_flag(name: str, default: bool = True) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _tensor_version(tensor: torch.Tensor):
+    """Return ``tensor._version`` if it exists (inference tensors do not)."""
+    try:
+        return tensor._version
+    except RuntimeError:
+        return None
+
+
+def _shift_state_dtype(model_dtype: torch.dtype | None) -> torch.dtype:
+    """Shift states are previous activations: store them in model dtype."""
+    if model_dtype in (torch.bfloat16, torch.float16):
+        return model_dtype
+    return RWKV7_STATE_DTYPE
 
 
 def get_tp_world_size() -> int:
@@ -163,6 +200,33 @@ def token_shift_with_cache(
     if seq_len > 1:
         delta[1:] = hidden_states[:-1] - hidden_states[1:]
     return delta, hidden_states[-1]
+
+
+def token_shift_with_cache_varlen(
+    hidden_states: torch.Tensor,
+    cached_states: torch.Tensor,
+    query_start_loc: torch.Tensor,
+) -> torch.Tensor:
+    """Token shift for packed sequences without host synchronization.
+
+    ``cached_states`` has shape ``[num_seqs, hidden]`` (already zeroed for
+    requests without an initial state).  ``query_start_loc`` holds global token
+    offsets (length num_seqs + 1).  Every sequence's first token uses its cached
+    state; all other tokens use the preceding token within the same slice.
+    """
+    delta = torch.empty_like(hidden_states)
+    if hidden_states.shape[0] == 0:
+        return delta
+    if hidden_states.shape[0] > 1:
+        delta[1:] = hidden_states[:-1] - hidden_states[1:]
+    first = query_start_loc[:-1].to(dtype=torch.long)
+    cached = cached_states.to(hidden_states.dtype)
+    delta.index_copy_(
+        0,
+        first,
+        cached - hidden_states.index_select(0, first),
+    )
+    return delta
 
 
 class RWKV7LoRA(nn.Module):
@@ -306,6 +370,20 @@ class RWKV7FeedForward(nn.Module):
         mixed = hidden_states + delta * self.x_k
         return self._apply_ffn(mixed)
 
+    def forward_decode_cache_fused(
+        self,
+        hidden_states: torch.Tensor,
+        shift_cache: torch.Tensor,
+        slot_ids: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Decode FFN with fused shift + addcmul + shift-cache update."""
+        mixed = rwkv7_decode_shift_mix_k(
+            shift_cache, slot_ids, hidden_states, self.x_k
+        )
+        if mixed is None:
+            return None
+        return self._apply_ffn(mixed)
+
 
 class RWKV7Attention(nn.Module):
     def __init__(
@@ -424,6 +502,11 @@ class RWKV7Attention(nn.Module):
         x_v = self.x_v.squeeze(0).squeeze(0)
         x_a = self.x_a.squeeze(0).squeeze(0)
         x_g = self.x_g.squeeze(0).squeeze(0)
+        fused = rwkv7_mix6(
+            hidden_states, delta, x_r, x_w, x_k, x_v, x_a, x_g
+        )
+        if fused is not None:
+            return fused
         return (
             hidden_states + delta * x_r,
             hidden_states + delta * x_w,
@@ -449,6 +532,27 @@ class RWKV7Attention(nn.Module):
         torch.Tensor,
     ]:
         xr, xw, xk, xv, xa, xg = self._mix_inputs(hidden_states, delta)
+        return self._project_mixed(xr, xw, xk, xv, xa, xg, v_first)
+
+    def _project_mixed(
+        self,
+        xr: torch.Tensor,
+        xw: torch.Tensor,
+        xk: torch.Tensor,
+        xv: torch.Tensor,
+        xa: torch.Tensor,
+        xg: torch.Tensor,
+        v_first: torch.Tensor | None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
         r, _ = self.r_proj(xr)
         w = LOG_DECAY_SCALE * self.w_lora(xw).sigmoid()
         k, _ = self.k_proj(xk)
@@ -463,20 +567,27 @@ class RWKV7Attention(nn.Module):
         a = self.a_lora(xa).sigmoid()
         g = self.g_lora(xg)
 
-        r = r.view(-1, self.local_num_heads, self.head_dim).float()
-        w = w.view(-1, self.local_num_heads, self.head_dim).float()
-        k = k.view(-1, self.local_num_heads, self.head_dim).float()
-        a = a.view(-1, self.local_num_heads, self.head_dim).float()
-        v = v.view(-1, self.local_num_heads, self.head_v_dim).float()
+        r = r.view(-1, self.local_num_heads, self.head_dim)
+        w = w.view(-1, self.local_num_heads, self.head_dim)
+        k = k.view(-1, self.local_num_heads, self.head_dim)
+        a = a.view(-1, self.local_num_heads, self.head_dim)
+        v = v.view(-1, self.local_num_heads, self.head_v_dim)
 
         k_k = self.k_k[self.key_start : self.key_end].view(
             self.local_num_heads, self.head_dim
-        ).float()
+        )
         k_a = self.k_a[self.key_start : self.key_end].view(
             self.local_num_heads, self.head_dim
-        ).float()
-        kk = F.normalize(k * k_k, dim=-1, p=2.0)
-        k = k * (1 + (a - 1) * k_a)
+        )
+        fused = rwkv7_kk_pre(k, k_k, a, k_a)
+        if fused is not None:
+            # kk_pre produces FP32 k/kk and casts the bf16/fp16 inputs inside
+            # the Triton kernel, avoiding separate cast kernels.
+            k, kk = fused
+        else:
+            k_f = k.float()
+            kk = F.normalize(k_f * k_k.float(), dim=-1, p=2.0)
+            k = k_f * (1 + (a.float() - 1) * k_a.float())
         return r, w, k, v, kk, a, g, v_first_out
 
     def _recurrent_sequence(
@@ -519,6 +630,33 @@ class RWKV7Attention(nn.Module):
         out = (state * r.unsqueeze(-1)).sum(dim=-2)
         return out, state
 
+    def _local_epilogue_params(self):
+        """Cached FP32 (r_k, g_norm.weight, g_norm.bias) slices for this rank."""
+        r_k_src = self.r_k[
+            self.tp_rank * self.local_num_heads : (self.tp_rank + 1)
+            * self.local_num_heads
+        ]
+        weight_src = self.g_norm.weight[self.value_start : self.value_end]
+        bias_src = self.g_norm.bias[self.value_start : self.value_end]
+        key = (
+            r_k_src.data_ptr(),
+            r_k_src._version,
+            weight_src.data_ptr(),
+            weight_src._version,
+            bias_src.data_ptr(),
+            bias_src._version,
+        )
+        cached = getattr(self, "_epilogue_consts", None)
+        if cached is None or cached[0] != key:
+            cached = (
+                key,
+                r_k_src.float().contiguous(),
+                weight_src.float().contiguous(),
+                bias_src.float().contiguous(),
+            )
+            self._epilogue_consts = cached
+        return cached[1], cached[2], cached[3]
+
     def _finalize(
         self,
         recurrent_output: torch.Tensor,
@@ -528,17 +666,38 @@ class RWKV7Attention(nn.Module):
         g: torch.Tensor,
         hidden_dtype: torch.dtype,
     ) -> torch.Tensor:
-        output = recurrent_output.reshape(-1, self.local_value_dim)
-        output = self.g_norm(output)
-        r_k = self.r_k[
-            self.tp_rank * self.local_num_heads : (self.tp_rank + 1)
-            * self.local_num_heads
-        ].float()
-        correction = (
-            (r * k * r_k.unsqueeze(0)).sum(dim=-1, keepdim=True) * v
-        ).reshape(-1, self.local_value_dim)
-        output = (output + correction) * g.float()
-        output = output.to(hidden_dtype)
+        r_k, norm_weight, norm_bias = self._local_epilogue_params()
+        fused = rwkv7_epilogue(
+            recurrent_output,
+            r,
+            k,
+            v,
+            r_k,
+            norm_weight,
+            norm_bias,
+            g,
+            self.g_norm.eps,
+            hidden_dtype,
+        )
+        if fused is not None:
+            output = fused
+        else:
+            r_f = r.float()
+            k_f = k.float()
+            v_f = v.float()
+            output = recurrent_output.reshape(-1, self.local_value_dim)
+            output = F.group_norm(
+                output.unsqueeze(-1),
+                num_groups=self.g_norm.local_num_heads,
+                weight=norm_weight,
+                bias=norm_bias,
+                eps=self.g_norm.eps,
+            ).squeeze(-1)
+            correction = (
+                (r_f * k_f * r_k.unsqueeze(0)).sum(dim=-1, keepdim=True) * v_f
+            ).reshape(-1, self.local_value_dim)
+            output = (output + correction) * g.float()
+            output = output.to(hidden_dtype)
         output, _ = self.o_proj(output)
         return output
 
@@ -552,19 +711,62 @@ class RWKV7Attention(nn.Module):
         r, w, k, v, kk, a, g, v_first_out = self._project(
             hidden_states, delta, v_first
         )
-        if recurrent_state is None:
-            recurrent_state = torch.zeros(
-                self.local_num_heads,
-                self.head_dim,
-                self.head_v_dim,
-                dtype=torch.float32,
-                device=hidden_states.device,
-            )
-        else:
-            recurrent_state = recurrent_state.to(torch.float32)
-        recurrent_output, final_state = self._recurrent_sequence(
-            r, w, k, v, kk, a, recurrent_state
+        initial_state = None
+        if recurrent_state is not None:
+            initial_state = recurrent_state.to(torch.float32).unsqueeze(0)
+        fused_recurrent = rwkv7_recurrent_prefill(
+            r, w, k, v, kk, a, initial_state, None
         )
+        if fused_recurrent is not None:
+            recurrent_output, final_state_batched = fused_recurrent
+            final_state = final_state_batched[0]
+        else:
+            if recurrent_state is None:
+                recurrent_state = torch.zeros(
+                    self.local_num_heads,
+                    self.head_dim,
+                    self.head_v_dim,
+                    dtype=torch.float32,
+                    device=hidden_states.device,
+                )
+            else:
+                recurrent_state = recurrent_state.to(torch.float32)
+            recurrent_output, final_state = self._recurrent_sequence(
+                r.float(), w.float(), k.float(), v.float(), kk.float(), a.float(),
+                recurrent_state,
+            )
+        output = self._finalize(
+            recurrent_output, r, k, v, g, hidden_states.dtype
+        )
+        return output, final_state, v_first_out
+
+    def forward_prefill_varlen(
+        self,
+        hidden_states: torch.Tensor,
+        delta: torch.Tensor,
+        recurrent_state: torch.Tensor,
+        v_first: torch.Tensor | None,
+        cu_seqlens: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Packed prefill: all prefill sequences in one projection + scan."""
+        r, w, k, v, kk, a, g, v_first_out = self._project(
+            hidden_states, delta, v_first
+        )
+        fused_recurrent = rwkv7_recurrent_prefill(
+            r,
+            w,
+            k,
+            v,
+            kk,
+            a,
+            recurrent_state.to(torch.float32),
+            cu_seqlens,
+        )
+        if fused_recurrent is None:
+            raise RuntimeError(
+                "RWKV7 packed prefill requested without a usable Triton scan"
+            )
+        recurrent_output, final_state = fused_recurrent
         output = self._finalize(
             recurrent_output, r, k, v, g, hidden_states.dtype
         )
@@ -581,13 +783,81 @@ class RWKV7Attention(nn.Module):
         r, w, k, v, kk, a, g, v_first_out = self._project(
             hidden_states, delta, v_first
         )
-        recurrent_output, final_state = self._recurrent_step(
-            r, w, k, v, kk, a, recurrent_state.to(torch.float32)
+        state_fp32 = recurrent_state.to(torch.float32)
+        fused_recurrent = rwkv7_recurrent_t1(
+            state_fp32, w, kk, a, k, v, r
         )
+        if fused_recurrent is not None:
+            final_state, recurrent_output = fused_recurrent
+        else:
+            recurrent_output, final_state = self._recurrent_step(
+                r.float(), w.float(), k.float(), v.float(), kk.float(), a.float(),
+                state_fp32,
+            )
         output = self._finalize(
             recurrent_output, r, k, v, g, hidden_states.dtype
         )
         return output, final_state, v_first_out
+
+    def forward_decode_cache_fused(
+        self,
+        hidden_states: torch.Tensor,
+        shift_cache: torch.Tensor,
+        slot_ids: torch.Tensor,
+        recurrent_cache: torch.Tensor,
+        v_first: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Decode attention with fused shift+mix6+shift-cache update."""
+        mixed = rwkv7_decode_shift_mix6(
+            shift_cache,
+            slot_ids,
+            hidden_states,
+            self.x_r.squeeze(0).squeeze(0),
+            self.x_w.squeeze(0).squeeze(0),
+            self.x_k.squeeze(0).squeeze(0),
+            self.x_v.squeeze(0).squeeze(0),
+            self.x_a.squeeze(0).squeeze(0),
+            self.x_g.squeeze(0).squeeze(0),
+        )
+        if mixed is None:
+            return None
+        r, w, k, v, kk, a, g, v_first_out = self._project_mixed(
+            *mixed, v_first
+        )
+        recurrent_output = rwkv7_recurrent_t1_cache(
+            recurrent_cache, slot_ids, w, kk, a, k, v, r
+        )
+        if recurrent_output is None:
+            return None
+        output = self._finalize(
+            recurrent_output, r, k, v, g, hidden_states.dtype
+        )
+        return output, v_first_out
+
+    def forward_decode_cache(
+        self,
+        hidden_states: torch.Tensor,
+        cached_shift_state: torch.Tensor,
+        recurrent_cache: torch.Tensor,
+        slot_ids: torch.Tensor,
+        v_first: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Decode attention using direct in-place recurrent cache IO."""
+        delta = cached_shift_state.to(hidden_states.dtype) - hidden_states
+        r, w, k, v, kk, a, g, v_first_out = self._project(
+            hidden_states, delta, v_first
+        )
+        recurrent_output = rwkv7_recurrent_t1_cache(
+            recurrent_cache, slot_ids, w, kk, a, k, v, r
+        )
+        if recurrent_output is None:
+            raise RuntimeError(
+                "RWKV7 direct-cache T1 kernel unavailable for decode graph"
+            )
+        output = self._finalize(
+            recurrent_output, r, k, v, g, hidden_states.dtype
+        )
+        return output, v_first_out
 
 
 class RWKV7Block(nn.Module, MambaBase):
@@ -677,14 +947,16 @@ class RWKV7Block(nn.Module, MambaBase):
         )
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
-        # Token-shift states are small and storing them in FP32 keeps the
-        # reference token_shift semantics exact.  The recurrent matrix state
-        # must stay FP32 regardless of model dtype.
-        return (
-            RWKV7_STATE_DTYPE,
-            RWKV7_STATE_DTYPE,
-            RWKV7_STATE_DTYPE,
+        # Token-shift states hold previous activations and are therefore
+        # losslessly stored in model dtype (bf16/fp16).  The recurrent matrix
+        # state must always stay FP32.
+        model_dtype = (
+            getattr(self.model_config, "dtype", None)
+            if self.model_config is not None
+            else None
         )
+        shift_dtype = _shift_state_dtype(model_dtype)
+        return (shift_dtype, RWKV7_STATE_DTYPE, shift_dtype)
 
     # -- block forward helpers ----------------------------------------------
 
@@ -765,6 +1037,202 @@ class RWKV7Block(nn.Module, MambaBase):
             ffn_input,
         )
 
+    def _forward_prefill_varlen_batch(
+        self,
+        hidden_states: torch.Tensor,
+        v_first: torch.Tensor | None,
+        attn_metadata: LinearAttentionMetadata,
+        num_decode_tokens: int,
+        num_decodes: int,
+        num_prefills: int,
+        output: torch.Tensor,
+        v_first_out: torch.Tensor | None,
+    ) -> None:
+        """Process all prefill requests in one batch per layer.
+
+        No Python per-request loop and no host synchronization: request
+        boundaries, initial states, and final state rows are all device
+        tensors.  This is used on CUDA/TRITON paths; CPU unit tests keep the
+        reference per-sequence loop.
+        """
+        query_start_loc = attn_metadata.query_start_loc
+        seq_lens = attn_metadata.seq_lens
+        state_indices = attn_metadata.state_indices_tensor
+        req_end = num_decodes + num_prefills
+        cu = (
+            query_start_loc[num_decodes : req_end + 1] - num_decode_tokens
+        ).to(torch.int32)
+        prefill_seq_lens = seq_lens[num_decodes:req_end]
+        query_lens = cu[1:] - cu[:-1]
+        has_initial = prefill_seq_lens > query_lens
+        slots = state_indices[num_decodes:req_end].to(torch.long)
+
+        attn_shift = self.kv_cache[0].index_select(0, slots).to(
+            hidden_states.dtype
+        )
+        recurrent = self.kv_cache[1].index_select(0, slots)
+        ffn_shift = self.kv_cache[2].index_select(0, slots).to(
+            hidden_states.dtype
+        )
+        attn_shift = torch.where(
+            has_initial[:, None], attn_shift, torch.zeros_like(attn_shift)
+        )
+        ffn_shift = torch.where(
+            has_initial[:, None], ffn_shift, torch.zeros_like(ffn_shift)
+        )
+        recurrent = torch.where(
+            has_initial[:, None, None, None],
+            recurrent,
+            torch.zeros_like(recurrent),
+        )
+
+        start = num_decode_tokens
+        seq_hidden = hidden_states[start:]
+        seq_vf = None if v_first is None else v_first[start:]
+
+        residual = seq_hidden
+        if self.pre_norm is not None:
+            residual = self.pre_norm(residual)
+        attn_input = self.attn_norm(residual)
+        attn_delta = token_shift_with_cache_varlen(
+            attn_input, attn_shift, cu
+        )
+        attn_out, final_rec, seq_vf_out = self.attn.forward_prefill_varlen(
+            attn_input, attn_delta, recurrent, seq_vf, cu
+        )
+        hidden_mid = residual + attn_out
+        ffn_input = self.ffn_norm(hidden_mid)
+        ffn_delta = token_shift_with_cache_varlen(ffn_input, ffn_shift, cu)
+        ffn_out = self.ffn.forward_prefill(ffn_input, ffn_delta)
+        hidden_out = hidden_mid + ffn_out
+
+        last = (cu[1:] - 1).to(torch.long)
+        final_attn_shift = attn_input.index_select(0, last)
+        final_ffn_shift = ffn_input.index_select(0, last)
+        self.kv_cache[0].index_copy_(
+            0, slots, final_attn_shift.to(self.kv_cache[0].dtype)
+        )
+        self.kv_cache[1].index_copy_(
+            0, slots, final_rec.to(self.kv_cache[1].dtype)
+        )
+        self.kv_cache[2].index_copy_(
+            0, slots, final_ffn_shift.to(self.kv_cache[2].dtype)
+        )
+        output[start:] = hidden_out
+        if seq_vf_out is not None:
+            v_first_out[start:] = seq_vf_out
+
+    # -- CUDA-graph compatible pure-decode forward --------------------------
+
+    def forward_decode_indices(
+        self,
+        hidden_states: torch.Tensor,
+        v_first: torch.Tensor | None,
+        slot_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pure decode step with state slots supplied as a device tensor.
+
+        The recurrent matrix cache is read and updated in place by one Triton
+        kernel; attention/FFN token-shift rows use vectorized index ops.  There
+        is no Python branch on tensor contents, so the whole step is CUDA-graph
+        capturable.
+        """
+        if (
+            HAS_TRITON
+            and self.kv_cache[1].shape[-2:] == (64, 64)
+            and rwkv7_decode_fused_available(
+                self.kv_cache[0], slot_ids, hidden_states, self.kv_cache[1]
+            )
+            and rwkv7_decode_fused_available(
+                self.kv_cache[2], slot_ids, hidden_states, self.kv_cache[1]
+            )
+        ):
+            residual = hidden_states
+            if self.pre_norm is not None:
+                residual = self.pre_norm(residual)
+            attn_input = self.attn_norm(residual)
+            attn_out_vf = self.attn.forward_decode_cache_fused(
+                attn_input,
+                self.kv_cache[0],
+                slot_ids,
+                self.kv_cache[1],
+                v_first,
+            )
+            if attn_out_vf is not None:
+                hidden_mid = residual + attn_out_vf[0]
+                ffn_input = self.ffn_norm(hidden_mid)
+                ffn_out = self.ffn.forward_decode_cache_fused(
+                    ffn_input, self.kv_cache[2], slot_ids
+                )
+                if ffn_out is not None:
+                    return hidden_mid + ffn_out, attn_out_vf[1]
+                raise RuntimeError(
+                    "RWKV7 fused FFN decode path became unavailable mid-step"
+                )
+            raise RuntimeError(
+                "RWKV7 fused attention decode path became unavailable mid-step"
+            )
+
+        if not HAS_TRITON or self.kv_cache[1].shape[-2:] != (64, 64):
+            attn_shift = self.kv_cache[0].index_select(0, slot_ids).to(
+                hidden_states.dtype
+            )
+            recurrent = self.kv_cache[1].index_select(0, slot_ids)
+            ffn_shift = self.kv_cache[2].index_select(0, slot_ids).to(
+                hidden_states.dtype
+            )
+            (
+                dec_out,
+                dec_vf_out,
+                new_attn_shift,
+                new_recurrent,
+                new_ffn_shift,
+            ) = self._forward_decode_batch(
+                hidden_states,
+                v_first,
+                attn_shift,
+                recurrent,
+                ffn_shift,
+            )
+            self.kv_cache[0].index_copy_(
+                0, slot_ids, new_attn_shift.to(self.kv_cache[0].dtype)
+            )
+            self.kv_cache[1].index_copy_(
+                0, slot_ids, new_recurrent.to(self.kv_cache[1].dtype)
+            )
+            self.kv_cache[2].index_copy_(
+                0, slot_ids, new_ffn_shift.to(self.kv_cache[2].dtype)
+            )
+            return dec_out, dec_vf_out
+
+        attn_shift = self.kv_cache[0].index_select(0, slot_ids).to(
+            hidden_states.dtype
+        )
+        ffn_shift = self.kv_cache[2].index_select(0, slot_ids).to(
+            hidden_states.dtype
+        )
+        residual = hidden_states
+        if self.pre_norm is not None:
+            residual = self.pre_norm(residual)
+        attn_input = self.attn_norm(residual)
+        attn_out, v_first_out = self.attn.forward_decode_cache(
+            attn_input,
+            attn_shift,
+            self.kv_cache[1],
+            slot_ids,
+            v_first,
+        )
+        hidden_mid = residual + attn_out
+        ffn_input = self.ffn_norm(hidden_mid)
+        ffn_out = self.ffn.forward_decode(ffn_input, ffn_shift)
+        self.kv_cache[0].index_copy_(
+            0, slot_ids, attn_input.to(self.kv_cache[0].dtype)
+        )
+        self.kv_cache[2].index_copy_(
+            0, slot_ids, ffn_input.to(self.kv_cache[2].dtype)
+        )
+        return hidden_mid + ffn_out, v_first_out
+
     # -- metadata-driven batch forward --------------------------------------
 
     def forward(
@@ -839,26 +1307,42 @@ class RWKV7Block(nn.Module, MambaBase):
             slot_ids = attn_metadata.state_indices_tensor[:num_decodes].to(
                 dtype=torch.long
             )
-            valid = slot_ids >= 0
-            safe_ids = slot_ids.clamp_min(0)
-            # Padded lanes (if any) read slot 0; their outputs are discarded
-            # and their stores are masked below.
-            attn_shift = self.kv_cache[0].index_select(0, safe_ids).to(
+            # Eager invocation has no PAD_SLOT_ID lanes; cudagraph mode is
+            # rejected in RWKV7ForCausalLM.__init__, so slot_ids are valid.
+            attn_shift = self.kv_cache[0].index_select(0, slot_ids).to(
                 hidden_states.dtype
             )
-            recurrent = self.kv_cache[1].index_select(0, safe_ids)
-            ffn_shift = self.kv_cache[2].index_select(0, safe_ids).to(
+            recurrent = self.kv_cache[1].index_select(0, slot_ids)
+            ffn_shift = self.kv_cache[2].index_select(0, slot_ids).to(
                 hidden_states.dtype
             )
             # LinearAttentionMetadataBuilder classifies every query with
             # query_len <= 1 as "decode", including a brand-new one-token
             # prompt.  Such a request has no initial state (seq_len == 1);
             # its slot may contain a previous request's state, so it must be
-            # zeroed instead of consumed.  This mirrors the
-            # context_len = seq_len - query_len rule used for prefill.
+            # zeroed instead of consumed.  Cache the all-initial check on the
+            # shared metadata object: one small D2H sync per scheduler step
+            # instead of one per layer.
             decode_seq_lens = attn_metadata.seq_lens[:num_decodes]
-            has_initial_state = decode_seq_lens > 1
-            if not bool(has_initial_state.all()):
+            cache_key = (
+                id(decode_seq_lens),
+                _tensor_version(decode_seq_lens),
+                num_decodes,
+            )
+            cached = getattr(attn_metadata, "_rwkv7_decode_all_initial", None)
+            if cached is None or cached[0] != cache_key:
+                all_initial = bool((decode_seq_lens > 1).all().item())
+                try:
+                    attn_metadata._rwkv7_decode_all_initial = (
+                        cache_key,
+                        all_initial,
+                    )
+                except Exception:
+                    pass
+            else:
+                all_initial = cached[1]
+            if not all_initial:
+                has_initial_state = decode_seq_lens > 1
                 attn_shift = torch.where(
                     has_initial_state[:, None],
                     attn_shift,
@@ -892,87 +1376,114 @@ class RWKV7Block(nn.Module, MambaBase):
             output[:num_decode_tokens] = dec_out
             if dec_vf_out is not None:
                 v_first_out[:num_decode_tokens] = dec_vf_out
-            if bool(valid.all()):
-                store_ids = slot_ids
-            else:
-                store_ids = slot_ids[valid]
-            if store_ids.numel() > 0:
-                self.kv_cache[0].index_copy_(
-                    0,
-                    store_ids,
-                    new_attn_shift[valid].to(self.kv_cache[0].dtype)
-                    if not bool(valid.all())
-                    else new_attn_shift.to(self.kv_cache[0].dtype),
-                )
-                self.kv_cache[1].index_copy_(
-                    0,
-                    store_ids,
-                    new_recurrent[valid].to(self.kv_cache[1].dtype)
-                    if not bool(valid.all())
-                    else new_recurrent.to(self.kv_cache[1].dtype),
-                )
-                self.kv_cache[2].index_copy_(
-                    0,
-                    store_ids,
-                    new_ffn_shift[valid].to(self.kv_cache[2].dtype)
-                    if not bool(valid.all())
-                    else new_ffn_shift.to(self.kv_cache[2].dtype),
-                )
+            self.kv_cache[0].index_copy_(
+                0, slot_ids, new_attn_shift.to(self.kv_cache[0].dtype)
+            )
+            self.kv_cache[1].index_copy_(
+                0, slot_ids, new_recurrent.to(self.kv_cache[1].dtype)
+            )
+            self.kv_cache[2].index_copy_(
+                0, slot_ids, new_ffn_shift.to(self.kv_cache[2].dtype)
+            )
 
         # Prefill requests are processed one sequence at a time.  Recurrent
         # scanning is sequential by nature; packed batches are supported for
         # scheduling efficiency even though this implementation does not fuse
         # the scan across sequences yet.
         if num_prefills > 0:
-            query_start_loc = attn_metadata.query_start_loc
-            seq_lens = attn_metadata.seq_lens
-            prefill_req_offset = num_decodes
-            for prefill_idx in range(num_prefills):
-                batch_idx = prefill_req_offset + prefill_idx
-                start = int(query_start_loc[batch_idx].item())
-                end = int(query_start_loc[batch_idx + 1].item())
-                seq_len = int(seq_lens[batch_idx].item())
-                query_len = end - start
-                context_len = seq_len - query_len
-                slot_id = int(attn_metadata.state_indices_tensor[batch_idx].item())
+            if (
+                _env_flag("RWKV7_USE_VARLEN_PREFILL", True)
+                and HAS_TRITON
+                and hidden_states.is_cuda
+            ):
+                self._forward_prefill_varlen_batch(
+                    hidden_states,
+                    v_first,
+                    attn_metadata,
+                    num_decode_tokens,
+                    num_decodes,
+                    num_prefills,
+                    output,
+                    v_first_out,
+                )
+            else:
+                if num_prefills > 0:
+                    query_start_loc = attn_metadata.query_start_loc
+                    seq_lens = attn_metadata.seq_lens
+                    state_indices = attn_metadata.state_indices_tensor
+                    prefill_req_offset = num_decodes
+                    # Decode the request boundaries once per scheduler step and cache
+                    # them on the shared metadata object; every layer reuses the same
+                    # small Python list instead of issuing 4*num_prefills .item()
+                    # host syncs per layer.
+                    bounds_key = (
+                        id(query_start_loc),
+                        _tensor_version(query_start_loc),
+                        id(seq_lens),
+                        _tensor_version(seq_lens),
+                        id(state_indices),
+                        _tensor_version(state_indices),
+                        num_decodes,
+                        num_prefills,
+                    )
+                    cached_bounds = getattr(
+                        attn_metadata, "_rwkv7_prefill_bounds", None
+                    )
+                    if cached_bounds is None or cached_bounds[0] != bounds_key:
+                        bounds = []
+                        for prefill_idx in range(num_prefills):
+                            batch_idx = prefill_req_offset + prefill_idx
+                            start = int(query_start_loc[batch_idx].item())
+                            end = int(query_start_loc[batch_idx + 1].item())
+                            seq_len = int(seq_lens[batch_idx].item())
+                            query_len = end - start
+                            context_len = seq_len - query_len
+                            slot_id = int(state_indices[batch_idx].item())
+                            bounds.append((start, end, context_len, slot_id))
+                        try:
+                            attn_metadata._rwkv7_prefill_bounds = (bounds_key, bounds)
+                        except Exception:
+                            cached_bounds = (bounds_key, bounds)
+                        else:
+                            cached_bounds = (bounds_key, bounds)
+                    bounds = cached_bounds[1]
+                    for start, end, context_len, slot_id in bounds:
+                        if context_len > 0:
+                            attn_shift = self.kv_cache[0][slot_id]
+                            recurrent = self.kv_cache[1][slot_id]
+                            ffn_shift = self.kv_cache[2][slot_id]
+                        else:
+                            attn_shift = None
+                            recurrent = None
+                            ffn_shift = None
 
-                if context_len > 0:
-                    attn_shift = self.kv_cache[0][slot_id]
-                    recurrent = self.kv_cache[1][slot_id]
-                    ffn_shift = self.kv_cache[2][slot_id]
-                else:
-                    attn_shift = None
-                    recurrent = None
-                    ffn_shift = None
-
-                seq_hidden = hidden_states[start:end]
-                seq_vf = None if v_first is None else v_first[start:end]
-                (
-                    seq_out,
-                    seq_vf_out,
-                    final_attn_shift,
-                    final_recurrent,
-                    final_ffn_shift,
-                ) = self._forward_prefill_sequence(
-                    seq_hidden,
-                    seq_vf,
-                    attn_shift,
-                    recurrent,
-                    ffn_shift,
-                )
-                output[start:end] = seq_out
-                if seq_vf_out is not None:
-                    v_first_out[start:end] = seq_vf_out
-                self.kv_cache[0][slot_id].copy_(
-                    final_attn_shift.to(self.kv_cache[0].dtype)
-                )
-                self.kv_cache[1][slot_id].copy_(
-                    final_recurrent.to(self.kv_cache[1].dtype)
-                )
-                self.kv_cache[2][slot_id].copy_(
-                    final_ffn_shift.to(self.kv_cache[2].dtype)
-                )
-
+                        seq_hidden = hidden_states[start:end]
+                        seq_vf = None if v_first is None else v_first[start:end]
+                        (
+                            seq_out,
+                            seq_vf_out,
+                            final_attn_shift,
+                            final_recurrent,
+                            final_ffn_shift,
+                        ) = self._forward_prefill_sequence(
+                            seq_hidden,
+                            seq_vf,
+                            attn_shift,
+                            recurrent,
+                            ffn_shift,
+                        )
+                        output[start:end] = seq_out
+                        if seq_vf_out is not None:
+                            v_first_out[start:end] = seq_vf_out
+                        self.kv_cache[0][slot_id].copy_(
+                            final_attn_shift.to(self.kv_cache[0].dtype)
+                        )
+                        self.kv_cache[1][slot_id].copy_(
+                            final_recurrent.to(self.kv_cache[1].dtype)
+                        )
+                        self.kv_cache[2][slot_id].copy_(
+                            final_ffn_shift.to(self.kv_cache[2].dtype)
+                        )
         return output, v_first_out
 
 
@@ -1020,9 +1531,97 @@ class RWKV7Model(nn.Module):
             bias=config.norm_bias,
         )
         self.model_config = model_config
+        self._decode_graphs: dict[int, object] = {}
+        self._decode_graph_disabled = not _env_flag("RWKV7_USE_DECODE_GRAPH", True)
+        self._decode_graph_batch: int | None = None
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    # -- private decode CUDA graph ------------------------------------------
+
+    @staticmethod
+    def _decode_graph_eligible(
+        input_ids: torch.Tensor,
+        attn_metadata: object,
+        layers,
+    ) -> LinearAttentionMetadata | None:
+        if not torch.cuda.is_available() or not input_ids.is_cuda:
+            return None
+        if not isinstance(attn_metadata, dict) or not attn_metadata:
+            return None
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        first = layers[0]
+        meta = attn_metadata.get(getattr(first, "prefix", None))
+        if meta is None:
+            return None
+        if not isinstance(meta, LinearAttentionMetadata):
+            return None
+        if meta.num_prefills or meta.num_decode_tokens != meta.num_decodes:
+            return None
+        num = int(meta.num_decode_tokens)
+        if num <= 0 or input_ids.numel() != num:
+            return None
+        # Only use the graph when every decode row has an initial state.  The
+        # rare fresh one-token prompt (seq_len == 1) stays on the eager path.
+        seq_lens = meta.seq_lens[:num]
+        cache_key = (id(seq_lens), _tensor_version(seq_lens), num)
+        cached = getattr(meta, "_rwkv7_decode_all_initial", None)
+        if cached is None or cached[0] != cache_key:
+            all_initial = bool((seq_lens > 1).all().item())
+            try:
+                meta._rwkv7_decode_all_initial = (cache_key, all_initial)
+            except Exception:
+                pass
+        else:
+            all_initial = cached[1]
+        return meta if all_initial else None
+
+    def _decode_graph_body(
+        self, input_ids: torch.Tensor, slot_ids: torch.Tensor
+    ) -> torch.Tensor:
+        hidden_states = self.embed_tokens(input_ids)
+        v_first = None
+        for layer in self.layers:
+            hidden_states, v_first = layer.forward_decode_indices(
+                hidden_states, v_first, slot_ids
+            )
+        return self.norm(hidden_states)
+
+    def _capture_decode_graph(
+        self, static_ids: torch.Tensor, static_slots: torch.Tensor
+    ):
+        # Snapshot the touched state rows so warmup/capture never changes the
+        # result of the request that triggered graph creation.
+        snapshots = []
+        for layer in self.layers:
+            kv = layer.kv_cache
+            snapshots.append(
+                (
+                    kv[0].index_select(0, static_slots).clone(),
+                    kv[1].index_select(0, static_slots).clone(),
+                    kv[2].index_select(0, static_slots).clone(),
+                )
+            )
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            for _ in range(2):
+                self._decode_graph_body(static_ids, static_slots)
+        torch.cuda.current_stream().wait_stream(side)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = self._decode_graph_body(static_ids, static_slots)
+        torch.cuda.synchronize()
+        for layer, snap in zip(self.layers, snapshots):
+            kv = layer.kv_cache
+            kv[0].index_copy_(0, static_slots, snap[0])
+            kv[1].index_copy_(0, static_slots, snap[1])
+            kv[2].index_copy_(0, static_slots, snap[2])
+        torch.cuda.synchronize()
+        return graph, output
 
     def forward(
         self,
@@ -1037,6 +1636,41 @@ class RWKV7Model(nn.Module):
         attn_metadata = forward_context.attn_metadata
         if attn_metadata is not None:
             assert isinstance(attn_metadata, dict)
+        self._decode_graph_batch = None
+
+        if (
+            not self._decode_graph_disabled
+            and input_ids is not None
+            and inputs_embeds is None
+        ):
+            meta = self._decode_graph_eligible(input_ids, attn_metadata, self.layers)
+            if meta is not None:
+                num = int(meta.num_decode_tokens)
+                try:
+                    entry = self._decode_graphs.get(num)
+                    if entry is None:
+                        static_ids = input_ids.reshape(-1).to(torch.long).clone()
+                        static_slots = (
+                            meta.state_indices_tensor[:num].to(torch.long).clone()
+                        )
+                        graph, output = self._capture_decode_graph(
+                            static_ids, static_slots
+                        )
+                        entry = (graph, static_ids, static_slots, output)
+                        self._decode_graphs[num] = entry
+                    graph, static_ids, static_slots, output = entry
+                    static_ids.copy_(input_ids.reshape(-1))
+                    static_slots.copy_(meta.state_indices_tensor[:num].to(torch.long))
+                    graph.replay()
+                    self._decode_graph_batch = num
+                    return output
+                except Exception:
+                    self._decode_graph_disabled = True
+                    logger.exception(
+                        "RWKV7: decode CUDA graph failed for batch=%d; "
+                        "falling back to eager for this model instance.",
+                        num,
+                    )
 
         hidden_states = (
             inputs_embeds
@@ -1077,6 +1711,13 @@ class RWKV7ForCausalLM(nn.Module, HasInnerState, IsAttentionFree):
         if vllm_config.lora_config is not None:
             raise NotImplementedError("RWKV7 does not support LoRA adapters.")
         cache_config = vllm_config.cache_config
+        from vllm.config.compilation import CUDAGraphMode
+
+        if vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
+            raise NotImplementedError(
+                "RWKV7 currently supports only cudagraph_mode=NONE "
+                "(eager).  The decode path assumes no PAD_SLOT_ID lanes."
+            )
         if cache_config.mamba_cache_mode == "all":
             raise NotImplementedError(
                 "RWKV7 does not support --mamba-cache-mode=all on vLLM "
@@ -1096,6 +1737,26 @@ class RWKV7ForCausalLM(nn.Module, HasInnerState, IsAttentionFree):
                 prefix=maybe_prefix(prefix, "lm_head"),
             )
         self.logits_processor = LogitsProcessor(config.vocab_size)
+        self._logits_graphs: dict[int, object] = {}
+        self._logits_graph_disabled = (
+            not _env_flag("RWKV7_USE_LOGITS_GRAPH", True)
+            or vllm_config.parallel_config.tensor_parallel_size != 1
+        )
+
+    def _capture_logits_graph(self, hidden_states: torch.Tensor):
+        static_in = hidden_states.detach().clone()
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            for _ in range(2):
+                self.logits_processor(self.lm_head, static_in)
+        torch.cuda.current_stream().wait_stream(side)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            static_out = self.logits_processor(self.lm_head, static_in)
+        torch.cuda.synchronize()
+        return graph, static_in, static_out
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
@@ -1116,17 +1777,38 @@ class RWKV7ForCausalLM(nn.Module, HasInnerState, IsAttentionFree):
         )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        batch = getattr(self.model, "_decode_graph_batch", None)
+        if (
+            not self._logits_graph_disabled
+            and batch is not None
+            and hidden_states.ndim == 2
+            and hidden_states.shape[0] == batch
+            and hidden_states.is_cuda
+        ):
+            try:
+                entry = self._logits_graphs.get(batch)
+                if entry is None:
+                    entry = self._capture_logits_graph(hidden_states)
+                    self._logits_graphs[batch] = entry
+                graph, static_in, static_out = entry
+                static_in.copy_(hidden_states)
+                graph.replay()
+                return static_out
+            except Exception:
+                self._logits_graph_disabled = True
+                logger.exception(
+                    "RWKV7: logits CUDA graph failed for batch=%d; falling back "
+                    "to eager logits.",
+                    batch,
+                )
         return self.logits_processor(self.lm_head, hidden_states)
 
     @classmethod
     def get_mamba_state_dtype_from_config(
         cls, vllm_config: VllmConfig
     ) -> tuple[torch.dtype, ...]:
-        return (
-            RWKV7_STATE_DTYPE,
-            RWKV7_STATE_DTYPE,
-            RWKV7_STATE_DTYPE,
-        )
+        shift_dtype = _shift_state_dtype(vllm_config.model_config.dtype)
+        return (shift_dtype, RWKV7_STATE_DTYPE, shift_dtype)
 
     @classmethod
     def get_mamba_state_shape_from_config(

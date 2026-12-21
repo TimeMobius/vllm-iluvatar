@@ -1,0 +1,1004 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright (c) 2026 Shanghai Iluvatar CoreX Semiconductor Co., Ltd.
+"""Triton kernels for the RWKV7 model (Iluvatar CoreX port).
+
+The kernels are adapted from the Apache-2.0 RWKV7 FLA kernels in
+``https://github.com/TimeMobius/vllm/tree/codex/rwkv7-sp-fast``
+(``vllm/third_party/flash_linear_attention/ops/rwkv7.py``).  Changes:
+
+* stripped NVIDIA CUDA-graph / checkpoint arguments and CUDA custom op calls;
+* restricted the fused paths to the shapes used by XiaoKe-5 (K=V=64) with
+  explicit PyTorch fallbacks for every other shape/device;
+* added runtime guards and an environment switch per feature so the pure
+  PyTorch implementation remains the correctness reference;
+* all kernels use standard Triton primitives only (no ``tl.dot`` / NVIDIA
+  intrinsics) so they can be compiled by the CoreX Triton 3.6 backend.
+
+The wrappers return ``None`` when the Triton path is not applicable; callers
+must then use their PyTorch reference.  This keeps the Triton dependency
+optional and makes A/B benchmarking trivial via ``RWKV7_USE_TRITON_*=0``.
+"""
+
+from __future__ import annotations
+
+import os
+
+import torch
+
+from vllm.triton_utils import HAS_TRITON, tl, triton
+
+LOG_DECAY_SCALE = -0.6065306597126334
+
+
+def _flag(name: str, default: bool = True) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _triton_ready(tensor: torch.Tensor) -> bool:
+    return HAS_TRITON and tensor.is_cuda and tensor.numel() > 0
+
+
+# ---------------------------------------------------------------------------
+# Decode (T=1) recurrent update and output reduction
+# ---------------------------------------------------------------------------
+
+
+def _recurrent_t1_reference(
+    state: torch.Tensor,
+    w: torch.Tensor,
+    kk: torch.Tensor,
+    a: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    r: torch.Tensor,
+):
+    sa = (state * (-kk).unsqueeze(-1)).sum(dim=-2)
+    new_state = (
+        torch.exp(w).unsqueeze(-1) * state
+        + (kk * a).unsqueeze(-1) * sa.unsqueeze(-2)
+        + k.unsqueeze(-1) * v.unsqueeze(-2)
+    )
+    out = (new_state * r.unsqueeze(-1)).sum(dim=-2)
+    return new_state, out
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _rwkv7_recurrent_t1_kernel(
+        state_ptr,
+        w_ptr,
+        kk_ptr,
+        a_ptr,
+        k_ptr,
+        v_ptr,
+        r_ptr,
+        out_state_ptr,
+        out_reduce_ptr,
+        H: tl.constexpr,
+        D: tl.constexpr,
+        V: tl.constexpr,
+    ):
+        batch_idx = tl.program_id(0)
+        head_idx = tl.program_id(1)
+        state_idx = batch_idx * H + head_idx
+        d_1d = tl.arange(0, D)
+        d_rows = d_1d[:, None]
+        v_offsets = tl.arange(0, V)
+        state_base = state_ptr + state_idx * D * V
+        scalar_base = state_idx * D
+        value_base = state_idx * V
+
+        state = tl.load(
+            state_base + d_rows * V + v_offsets[None, :]
+        ).to(tl.float32)
+        kk_val = tl.load(kk_ptr + scalar_base + d_1d).to(tl.float32)
+        sa = tl.sum(state * (-kk_val[:, None]), axis=0)
+        w_val = tl.exp(tl.load(w_ptr + scalar_base + d_1d).to(tl.float32))
+        a_val = tl.load(a_ptr + scalar_base + d_1d).to(tl.float32)
+        k_val = tl.load(k_ptr + scalar_base + d_1d).to(tl.float32)
+        r_val = tl.load(r_ptr + scalar_base + d_1d).to(tl.float32)
+        value = tl.load(v_ptr + value_base + v_offsets).to(tl.float32)
+        new_state = (
+            w_val[:, None] * state
+            + (kk_val * a_val)[:, None] * sa[None, :]
+            + k_val[:, None] * value[None, :]
+        )
+        tl.store(
+            out_state_ptr + state_idx * D * V + d_rows * V + v_offsets[None, :],
+            new_state,
+        )
+        tl.store(
+            out_reduce_ptr + value_base + v_offsets,
+            tl.sum(new_state * r_val[:, None], axis=0),
+        )
+
+
+def rwkv7_recurrent_t1(
+    state: torch.Tensor,
+    w: torch.Tensor,
+    kk: torch.Tensor,
+    a: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    r: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """One decode step for a batch: returns (new_state, output) or None."""
+    if not _flag("RWKV7_USE_TRITON_RECURRENT_T1", default=True):
+        return None
+    other = (w, kk, a, k, v, r)
+    if (
+        not _triton_ready(state)
+        or state.ndim != 4
+        or state.dtype != torch.float32
+        or not state.is_contiguous()
+        or any(
+            t.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+            or not t.is_contiguous()
+            for t in other
+        )
+    ):
+        return None
+    b, h, d, vdim = state.shape
+    if d != 64 or vdim != 64:
+        return None
+    if (
+        w.shape != (b, h, d)
+        or kk.shape != (b, h, d)
+        or a.shape != (b, h, d)
+        or k.shape != (b, h, d)
+        or r.shape != (b, h, d)
+        or v.shape != (b, h, vdim)
+    ):
+        return None
+    new_state = torch.empty_like(state)
+    out = torch.empty((b, h, vdim), device=state.device, dtype=torch.float32)
+    _rwkv7_recurrent_t1_kernel[(b, h)](
+        state,
+        w,
+        kk,
+        a,
+        k,
+        v,
+        r,
+        new_state,
+        out,
+        H=h,
+        D=d,
+        V=vdim,
+        num_warps=4,
+    )
+    return new_state, out
+
+
+# ---------------------------------------------------------------------------
+# Packed / sequential recurrent scan (prefill and arbitrary T)
+# ---------------------------------------------------------------------------
+
+
+if HAS_TRITON:
+
+    @triton.jit(do_not_specialize=["T"])
+    def _rwkv7_recurrent_prefill_kernel(
+        r_ptr,
+        w_ptr,
+        k_ptr,
+        v_ptr,
+        kk_ptr,
+        a_ptr,
+        o_ptr,
+        h0_ptr,
+        ht_ptr,
+        cu_seqlens_ptr,
+        T,
+        H: tl.constexpr,
+        K: tl.constexpr,
+        V: tl.constexpr,
+        BK: tl.constexpr,
+        BV: tl.constexpr,
+        USE_INITIAL: tl.constexpr,
+        IS_VARLEN: tl.constexpr,
+    ):
+        i_v = tl.program_id(0).to(tl.int64)
+        i_nh = tl.program_id(1).to(tl.int64)
+        i_n = i_nh // H
+        i_h = i_nh % H
+        if IS_VARLEN:
+            bos = tl.load(cu_seqlens_ptr + i_n).to(tl.int64)
+            eos = tl.load(cu_seqlens_ptr + i_n + 1).to(tl.int64)
+            seq_len = eos - bos
+        else:
+            bos = i_n * T
+            seq_len = T
+
+        o_k = tl.arange(0, BK)
+        o_v = i_v * BV + tl.arange(0, BV)
+        mask_k = o_k < K
+        mask_v = o_v < V
+        mask_h = mask_k[:, None] & mask_v[None, :]
+        b_h = tl.zeros([BK, BV], dtype=tl.float32)
+        if USE_INITIAL:
+            p_h0 = h0_ptr + i_nh * K * V + o_k[:, None] * V + o_v[None, :]
+            b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
+        for t in range(0, seq_len):
+            token_base = (bos + t) * H
+            p_r = r_ptr + (token_base + i_h) * K + o_k
+            p_w = w_ptr + (token_base + i_h) * K + o_k
+            p_k = k_ptr + (token_base + i_h) * K + o_k
+            p_v = v_ptr + (token_base + i_h) * V + o_v
+            p_a = a_ptr + (token_base + i_h) * K + o_k
+            p_kk = kk_ptr + (token_base + i_h) * K + o_k
+            p_o = o_ptr + (token_base + i_h) * V + o_v
+            b_r = tl.load(p_r, mask=mask_k, other=0).to(tl.float32)
+            b_w = tl.load(p_w, mask=mask_k, other=0).to(tl.float32)
+            b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
+            b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
+            b_a = tl.load(p_a, mask=mask_k, other=0).to(tl.float32)
+            b_kk = tl.load(p_kk, mask=mask_k, other=0).to(tl.float32)
+            b_b = b_kk * b_a
+            b_h = (
+                tl.exp(b_w)[:, None] * b_h
+                + b_b[:, None] * tl.sum((-b_kk)[:, None] * b_h, axis=0)[None, :]
+            )
+            b_h += b_k[:, None] * b_v[None, :]
+            b_o = tl.sum(b_h * b_r[:, None], axis=0)
+            tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
+        p_ht = ht_ptr + i_nh * K * V + o_k[:, None] * V + o_v[None, :]
+        tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+
+
+def rwkv7_recurrent_prefill(
+    r: torch.Tensor,
+    w: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    kk: torch.Tensor,
+    a: torch.Tensor,
+    initial_state: torch.Tensor | None = None,
+    cu_seqlens: torch.Tensor | None = None,
+):
+    """Run one or more recurrent scans.
+
+    Returns ``(output, final_state)`` where final_state has shape
+    ``[num_sequences, H, K, V]`` (FP32), or ``None`` if Triton is not used.
+    For a single sequence pass a 2-D cu_seqlens or None; with cu_seqlens the
+    inputs are packed along T and initial_state must have one row per sequence.
+    """
+    if not _flag("RWKV7_USE_TRITON_PREFILL", default=True):
+        return None
+    tensors = (r, w, k, v, kk, a)
+    if (
+        not _triton_ready(r)
+        or r.ndim != 3
+        or any(
+            t.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+            or not t.is_contiguous()
+            for t in tensors
+        )
+    ):
+        return None
+    T, H, K = r.shape
+    V = v.shape[-1]
+    if K != 64 or V != 64:
+        return None
+    if (
+        w.shape != (T, H, K)
+        or k.shape != (T, H, K)
+        or a.shape != (T, H, K)
+        or kk.shape != (T, H, K)
+        or v.shape != (T, H, V)
+    ):
+        return None
+    if cu_seqlens is not None:
+        cu = cu_seqlens.to(dtype=torch.int32, device=r.device).contiguous()
+        num_seqs = cu.numel() - 1
+        is_varlen = True
+        init = initial_state
+        if init is not None and init.dtype != torch.float32:
+            init = init.float()
+        if init is not None and not init.is_contiguous():
+            init = init.contiguous()
+    else:
+        cu = None
+        num_seqs = 1
+        is_varlen = False
+        init = initial_state
+        if init is not None and init.dtype != torch.float32:
+            init = init.float()
+        if init is not None and not init.is_contiguous():
+            init = init.contiguous()
+    if init is not None and init.shape != (num_seqs, H, K, V):
+        return None
+    final_state = torch.empty(
+        (num_seqs, H, K, V), device=r.device, dtype=torch.float32
+    )
+    out = torch.empty((T, H, V), device=r.device, dtype=torch.float32)
+    block_v = int(os.getenv("RWKV7_PREFILL_BV", "16"))
+    if block_v not in (8, 16, 32, 64):
+        block_v = 32
+    grid = (triton.cdiv(V, block_v), num_seqs * H)
+    _rwkv7_recurrent_prefill_kernel[grid](
+        r,
+        w,
+        k,
+        v,
+        kk,
+        a,
+        out,
+        init if init is not None else final_state,
+        final_state,
+        cu if cu is not None else final_state,
+        T,
+        H=H,
+        K=K,
+        V=V,
+        BK=64,
+        BV=block_v,
+        USE_INITIAL=init is not None,
+        IS_VARLEN=is_varlen,
+        num_warps=int(os.getenv("RWKV7_PREFILL_WARPS", "2")),
+    )
+    return out, final_state
+
+
+# ---------------------------------------------------------------------------
+# kk normalisation + k adjustment
+# ---------------------------------------------------------------------------
+
+
+if HAS_TRITON:
+
+    @triton.jit(do_not_specialize=["num_rows", "num_heads", "head_dim"])
+    def _rwkv7_kk_pre_kernel(
+        k_ptr,
+        a_ptr,
+        kk_ptr,
+        ka_ptr,
+        k_out_ptr,
+        kk_out_ptr,
+        num_rows,
+        num_heads,
+        head_dim,
+        eps,
+        BLOCK: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        if row >= num_rows:
+            return
+        offsets = tl.arange(0, BLOCK)
+        mask = offsets < head_dim
+        head_idx = row % num_heads
+        row_offset = row * head_dim
+        head_offset = head_idx * head_dim
+        k_val = tl.load(k_ptr + row_offset + offsets, mask=mask, other=0).to(tl.float32)
+        a_val = tl.load(a_ptr + row_offset + offsets, mask=mask, other=0).to(tl.float32)
+        kk_val = tl.load(kk_ptr + head_offset + offsets, mask=mask, other=0).to(tl.float32)
+        ka_val = tl.load(ka_ptr + head_offset + offsets, mask=mask, other=0).to(tl.float32)
+        kk_raw = k_val * kk_val
+        rstd = tl.rsqrt(tl.sum(kk_raw * kk_raw, axis=0) + eps)
+        tl.store(k_out_ptr + row_offset + offsets, k_val * (1 + (a_val - 1) * ka_val), mask=mask)
+        tl.store(kk_out_ptr + row_offset + offsets, kk_raw * rstd, mask=mask)
+
+
+def rwkv7_kk_pre(
+    k: torch.Tensor,
+    k_k: torch.Tensor,
+    a: torch.Tensor,
+    k_a: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    if not _flag("RWKV7_USE_TRITON_KK_PRE", default=True):
+        return None
+    if (
+        not _triton_ready(k)
+        or k.ndim != 3
+        or k.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+        or a.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+        or not k.is_contiguous()
+        or not a.is_contiguous()
+        or k_k.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+        or k_a.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+        or k_k.shape != k_a.shape
+        or k_k.ndim != 2
+        or k.shape[1:] != k_k.shape
+    ):
+        return None
+    head_dim = k.shape[2]
+    block = triton.next_power_of_2(head_dim)
+    if block > 1024:
+        return None
+    k_out = torch.empty(k.shape, device=k.device, dtype=torch.float32)
+    kk_out = torch.empty(k.shape, device=k.device, dtype=torch.float32)
+    num_rows = k.shape[0] * k.shape[1]
+    _rwkv7_kk_pre_kernel[(num_rows,)](
+        k,
+        a,
+        k_k.contiguous(),
+        k_a.contiguous(),
+        k_out,
+        kk_out,
+        num_rows,
+        k.shape[1],
+        head_dim,
+        1e-12,
+        BLOCK=block,
+        num_warps=4,
+    )
+    return k_out, kk_out
+
+
+# ---------------------------------------------------------------------------
+# Fused GroupNorm + r_k correction + gating epilogue
+# ---------------------------------------------------------------------------
+
+
+if HAS_TRITON:
+
+    @triton.jit(do_not_specialize=["num_heads", "head_dim", "head_v_dim"])
+    def _rwkv7_lnx_rkvres_xg_kernel(
+        recurrent_output,
+        r,
+        k,
+        v,
+        r_k,
+        weight,
+        bias,
+        g,
+        out,
+        num_heads,
+        head_dim,
+        head_v_dim,
+        eps,
+        BLOCK_K: tl.constexpr,
+        BLOCK_V: tl.constexpr,
+    ):
+        row_head = tl.program_id(0).to(tl.int64)
+        head_idx = row_head % num_heads
+        token_idx = row_head // num_heads
+        k_offsets = tl.arange(0, BLOCK_K)
+        v_offsets = tl.arange(0, BLOCK_V)
+        mask_k = k_offsets < head_dim
+        mask_v = v_offsets < head_v_dim
+        key_base = row_head * head_dim
+        value_base = row_head * head_v_dim
+        gate_base = token_idx * num_heads * head_v_dim + head_idx * head_v_dim
+        r_k_base = head_idx * head_dim
+        affine_base = head_idx * head_v_dim
+        x_vals = tl.load(
+            recurrent_output + value_base + v_offsets, mask=mask_v, other=0
+        ).to(tl.float32)
+        mean = tl.sum(x_vals, axis=0) / head_v_dim
+        centered = tl.where(mask_v, x_vals - mean, 0.0)
+        var = tl.sum(centered * centered, axis=0) / head_v_dim
+        rstd = tl.rsqrt(var + eps)
+        r_vals = tl.load(r + key_base + k_offsets, mask=mask_k, other=0).to(tl.float32)
+        k_vals = tl.load(k + key_base + k_offsets, mask=mask_k, other=0).to(tl.float32)
+        r_k_vals = tl.load(r_k + r_k_base + k_offsets, mask=mask_k, other=0).to(tl.float32)
+        correction_scale = tl.sum(r_vals * k_vals * r_k_vals, axis=0)
+        v_vals = tl.load(v + value_base + v_offsets, mask=mask_v, other=0).to(tl.float32)
+        weight_vals = tl.load(weight + affine_base + v_offsets, mask=mask_v, other=0).to(tl.float32)
+        bias_vals = tl.load(bias + affine_base + v_offsets, mask=mask_v, other=0).to(tl.float32)
+        g_vals = tl.load(g + gate_base + v_offsets, mask=mask_v, other=0).to(tl.float32)
+        y = centered * rstd * weight_vals + bias_vals + correction_scale * v_vals
+        tl.store(out + gate_base + v_offsets, y * g_vals, mask=mask_v)
+
+
+def rwkv7_epilogue(
+    recurrent_output: torch.Tensor,
+    r: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    r_k: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    g: torch.Tensor,
+    eps: float,
+    output_dtype: torch.dtype,
+) -> torch.Tensor | None:
+    if not _flag("RWKV7_USE_TRITON_EPILOGUE", default=True):
+        return None
+    if (
+        not _triton_ready(recurrent_output)
+        or recurrent_output.ndim != 3
+        or recurrent_output.dtype != torch.float32
+        or r.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+        or k.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+        or v.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+        or not recurrent_output.is_contiguous()
+        or not r.is_contiguous()
+        or not k.is_contiguous()
+        or not v.is_contiguous()
+    ):
+        return None
+    num_tokens, num_heads, head_v_dim = recurrent_output.shape
+    head_dim = r.shape[-1]
+    if head_dim != 64 or head_v_dim != 64:
+        return None
+    if r.shape != (num_tokens, num_heads, head_dim) or k.shape != r.shape:
+        return None
+    if v.shape != recurrent_output.shape or r_k.shape != (num_heads, head_dim):
+        return None
+    local_value_dim = num_heads * head_v_dim
+    if weight.shape != (local_value_dim,) or bias.shape != (local_value_dim,):
+        return None
+    if g.shape != (num_tokens, local_value_dim):
+        return None
+    r_k = r_k.float().contiguous()
+    weight = weight.float().contiguous()
+    bias = bias.float().contiguous()
+    g = g.contiguous()
+    out = torch.empty(
+        (num_tokens, local_value_dim), device=g.device, dtype=output_dtype
+    )
+    _rwkv7_lnx_rkvres_xg_kernel[(num_tokens * num_heads,)](
+        recurrent_output,
+        r,
+        k,
+        v,
+        r_k,
+        weight,
+        bias,
+        g,
+        out,
+        num_heads,
+        head_dim,
+        head_v_dim,
+        eps,
+        BLOCK_K=64,
+        BLOCK_V=64,
+        num_warps=4,
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Six-way token-shift mix
+# ---------------------------------------------------------------------------
+
+
+if HAS_TRITON:
+
+    @triton.jit(do_not_specialize=["numel", "hidden_size"])
+    def _rwkv7_mix6_kernel(
+        x,
+        delta,
+        x_r,
+        x_w,
+        x_k,
+        x_v,
+        x_a,
+        x_g,
+        xr,
+        xw,
+        xk,
+        xv,
+        xa,
+        xg,
+        numel,
+        hidden_size,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < numel
+        cols = offsets % hidden_size
+        x_vals = tl.load(x + offsets, mask=mask, other=0).to(tl.float32)
+        delta_vals = tl.load(delta + offsets, mask=mask, other=0).to(tl.float32)
+        x_r_vals = tl.load(x_r + cols, mask=mask, other=0).to(tl.float32)
+        x_w_vals = tl.load(x_w + cols, mask=mask, other=0).to(tl.float32)
+        x_k_vals = tl.load(x_k + cols, mask=mask, other=0).to(tl.float32)
+        x_v_vals = tl.load(x_v + cols, mask=mask, other=0).to(tl.float32)
+        x_a_vals = tl.load(x_a + cols, mask=mask, other=0).to(tl.float32)
+        x_g_vals = tl.load(x_g + cols, mask=mask, other=0).to(tl.float32)
+        tl.store(xr + offsets, x_vals + delta_vals * x_r_vals, mask=mask)
+        tl.store(xw + offsets, x_vals + delta_vals * x_w_vals, mask=mask)
+        tl.store(xk + offsets, x_vals + delta_vals * x_k_vals, mask=mask)
+        tl.store(xv + offsets, x_vals + delta_vals * x_v_vals, mask=mask)
+        tl.store(xa + offsets, x_vals + delta_vals * x_a_vals, mask=mask)
+        tl.store(xg + offsets, x_vals + delta_vals * x_g_vals, mask=mask)
+
+
+def rwkv7_mix6(
+    hidden_states: torch.Tensor,
+    delta: torch.Tensor,
+    x_r: torch.Tensor,
+    x_w: torch.Tensor,
+    x_k: torch.Tensor,
+    x_v: torch.Tensor,
+    x_a: torch.Tensor,
+    x_g: torch.Tensor,
+):
+    if not _flag("RWKV7_USE_TRITON_MIX6", default=True):
+        return None
+    if (
+        not _triton_ready(hidden_states)
+        or hidden_states.ndim != 2
+        or hidden_states.shape != delta.shape
+        or hidden_states.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or hidden_states.dtype != delta.dtype
+        or not hidden_states.is_contiguous()
+        or not delta.is_contiguous()
+    ):
+        return None
+    numel = hidden_states.numel()
+    hidden_size = hidden_states.shape[-1]
+    out = [
+        torch.empty_like(hidden_states)
+        for _ in range(6)
+    ]
+    block_size = min(2048, triton.next_power_of_2(hidden_size))
+    num_warps = 4 if block_size <= 1024 else 8
+    _rwkv7_mix6_kernel[(triton.cdiv(numel, block_size),)](
+        hidden_states,
+        delta,
+        x_r.contiguous(),
+        x_w.contiguous(),
+        x_k.contiguous(),
+        x_v.contiguous(),
+        x_a.contiguous(),
+        x_g.contiguous(),
+        *out,
+        numel,
+        hidden_size,
+        BLOCK_SIZE=block_size,
+        num_warps=num_warps,
+    )
+    return tuple(out)
+
+
+__all__ = [
+    "HAS_TRITON",
+    "rwkv7_decode_fused_available",
+    "rwkv7_decode_shift_mix6",
+    "rwkv7_decode_shift_mix_k",
+    "rwkv7_epilogue",
+    "rwkv7_kk_pre",
+    "rwkv7_mix6",
+    "rwkv7_recurrent_prefill",
+    "rwkv7_recurrent_t1",
+    "rwkv7_recurrent_t1_cache",
+]
+
+
+# ---------------------------------------------------------------------------
+# Direct-cache T1 recurrent update (decode, no state gather/scatter)
+# ---------------------------------------------------------------------------
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _rwkv7_recurrent_t1_cache_kernel(
+        state_cache_ptr,
+        slot_ids_ptr,
+        w_ptr,
+        kk_ptr,
+        a_ptr,
+        k_ptr,
+        v_ptr,
+        r_ptr,
+        out_reduce_ptr,
+        block_stride,
+        H: tl.constexpr,
+        D: tl.constexpr,
+        V: tl.constexpr,
+    ):
+        batch_idx = tl.program_id(0)
+        head_idx = tl.program_id(1)
+        slot = tl.load(slot_ids_ptr + batch_idx).to(tl.int64)
+        state_base = (
+            state_cache_ptr + slot * block_stride + head_idx * D * V
+        )
+        d_1d = tl.arange(0, D)
+        d_rows = d_1d[:, None]
+        v_offsets = tl.arange(0, V)
+        state = tl.load(
+            state_base + d_rows * V + v_offsets[None, :]
+        ).to(tl.float32)
+        scalar_base = (batch_idx * H + head_idx) * D
+        value_base = (batch_idx * H + head_idx) * V
+        kk_val = tl.load(kk_ptr + scalar_base + d_1d).to(tl.float32)
+        sa = tl.sum(state * (-kk_val[:, None]), axis=0)
+        w_val = tl.exp(tl.load(w_ptr + scalar_base + d_1d).to(tl.float32))
+        a_val = tl.load(a_ptr + scalar_base + d_1d).to(tl.float32)
+        k_val = tl.load(k_ptr + scalar_base + d_1d).to(tl.float32)
+        r_val = tl.load(r_ptr + scalar_base + d_1d).to(tl.float32)
+        value = tl.load(v_ptr + value_base + v_offsets).to(tl.float32)
+        new_state = (
+            w_val[:, None] * state
+            + (kk_val * a_val)[:, None] * sa[None, :]
+            + k_val[:, None] * value[None, :]
+        )
+        tl.store(
+            state_base + d_rows * V + v_offsets[None, :],
+            new_state,
+        )
+        tl.store(
+            out_reduce_ptr + value_base + v_offsets,
+            tl.sum(new_state * r_val[:, None], axis=0),
+        )
+
+
+def rwkv7_recurrent_t1_cache(
+    state_cache: torch.Tensor,
+    slot_ids: torch.Tensor,
+    w: torch.Tensor,
+    kk: torch.Tensor,
+    a: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    r: torch.Tensor,
+) -> torch.Tensor | None:
+    """T=1 update directly on persistent FP32 state cache rows.
+
+    Returns the recurrent output ``[B, H, V]`` or None when unsupported.
+    ``slot_ids`` must be non-negative (eager / private graph path).
+    """
+    if not _flag("RWKV7_USE_TRITON_T1_CACHE", default=True):
+        return None
+    if (
+        not _triton_ready(state_cache)
+        or state_cache.dtype != torch.float32
+        or state_cache.ndim != 4
+        or state_cache.shape[-2:] != (64, 64)
+        or state_cache.stride(-1) != 1
+        or state_cache.stride(-2) != 64
+        or state_cache.stride(-3) != 64 * 64
+        or slot_ids.ndim != 1
+        or slot_ids.numel() == 0
+        or slot_ids.device != state_cache.device
+        or slot_ids.dtype not in (torch.int32, torch.int64)
+        or not slot_ids.is_contiguous()
+    ):
+        return None
+    other = (w, kk, a, k, v, r)
+    if any(
+        t.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+        or not t.is_contiguous()
+        or t.device != state_cache.device
+        for t in other
+    ):
+        return None
+    b = slot_ids.numel()
+    h = state_cache.shape[1]
+    vdim = state_cache.shape[3]
+    if (
+        w.shape != (b, h, 64)
+        or kk.shape != (b, h, 64)
+        or a.shape != (b, h, 64)
+        or k.shape != (b, h, 64)
+        or r.shape != (b, h, 64)
+        or v.shape != (b, h, vdim)
+    ):
+        return None
+    out = torch.empty((b, h, vdim), device=state_cache.device, dtype=torch.float32)
+    _rwkv7_recurrent_t1_cache_kernel[(b, h)](
+        state_cache,
+        slot_ids,
+        w,
+        kk,
+        a,
+        k,
+        v,
+        r,
+        out,
+        state_cache.stride(0),
+        H=h,
+        D=64,
+        V=vdim,
+        num_warps=4,
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Fused decode token-shift + mix (+ shift-state cache update)
+# ---------------------------------------------------------------------------
+
+
+if HAS_TRITON:
+
+    @triton.jit(do_not_specialize=["numel", "hidden_size"])
+    def _rwkv7_decode_shift_mix6_kernel(
+        cache_ptr,
+        slot_ids_ptr,
+        x_ptr,
+        x_r_ptr,
+        x_w_ptr,
+        x_k_ptr,
+        x_v_ptr,
+        x_a_ptr,
+        x_g_ptr,
+        xr_ptr,
+        xw_ptr,
+        xk_ptr,
+        xv_ptr,
+        xa_ptr,
+        xg_ptr,
+        numel,
+        hidden_size,
+        cache_block_stride,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < numel
+        rows = offsets // hidden_size
+        cols = offsets % hidden_size
+        slot = tl.load(slot_ids_ptr + rows, mask=mask, other=0).to(tl.int64)
+        elem_ty = x_ptr.dtype.element_ty
+        x_val = tl.load(x_ptr + offsets, mask=mask, other=0).to(tl.float32)
+        cached = tl.load(
+            cache_ptr + slot * cache_block_stride + cols, mask=mask, other=0
+        ).to(tl.float32)
+        delta = (cached - x_val).to(elem_ty).to(tl.float32)
+        x_r = tl.load(x_r_ptr + cols, mask=mask, other=0).to(tl.float32)
+        x_w = tl.load(x_w_ptr + cols, mask=mask, other=0).to(tl.float32)
+        x_k = tl.load(x_k_ptr + cols, mask=mask, other=0).to(tl.float32)
+        x_v = tl.load(x_v_ptr + cols, mask=mask, other=0).to(tl.float32)
+        x_a = tl.load(x_a_ptr + cols, mask=mask, other=0).to(tl.float32)
+        x_g = tl.load(x_g_ptr + cols, mask=mask, other=0).to(tl.float32)
+        tl.store(xr_ptr + offsets, x_val + delta * x_r, mask=mask)
+        tl.store(xw_ptr + offsets, x_val + delta * x_w, mask=mask)
+        tl.store(xk_ptr + offsets, x_val + delta * x_k, mask=mask)
+        tl.store(xv_ptr + offsets, x_val + delta * x_v, mask=mask)
+        tl.store(xa_ptr + offsets, x_val + delta * x_a, mask=mask)
+        tl.store(xg_ptr + offsets, x_val + delta * x_g, mask=mask)
+        tl.store(
+            cache_ptr + slot * cache_block_stride + cols,
+            x_val.to(elem_ty),
+            mask=mask,
+        )
+
+    @triton.jit(do_not_specialize=["numel", "hidden_size"])
+    def _rwkv7_decode_shift_mix_k_kernel(
+        cache_ptr,
+        slot_ids_ptr,
+        x_ptr,
+        x_k_ptr,
+        out_ptr,
+        numel,
+        hidden_size,
+        cache_block_stride,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < numel
+        rows = offsets // hidden_size
+        cols = offsets % hidden_size
+        slot = tl.load(slot_ids_ptr + rows, mask=mask, other=0).to(tl.int64)
+        elem_ty = x_ptr.dtype.element_ty
+        x_val = tl.load(x_ptr + offsets, mask=mask, other=0).to(tl.float32)
+        cached = tl.load(
+            cache_ptr + slot * cache_block_stride + cols, mask=mask, other=0
+        ).to(tl.float32)
+        delta = (cached - x_val).to(elem_ty).to(tl.float32)
+        x_k = tl.load(x_k_ptr + cols, mask=mask, other=0).to(tl.float32)
+        # Match eager PyTorch's two bf16 rounding steps: (delta * x_k), then + x.
+        prod = (delta * x_k).to(elem_ty).to(tl.float32)
+        tl.store(out_ptr + offsets, x_val + prod, mask=mask)
+        tl.store(
+            cache_ptr + slot * cache_block_stride + cols,
+            x_val.to(elem_ty),
+            mask=mask,
+        )
+
+
+def _shift_cache_ready(cache, slot_ids, hidden) -> bool:
+    return bool(
+        _triton_ready(hidden)
+        and HAS_TRITON
+        and cache.ndim == 2
+        and cache.is_cuda
+        and cache.dtype == hidden.dtype
+        and hidden.ndim == 2
+        and hidden.is_contiguous()
+        and cache.stride(-1) == 1
+        and cache.shape[1] == hidden.shape[1]
+        and slot_ids.ndim == 1
+        and slot_ids.numel() == hidden.shape[0]
+        and slot_ids.device == hidden.device
+        and slot_ids.dtype in (torch.int32, torch.int64)
+        and slot_ids.is_contiguous()
+        and hidden.shape[1] == cache.shape[1]
+    )
+
+
+def rwkv7_decode_shift_mix6(
+    cache: torch.Tensor,
+    slot_ids: torch.Tensor,
+    hidden: torch.Tensor,
+    x_r: torch.Tensor,
+    x_w: torch.Tensor,
+    x_k: torch.Tensor,
+    x_v: torch.Tensor,
+    x_a: torch.Tensor,
+    x_g: torch.Tensor,
+):
+    if not _flag("RWKV7_USE_TRITON_SHIFT_FUSION", default=True):
+        return None
+    if not _shift_cache_ready(cache, slot_ids, hidden):
+        return None
+    numel = hidden.numel()
+    hidden_size = hidden.shape[-1]
+    outs = [torch.empty_like(hidden) for _ in range(6)]
+    block = min(2048, triton.next_power_of_2(hidden_size))
+    num_warps = 4 if block <= 1024 else 8
+    _rwkv7_decode_shift_mix6_kernel[(triton.cdiv(numel, block),)](
+        cache,
+        slot_ids,
+        hidden,
+        x_r.contiguous(),
+        x_w.contiguous(),
+        x_k.contiguous(),
+        x_v.contiguous(),
+        x_a.contiguous(),
+        x_g.contiguous(),
+        *outs,
+        numel,
+        hidden_size,
+        cache.stride(0),
+        BLOCK_SIZE=block,
+        num_warps=num_warps,
+    )
+    return tuple(outs)
+
+
+def rwkv7_decode_shift_mix_k(
+    cache: torch.Tensor,
+    slot_ids: torch.Tensor,
+    hidden: torch.Tensor,
+    x_k: torch.Tensor,
+):
+    if not _flag("RWKV7_USE_TRITON_SHIFT_FUSION", default=True):
+        return None
+    if not _shift_cache_ready(cache, slot_ids, hidden):
+        return None
+    numel = hidden.numel()
+    hidden_size = hidden.shape[-1]
+    out = torch.empty_like(hidden)
+    block = min(2048, triton.next_power_of_2(hidden_size))
+    num_warps = 4 if block <= 1024 else 8
+    _rwkv7_decode_shift_mix_k_kernel[(triton.cdiv(numel, block),)](
+        cache,
+        slot_ids,
+        hidden,
+        x_k.contiguous(),
+        out,
+        numel,
+        hidden_size,
+        cache.stride(0),
+        BLOCK_SIZE=block,
+        num_warps=num_warps,
+    )
+    return out
+
+
+def rwkv7_decode_fused_available(
+    shift_cache: torch.Tensor,
+    slot_ids: torch.Tensor,
+    hidden: torch.Tensor,
+    recurrent_cache: torch.Tensor,
+) -> bool:
+    """Preflight for the fully fused decode path (shift/mix + direct T1)."""
+    if not (
+        _flag("RWKV7_USE_TRITON_SHIFT_FUSION", True)
+        and _flag("RWKV7_USE_TRITON_T1_CACHE", True)
+    ):
+        return False
+    if not _shift_cache_ready(shift_cache, slot_ids, hidden):
+        return False
+    return bool(
+        HAS_TRITON
+        and recurrent_cache.is_cuda
+        and recurrent_cache.dtype == torch.float32
+        and recurrent_cache.ndim == 4
+        and recurrent_cache.shape[-2:] == (64, 64)
+        and recurrent_cache.stride(-1) == 1
+        and recurrent_cache.stride(-2) == 64
+        and recurrent_cache.stride(-3) == 64 * 64
+    )

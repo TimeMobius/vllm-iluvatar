@@ -35,6 +35,7 @@ from types import SimpleNamespace
 import torch
 
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.parallel_state import (
     init_distributed_environment,
     initialize_model_parallel,
@@ -344,6 +345,9 @@ def _check_checkpoint_coverage() -> None:
                 speculative_config=None,
                 lora_config=None,
                 scheduler_config=None,
+                compilation_config=SimpleNamespace(
+                    cudagraph_mode=CUDAGraphMode.NONE
+                ),
             )
             with torch.device("meta"):
                 model = RWKV7ForCausalLM(vllm_config=vllm_config)
