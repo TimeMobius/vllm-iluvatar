@@ -4,6 +4,7 @@ nav:
     - user_guide/index.md
     - 快速开始: user_guide/quickstart.md
     - 支持模型: user_guide/supported_models.md
+    - RWKV7（XiaoKe-5）适配: rwkv7_xiaoke.md
     - 安装:
       - user_guide/installation/index.md
       - 镜像安装: user_guide/installation/image_installation.md

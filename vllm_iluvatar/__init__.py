@@ -123,6 +123,21 @@ def register_platform() -> str:
     os.environ.setdefault(STARTUP_PATCH_ENV, "1")
     _load_import_compat_patch()
 
+    # Register the out-of-tree RWKV7 HuggingFace config with transformers as
+    # early as possible.  ModelConfig parses config.json before general
+    # plugins are loaded; without this AutoConfig would treat the checkpoint's
+    # configuration_rwkv7.py as remote code and require --trust-remote-code.
+    try:
+        from transformers import AutoConfig
+
+        from vllm_iluvatar.models.rwkv7.configuration_rwkv7 import RWKV7Config
+
+        AutoConfig.register("rwkv7", RWKV7Config, exist_ok=True)
+    except Exception:
+        # Config registration is best-effort at platform activation; the
+        # general plugin installs it into vLLM's registry as well.
+        pass
+
     # Inject Iluvatar env defaults + canonical/legacy readers (needs vllm.envs,
     # so it is done here rather than at .pth-time startup).
     from vllm_iluvatar.envs import apply as _apply_ilu_envs

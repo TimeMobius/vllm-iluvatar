@@ -66,6 +66,7 @@ _OOT_MODEL_PACKAGES = [
     "vllm_iluvatar.models.glm_moe_dsa",
     "vllm_iluvatar.models.minimax_m3",
     "vllm_iluvatar.models.qwen4_exp",
+    "vllm_iluvatar.models.rwkv7",
 ]
 
 __all__ = ["apply_oot_registrations"]

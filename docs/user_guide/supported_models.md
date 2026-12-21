@@ -4,6 +4,10 @@
 
 本文汇总 vLLM v0.27.1 已说明支持或已提供量化配置的模型、精度形态和使用注意事项。
 
+> 另外，插件当前提供了一个**实验性、纯 PyTorch 回退**的 RWKV7（XiaoKe-5）
+> 纯循环架构实现，支持 `mamba_cache_mode=none/align`（不支持 `all`）与
+> eager 模式。详见 [RWKV7（XiaoKe-5）适配](../rwkv7_xiaoke.md)。
+
 
 ## vLLM v0.27.1 支持模型
 
