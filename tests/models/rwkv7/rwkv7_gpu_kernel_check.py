@@ -165,6 +165,71 @@ def test_decode_shift_fusion():
     _ok("decode mix_k cache", (cache.index_select(0, slot_ids) - x).abs().max().item(), 0.0)
 
 
+def test_prefill_shift_fusion():
+    torch.manual_seed(4)
+    H = 40
+    lens = [5, 4, 3]
+    T = sum(lens)
+    slots = 5
+    slot_ids = torch.tensor([0, 3, 4], device=DEV, dtype=torch.int32)
+    base = torch.randn(slots, H + 16, device=DEV, dtype=torch.bfloat16)
+    cache = base[:, :H]
+    initial_cache = cache.index_select(0, slot_ids).clone()
+    has_initial = torch.tensor([1, 0, 1], device=DEV, dtype=torch.int8)
+    cu = torch.tensor([0, 5, 9, 12], device=DEV, dtype=torch.int32)
+    seq_ids = torch.tensor(
+        [0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2], device=DEV, dtype=torch.int32
+    )
+    x = torch.randn(T, H, device=DEV, dtype=torch.bfloat16)
+    params = [torch.randn(H, device=DEV, dtype=torch.bfloat16) for _ in range(6)]
+    # cache after both branches must hold the last token of each sequence
+    got = ops.rwkv7_prefill_shift_mix6(
+        cache, slot_ids, x, cu, seq_ids, has_initial, *params
+    )
+    assert got is not None
+    # reference delta for each sequence (rounded to bf16 like PyTorch)
+    delta = torch.empty_like(x)
+    for i, length in enumerate(lens):
+        bos = int(cu[i].item())
+        if has_initial[i].item():
+            first_delta = initial_cache[i].float() - x[bos].float()
+        else:
+            first_delta = -x[bos].float()
+        delta[bos] = first_delta.to(torch.bfloat16)
+        if length > 1:
+            delta[bos + 1 : bos + length] = (
+                x[bos : bos + length - 1].float()
+                - x[bos + 1 : bos + length].float()
+            ).to(torch.bfloat16)
+    refs = [
+        (x.float() + delta.float() * p.float()).to(torch.bfloat16)
+        for p in params
+    ]
+    diff = max((a.float() - b.float()).abs().max().item() for a, b in zip(got, refs))
+    _ok("prefill mix6 refs", diff, 1e-5)
+    # The shift kernel must not overwrite the cached initial rows: the last
+    # token's write-back is a separate step so the first token's read cannot
+    # race with it.
+    _ok(
+        "prefill mix6 cache unchanged",
+        (cache.index_select(0, slot_ids) - initial_cache).abs().max().item(),
+        0.0,
+    )
+
+    x_k = torch.randn(H, device=DEV, dtype=torch.bfloat16)
+    mixed = ops.rwkv7_prefill_shift_mix_k(
+        cache, slot_ids, x, cu, seq_ids, has_initial, x_k
+    )
+    prod = (delta.float() * x_k.float()).to(torch.bfloat16).float()
+    ref_mixed = (x.float() + prod).to(torch.bfloat16)
+    _ok("prefill mix_k", (mixed.float() - ref_mixed.float()).abs().max().item(), 1e-5)
+    _ok(
+        "prefill mix_k cache unchanged",
+        (cache.index_select(0, slot_ids) - initial_cache).abs().max().item(),
+        0.0,
+    )
+
+
 def main() -> int:
     if not torch.cuda.is_available() or not ops.HAS_TRITON:
         print("SKIP: CUDA/Triton unavailable")
@@ -173,6 +238,7 @@ def main() -> int:
     test_varlen_prefill()
     test_kk_pre_and_epilogue()
     test_decode_shift_fusion()
+    test_prefill_shift_fusion()
     print("ALL GPU KERNEL CHECKS PASSED")
     return 0
 

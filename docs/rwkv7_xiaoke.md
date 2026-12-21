@@ -118,6 +118,10 @@ decode 的 all-initial 检查按共享 metadata 对象缓存，每个 scheduler 
    - `rwkv7_mix6`：六路 token-shift 混合。
    - `rwkv7_decode_shift_mix6` / `rwkv7_decode_shift_mix_k`：decode 路径把
      shift-state 读取、delta 计算、mix、shift-state 写回融合成一个 kernel。
+   - `rwkv7_prefill_shift_mix6` / `rwkv7_prefill_shift_mix_k`：varlen prefill
+     按 token 计算 token-shift 并融合 mix；从持久化 shift cache 读取首 token
+     的初始状态（`has_initial` 为 0 时按零状态），最终 shift 写回由独立步骤
+     完成，避免同一次 kernel 内“首 token 读 cache”和“末 token 写 cache”的竞态。
 3. **varlen packed prefill**：一次投影/FFN 覆盖批内所有 prefill token，
    recurrent 一次 kernel 扫描所有序列；无 per-request per-layer 同步。
 4. **decode CUDA Graph**：纯 decode 批按 batch size 捕获整模型前向；state
@@ -136,6 +140,7 @@ decode 的 all-initial 检查按共享 metadata 对象缓存，每个 scheduler 
 - `RWKV7_USE_TRITON_RECURRENT_T1`、`RWKV7_USE_TRITON_T1_CACHE`
 - `RWKV7_USE_TRITON_KK_PRE`、`RWKV7_USE_TRITON_EPILOGUE`
 - `RWKV7_USE_TRITON_MIX6`、`RWKV7_USE_TRITON_SHIFT_FUSION`
+- `RWKV7_USE_TRITON_PREFILL_SHIFT`
 
 ### 3.4 本机性能摘要
 
@@ -145,12 +150,12 @@ decode 的 all-initial 检查按共享 metadata 对象缓存，每个 scheduler 
 | 配置 | 并发 | TTFT | TPOT | 聚合输出 |
 | --- | ---: | ---: | ---: | ---: |
 | 3B 纯 torch 基线 V1（TP1） | 1 / 8 | 0.844 / 6.284 s | 65.2 / 69.7 ms | 11.2 / 30.3 tok/s |
-| 3B 优化 V2（TP1，4096/8） | 1 / 8 | 0.079 / 0.413 s | 13.3 / 15.1 ms | 65.1 / 288.7 tok/s |
+| 3B 优化 V2（TP1，4096/8） | 1 / 8 | 0.071 / 0.372 s | 13.3 / 14.9 ms | 66.3 / 305.0 tok/s |
 | 3B 优化 V2（TP2，2048/4） | 1 / 4 | 0.083 / 0.220 s | 9.8 / 12.0 ms | 82.7 / 214.7 tok/s |
 | 13B 优化 V2（TP2，2048/4） | 1 / 4 | 0.140 / 0.477 s | 30.9 / 36.2 ms | 29.2 / 79.6 tok/s |
-| 13B 优化 V2（TP4，2048/4） | 1 / 4 | 0.153 / 0.424 s | 21.7 / 26.4 ms | 38.7 / 102.5 tok/s |
+| 13B 优化 V2（TP4，2048/4） | 1 / 4 | 0.128 / 0.406 s | 21.7 / 26.6 ms | 40.0 / 103.6 tok/s |
 
-- 3B 长 prompt（约 2520 tokens）TTFT：9.46s → 0.444s。
+- 3B 长 prompt（约 2520 tokens）TTFT：9.46s → 0.424s。
 - 3B TP1 max-num-seqs=32：C8/C16/C32 聚合 305/414/500 tok/s。
 - prefix cache（3B align，1211-token prompt）：full 0.446s → repeat 0.088s，
   共享前缀+不同后缀 0.296s。

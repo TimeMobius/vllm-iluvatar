@@ -89,6 +89,8 @@ from vllm_iluvatar.models.rwkv7.triton_ops import (
     rwkv7_epilogue,
     rwkv7_kk_pre,
     rwkv7_mix6,
+    rwkv7_prefill_shift_mix6,
+    rwkv7_prefill_shift_mix_k,
     rwkv7_recurrent_prefill,
     rwkv7_recurrent_t1,
     rwkv7_recurrent_t1_cache,
@@ -361,6 +363,9 @@ class RWKV7FeedForward(nn.Module):
         self, hidden_states: torch.Tensor, delta: torch.Tensor
     ) -> torch.Tensor:
         mixed = hidden_states + delta * self.x_k
+        return self._apply_ffn(mixed)
+
+    def forward_prefill_mixed(self, mixed: torch.Tensor) -> torch.Tensor:
         return self._apply_ffn(mixed)
 
     def forward_decode(
@@ -772,6 +777,38 @@ class RWKV7Attention(nn.Module):
         )
         return output, final_state, v_first_out
 
+    def forward_prefill_varlen_mixed(
+        self,
+        mixed,
+        recurrent_state: torch.Tensor,
+        v_first: torch.Tensor | None,
+        cu_seqlens: torch.Tensor,
+        output_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Packed prefill with token-shift/mix produced by a fused kernel."""
+        r, w, k, v, kk, a, g, v_first_out = self._project_mixed(
+            *mixed, v_first
+        )
+        fused_recurrent = rwkv7_recurrent_prefill(
+            r,
+            w,
+            k,
+            v,
+            kk,
+            a,
+            recurrent_state.to(torch.float32),
+            cu_seqlens,
+        )
+        if fused_recurrent is None:
+            raise RuntimeError(
+                "RWKV7 packed prefill requested without a usable Triton scan"
+            )
+        recurrent_output, final_state = fused_recurrent
+        output = self._finalize(
+            recurrent_output, r, k, v, g, output_dtype
+        )
+        return output, final_state, v_first_out
+
     def forward_decode(
         self,
         hidden_states: torch.Tensor,
@@ -1050,36 +1087,64 @@ class RWKV7Block(nn.Module, MambaBase):
     ) -> None:
         """Process all prefill requests in one batch per layer.
 
-        No Python per-request loop and no host synchronization: request
-        boundaries, initial states, and final state rows are all device
-        tensors.  This is used on CUDA/TRITON paths; CPU unit tests keep the
-        reference per-sequence loop.
+        Request boundaries, initial states, and final state rows are device
+        tensors.  On the fused path the token-shift/mix kernels also read the
+        initial shift rows and write the final shift rows in place.
         """
         query_start_loc = attn_metadata.query_start_loc
         seq_lens = attn_metadata.seq_lens
         state_indices = attn_metadata.state_indices_tensor
         req_end = num_decodes + num_prefills
-        cu = (
-            query_start_loc[num_decodes : req_end + 1] - num_decode_tokens
-        ).to(torch.int32)
-        prefill_seq_lens = seq_lens[num_decodes:req_end]
-        query_lens = cu[1:] - cu[:-1]
-        has_initial = prefill_seq_lens > query_lens
-        slots = state_indices[num_decodes:req_end].to(torch.long)
+        meta_key = (
+            id(query_start_loc),
+            _tensor_version(query_start_loc),
+            id(seq_lens),
+            _tensor_version(seq_lens),
+            id(state_indices),
+            _tensor_version(state_indices),
+            num_decodes,
+            num_prefills,
+            num_decode_tokens,
+        )
+        cached_meta = getattr(attn_metadata, "_rwkv7_prefill_meta", None)
+        if cached_meta is None or cached_meta[0] != meta_key:
+            cu = (
+                query_start_loc[num_decodes : req_end + 1] - num_decode_tokens
+            ).to(torch.int32)
+            prefill_seq_lens = seq_lens[num_decodes:req_end]
+            query_lens = cu[1:] - cu[:-1]
+            has_initial = prefill_seq_lens > query_lens
+            has_initial_i8 = has_initial.to(torch.int8)
+            slots = state_indices[num_decodes:req_end].to(torch.long)
+            total_prefill_tokens = int(attn_metadata.num_prefill_tokens)
+            seq_ids = (
+                torch.searchsorted(
+                    cu,
+                    torch.arange(
+                        total_prefill_tokens,
+                        device=cu.device,
+                        dtype=cu.dtype,
+                    ),
+                    right=True,
+                ).to(torch.int32)
+                - 1
+            )
+            entry = (
+                meta_key,
+                cu,
+                has_initial,
+                has_initial_i8,
+                slots,
+                seq_ids,
+            )
+            try:
+                attn_metadata._rwkv7_prefill_meta = entry
+            except Exception:
+                pass
+            cached_meta = entry
+        _, cu, has_initial, has_initial_i8, slots, seq_ids = cached_meta
 
-        attn_shift = self.kv_cache[0].index_select(0, slots).to(
-            hidden_states.dtype
-        )
         recurrent = self.kv_cache[1].index_select(0, slots)
-        ffn_shift = self.kv_cache[2].index_select(0, slots).to(
-            hidden_states.dtype
-        )
-        attn_shift = torch.where(
-            has_initial[:, None], attn_shift, torch.zeros_like(attn_shift)
-        )
-        ffn_shift = torch.where(
-            has_initial[:, None], ffn_shift, torch.zeros_like(ffn_shift)
-        )
         recurrent = torch.where(
             has_initial[:, None, None, None],
             recurrent,
@@ -1094,16 +1159,71 @@ class RWKV7Block(nn.Module, MambaBase):
         if self.pre_norm is not None:
             residual = self.pre_norm(residual)
         attn_input = self.attn_norm(residual)
-        attn_delta = token_shift_with_cache_varlen(
-            attn_input, attn_shift, cu
+        attn_mixed = rwkv7_prefill_shift_mix6(
+            self.kv_cache[0],
+            slots,
+            attn_input,
+            cu,
+            seq_ids,
+            has_initial_i8,
+            self.attn.x_r.squeeze(0).squeeze(0),
+            self.attn.x_w.squeeze(0).squeeze(0),
+            self.attn.x_k.squeeze(0).squeeze(0),
+            self.attn.x_v.squeeze(0).squeeze(0),
+            self.attn.x_a.squeeze(0).squeeze(0),
+            self.attn.x_g.squeeze(0).squeeze(0),
         )
-        attn_out, final_rec, seq_vf_out = self.attn.forward_prefill_varlen(
-            attn_input, attn_delta, recurrent, seq_vf, cu
-        )
+        if attn_mixed is not None:
+            attn_out, final_rec, seq_vf_out = (
+                self.attn.forward_prefill_varlen_mixed(
+                    attn_mixed,
+                    recurrent,
+                    seq_vf,
+                    cu,
+                    attn_input.dtype,
+                )
+            )
+        else:
+            attn_shift = self.kv_cache[0].index_select(0, slots).to(
+                hidden_states.dtype
+            )
+            attn_shift = torch.where(
+                has_initial[:, None],
+                attn_shift,
+                torch.zeros_like(attn_shift),
+            )
+            attn_delta = token_shift_with_cache_varlen(
+                attn_input, attn_shift, cu
+            )
+            attn_out, final_rec, seq_vf_out = self.attn.forward_prefill_varlen(
+                attn_input, attn_delta, recurrent, seq_vf, cu
+            )
         hidden_mid = residual + attn_out
         ffn_input = self.ffn_norm(hidden_mid)
-        ffn_delta = token_shift_with_cache_varlen(ffn_input, ffn_shift, cu)
-        ffn_out = self.ffn.forward_prefill(ffn_input, ffn_delta)
+        ffn_mixed = rwkv7_prefill_shift_mix_k(
+            self.kv_cache[2],
+            slots,
+            ffn_input,
+            cu,
+            seq_ids,
+            has_initial_i8,
+            self.ffn.x_k,
+        )
+        if ffn_mixed is not None:
+            ffn_out = self.ffn.forward_prefill_mixed(ffn_mixed)
+        else:
+            ffn_shift = self.kv_cache[2].index_select(0, slots).to(
+                hidden_states.dtype
+            )
+            ffn_shift = torch.where(
+                has_initial[:, None],
+                ffn_shift,
+                torch.zeros_like(ffn_shift),
+            )
+            ffn_delta = token_shift_with_cache_varlen(
+                ffn_input, ffn_shift, cu
+            )
+            ffn_out = self.ffn.forward_prefill(ffn_input, ffn_delta)
         hidden_out = hidden_mid + ffn_out
 
         last = (cu[1:] - 1).to(torch.long)

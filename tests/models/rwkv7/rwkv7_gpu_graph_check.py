@@ -75,7 +75,12 @@ def _build_model():
     return model, vc, cfg
 
 
-def _new_meta(num_seqs: int, lens: list[int], state_slots: list[int]):
+def _new_meta(
+    num_seqs: int,
+    lens: list[int],
+    state_slots: list[int],
+    seq_lens: list[int] | None = None,
+):
     cu = [0]
     for length in lens:
         cu.append(cu[-1] + length)
@@ -85,7 +90,11 @@ def _new_meta(num_seqs: int, lens: list[int], state_slots: list[int]):
         num_decodes=0,
         num_decode_tokens=0,
         query_start_loc=torch.tensor(cu, dtype=torch.int32, device="cuda"),
-        seq_lens=torch.tensor(lens, dtype=torch.int32, device="cuda"),
+        seq_lens=torch.tensor(
+            lens if seq_lens is None else seq_lens,
+            dtype=torch.int32,
+            device="cuda",
+        ),
         state_indices_tensor=torch.tensor(
             state_slots, dtype=torch.int32, device="cuda"
         ),
@@ -140,26 +149,32 @@ def _run_decode(model, vc, ids, slots):
 
 def _check_varlen_prefill(model, vc):
     ids = torch.randint(0, 256, (12,), device="cuda")
-    meta = _new_meta(2, [5, 7], [2, 5])
-    _bind_caches(model)
-    _random_states(model, 11)
-    os.environ["RWKV7_USE_VARLEN_PREFILL"] = "0"
-    out_fallback = _run_prefill(model, vc, ids, meta).clone()
-    state_fallback = [
-        tuple(t.clone() for t in layer.kv_cache) for layer in model.layers
-    ]
-    _bind_caches(model)
-    _random_states(model, 11)
-    os.environ["RWKV7_USE_VARLEN_PREFILL"] = "1"
-    out_varlen = _run_prefill(model, vc, ids, meta).clone()
-    out_diff = (out_fallback - out_varlen).abs().max().item()
-    state_diff = max(
-        (a - b).abs().max().item()
-        for fa, fb in zip(state_fallback, (layer.kv_cache for layer in model.layers))
-        for a, b in zip(fa, fb)
-    )
-    print(f"ok varlen prefill vs per-seq fallback: out={out_diff:.3e} state={state_diff:.3e}")
-    assert out_diff < 1e-4 and state_diff < 1e-4
+    for label, seq_lens in (("fresh", None), ("initial", [5 + 3, 7 + 5])):
+        meta = _new_meta(2, [5, 7], [2, 5], seq_lens=seq_lens)
+        _bind_caches(model)
+        _random_states(model, 11)
+        os.environ["RWKV7_USE_VARLEN_PREFILL"] = "0"
+        out_fallback = _run_prefill(model, vc, ids, meta).clone()
+        state_fallback = [
+            tuple(t.clone() for t in layer.kv_cache) for layer in model.layers
+        ]
+        _bind_caches(model)
+        _random_states(model, 11)
+        os.environ["RWKV7_USE_VARLEN_PREFILL"] = "1"
+        out_varlen = _run_prefill(model, vc, ids, meta).clone()
+        out_diff = (out_fallback - out_varlen).abs().max().item()
+        state_diff = max(
+            (a - b).abs().max().item()
+            for fa, fb in zip(
+                state_fallback, (layer.kv_cache for layer in model.layers)
+            )
+            for a, b in zip(fa, fb)
+        )
+        print(
+            f"ok varlen prefill ({label}) vs per-seq fallback: "
+            f"out={out_diff:.3e} state={state_diff:.3e}"
+        )
+        assert out_diff < 1e-4 and state_diff < 1e-4
 
 
 def _check_decode_graph(model, vc):

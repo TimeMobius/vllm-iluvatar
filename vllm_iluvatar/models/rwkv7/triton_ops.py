@@ -659,6 +659,8 @@ __all__ = [
     "rwkv7_mix6",
     "rwkv7_recurrent_prefill",
     "rwkv7_recurrent_t1",
+    "rwkv7_prefill_shift_mix6",
+    "rwkv7_prefill_shift_mix_k",
     "rwkv7_recurrent_t1_cache",
 ]
 
@@ -1002,3 +1004,228 @@ def rwkv7_decode_fused_available(
         and recurrent_cache.stride(-2) == 64
         and recurrent_cache.stride(-3) == 64 * 64
     )
+
+
+# ---------------------------------------------------------------------------
+# Fused varlen prefill token-shift + mix (+ shift-state cache read/write)
+# ---------------------------------------------------------------------------
+
+
+if HAS_TRITON:
+
+    @triton.jit(do_not_specialize=["hidden_size"])
+    def _rwkv7_prefill_shift_mix6_kernel(
+        cache_ptr,
+        slot_ids_ptr,
+        x_ptr,
+        cu_ptr,
+        seq_ids_ptr,
+        has_initial_ptr,
+        x_r_ptr,
+        x_w_ptr,
+        x_k_ptr,
+        x_v_ptr,
+        x_a_ptr,
+        x_g_ptr,
+        xr_ptr,
+        xw_ptr,
+        xk_ptr,
+        xv_ptr,
+        xa_ptr,
+        xg_ptr,
+        hidden_size,
+        cache_block_stride,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        token_idx = tl.program_id(0).to(tl.int64)
+        cols = tl.arange(0, BLOCK_SIZE)
+        mask = cols < hidden_size
+        seq = tl.load(seq_ids_ptr + token_idx).to(tl.int64)
+        first = tl.load(cu_ptr + seq).to(tl.int64)
+        is_first = token_idx == first
+        has_init = tl.load(has_initial_ptr + seq).to(tl.int32) != 0
+        slot = tl.load(slot_ids_ptr + seq).to(tl.int64)
+        elem_ty = x_ptr.dtype.element_ty
+        x_val = tl.load(
+            x_ptr + token_idx * hidden_size + cols, mask=mask, other=0
+        ).to(tl.float32)
+        cached = tl.load(
+            cache_ptr + slot * cache_block_stride + cols, mask=mask, other=0
+        ).to(tl.float32)
+        prev = tl.load(
+            x_ptr + (token_idx - 1) * hidden_size + cols,
+            mask=mask & (token_idx > 0),
+            other=0,
+        ).to(tl.float32)
+        init_val = tl.where(has_init, cached, 0.0)
+        delta = tl.where(is_first, init_val - x_val, prev - x_val)
+        delta = delta.to(elem_ty).to(tl.float32)
+        x_r = tl.load(x_r_ptr + cols, mask=mask, other=0).to(tl.float32)
+        x_w = tl.load(x_w_ptr + cols, mask=mask, other=0).to(tl.float32)
+        x_k = tl.load(x_k_ptr + cols, mask=mask, other=0).to(tl.float32)
+        x_v = tl.load(x_v_ptr + cols, mask=mask, other=0).to(tl.float32)
+        x_a = tl.load(x_a_ptr + cols, mask=mask, other=0).to(tl.float32)
+        x_g = tl.load(x_g_ptr + cols, mask=mask, other=0).to(tl.float32)
+        base = token_idx * hidden_size + cols
+        tl.store(xr_ptr + base, x_val + delta * x_r, mask=mask)
+        tl.store(xw_ptr + base, x_val + delta * x_w, mask=mask)
+        tl.store(xk_ptr + base, x_val + delta * x_k, mask=mask)
+        tl.store(xv_ptr + base, x_val + delta * x_v, mask=mask)
+        tl.store(xa_ptr + base, x_val + delta * x_a, mask=mask)
+        tl.store(xg_ptr + base, x_val + delta * x_g, mask=mask)
+
+    @triton.jit(do_not_specialize=["hidden_size"])
+    def _rwkv7_prefill_shift_mix_k_kernel(
+        cache_ptr,
+        slot_ids_ptr,
+        x_ptr,
+        cu_ptr,
+        seq_ids_ptr,
+        has_initial_ptr,
+        x_k_ptr,
+        out_ptr,
+        hidden_size,
+        cache_block_stride,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        token_idx = tl.program_id(0).to(tl.int64)
+        cols = tl.arange(0, BLOCK_SIZE)
+        mask = cols < hidden_size
+        seq = tl.load(seq_ids_ptr + token_idx).to(tl.int64)
+        first = tl.load(cu_ptr + seq).to(tl.int64)
+        is_first = token_idx == first
+        has_init = tl.load(has_initial_ptr + seq).to(tl.int32) != 0
+        slot = tl.load(slot_ids_ptr + seq).to(tl.int64)
+        elem_ty = x_ptr.dtype.element_ty
+        x_val = tl.load(
+            x_ptr + token_idx * hidden_size + cols, mask=mask, other=0
+        ).to(tl.float32)
+        cached = tl.load(
+            cache_ptr + slot * cache_block_stride + cols, mask=mask, other=0
+        ).to(tl.float32)
+        prev = tl.load(
+            x_ptr + (token_idx - 1) * hidden_size + cols,
+            mask=mask & (token_idx > 0),
+            other=0,
+        ).to(tl.float32)
+        init_val = tl.where(has_init, cached, 0.0)
+        delta = tl.where(is_first, init_val - x_val, prev - x_val)
+        delta = delta.to(elem_ty).to(tl.float32)
+        x_k = tl.load(x_k_ptr + cols, mask=mask, other=0).to(tl.float32)
+        prod = (delta * x_k).to(elem_ty).to(tl.float32)
+        base = token_idx * hidden_size + cols
+        tl.store(out_ptr + base, x_val + prod, mask=mask)
+
+
+def _prefill_shift_ready(cache, slot_ids, hidden, cu, seq_ids, has_initial) -> bool:
+    return bool(
+        _triton_ready(hidden)
+        and HAS_TRITON
+        and hidden.ndim == 2
+        and hidden.is_contiguous()
+        and hidden.shape[0] > 0
+        and cache.ndim == 2
+        and cache.is_cuda
+        and cache.dtype == hidden.dtype
+        and cache.stride(-1) == 1
+        and cache.shape[1] == hidden.shape[1]
+        and slot_ids.ndim == 1
+        and slot_ids.device == hidden.device
+        and slot_ids.dtype in (torch.int32, torch.int64)
+        and slot_ids.is_contiguous()
+        and cu.ndim == 1
+        and cu.dtype == torch.int32
+        and cu.device == hidden.device
+        and cu.is_contiguous()
+        and cu.numel() == slot_ids.numel() + 1
+        and seq_ids.ndim == 1
+        and seq_ids.dtype == torch.int32
+        and seq_ids.device == hidden.device
+        and seq_ids.is_contiguous()
+        and seq_ids.numel() == hidden.shape[0]
+        and has_initial.ndim == 1
+        and has_initial.dtype == torch.int8
+        and has_initial.device == hidden.device
+        and has_initial.numel() == slot_ids.numel()
+        and has_initial.is_contiguous()
+    )
+
+
+def rwkv7_prefill_shift_mix6(
+    cache: torch.Tensor,
+    slot_ids: torch.Tensor,
+    hidden: torch.Tensor,
+    cu: torch.Tensor,
+    seq_ids: torch.Tensor,
+    has_initial: torch.Tensor,
+    x_r: torch.Tensor,
+    x_w: torch.Tensor,
+    x_k: torch.Tensor,
+    x_v: torch.Tensor,
+    x_a: torch.Tensor,
+    x_g: torch.Tensor,
+):
+    if not _flag("RWKV7_USE_TRITON_PREFILL_SHIFT", default=True):
+        return None
+    if not _prefill_shift_ready(
+        cache, slot_ids, hidden, cu, seq_ids, has_initial
+    ):
+        return None
+    hidden_size = hidden.shape[1]
+    outs = [torch.empty_like(hidden) for _ in range(6)]
+    block = triton.next_power_of_2(hidden_size)
+    _rwkv7_prefill_shift_mix6_kernel[(hidden.shape[0],)](
+        cache,
+        slot_ids,
+        hidden,
+        cu,
+        seq_ids,
+        has_initial,
+        x_r.contiguous(),
+        x_w.contiguous(),
+        x_k.contiguous(),
+        x_v.contiguous(),
+        x_a.contiguous(),
+        x_g.contiguous(),
+        *outs,
+        hidden_size,
+        cache.stride(0),
+        BLOCK_SIZE=block,
+        num_warps=8,
+    )
+    return tuple(outs)
+
+
+def rwkv7_prefill_shift_mix_k(
+    cache: torch.Tensor,
+    slot_ids: torch.Tensor,
+    hidden: torch.Tensor,
+    cu: torch.Tensor,
+    seq_ids: torch.Tensor,
+    has_initial: torch.Tensor,
+    x_k: torch.Tensor,
+):
+    if not _flag("RWKV7_USE_TRITON_PREFILL_SHIFT", default=True):
+        return None
+    if not _prefill_shift_ready(
+        cache, slot_ids, hidden, cu, seq_ids, has_initial
+    ):
+        return None
+    hidden_size = hidden.shape[1]
+    out = torch.empty_like(hidden)
+    block = triton.next_power_of_2(hidden_size)
+    _rwkv7_prefill_shift_mix_k_kernel[(hidden.shape[0],)](
+        cache,
+        slot_ids,
+        hidden,
+        cu,
+        seq_ids,
+        has_initial,
+        x_k.contiguous(),
+        out,
+        hidden_size,
+        cache.stride(0),
+        BLOCK_SIZE=block,
+        num_warps=8,
+    )
+    return out
