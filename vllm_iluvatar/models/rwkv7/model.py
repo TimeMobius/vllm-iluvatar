@@ -1173,7 +1173,11 @@ class RWKV7Block(nn.Module, MambaBase):
                 "RWKV7 fused attention decode path became unavailable mid-step"
             )
 
-        if not HAS_TRITON or self.kv_cache[1].shape[-2:] != (64, 64):
+        if (
+            not HAS_TRITON
+            or self.kv_cache[1].shape[-2:] != (64, 64)
+            or not _env_flag("RWKV7_USE_TRITON_T1_CACHE", True)
+        ):
             attn_shift = self.kv_cache[0].index_select(0, slot_ids).to(
                 hidden_states.dtype
             )
@@ -1393,6 +1397,7 @@ class RWKV7Block(nn.Module, MambaBase):
         if num_prefills > 0:
             if (
                 _env_flag("RWKV7_USE_VARLEN_PREFILL", True)
+                and _env_flag("RWKV7_USE_TRITON_PREFILL", True)
                 and HAS_TRITON
                 and hidden_states.is_cuda
             ):
@@ -1604,24 +1609,27 @@ class RWKV7Model(nn.Module):
                     kv[2].index_select(0, static_slots).clone(),
                 )
             )
-        side = torch.cuda.Stream()
-        side.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(side):
-            for _ in range(2):
-                self._decode_graph_body(static_ids, static_slots)
-        torch.cuda.current_stream().wait_stream(side)
-        torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            output = self._decode_graph_body(static_ids, static_slots)
-        torch.cuda.synchronize()
-        for layer, snap in zip(self.layers, snapshots):
-            kv = layer.kv_cache
-            kv[0].index_copy_(0, static_slots, snap[0])
-            kv[1].index_copy_(0, static_slots, snap[1])
-            kv[2].index_copy_(0, static_slots, snap[2])
-        torch.cuda.synchronize()
-        return graph, output
+        try:
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                for _ in range(2):
+                    self._decode_graph_body(static_ids, static_slots)
+            torch.cuda.current_stream().wait_stream(side)
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                output = self._decode_graph_body(static_ids, static_slots)
+            torch.cuda.synchronize()
+            return graph, output
+        finally:
+            # Restore the rows touched by warmup/capture, even on failure.
+            for layer, snap in zip(self.layers, snapshots):
+                kv = layer.kv_cache
+                kv[0].index_copy_(0, static_slots, snap[0])
+                kv[1].index_copy_(0, static_slots, snap[1])
+                kv[2].index_copy_(0, static_slots, snap[2])
+            torch.cuda.synchronize()
 
     def forward(
         self,

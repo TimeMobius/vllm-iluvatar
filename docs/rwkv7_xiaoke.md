@@ -1,213 +1,232 @@
-# RWKV7 / XiaoKe-5 support in vllm-iluvatar
+# RWKV7 / XiaoKe-5 支持与性能优化说明
 
-This document describes the out-of-tree RWKV7 implementation added to the
-vllm-iluvatar plugin for the XiaoKe-5 models:
+本文描述 vllm-iluvatar 插件中面向 XiaoKe-5 的 out-of-tree RWKV7 实现：
 
 - `/hikscale/models/XiaoKe/Xiaoke-5-3B-2611`
 - `/hikscale/models/XiaoKe/Xiaoke-5-13B-2608`
 
-The implementation is plugin-side only.  The community vLLM source tree is
-not modified.
+实现全部在插件内完成，不修改社区 vLLM 源码。
 
-## 1. Architecture and provenance
+## 1. 架构与来源
 
-RWKV7 here is the HuggingFace `RWKV7ForCausalLM` architecture
-(`model_type="rwkv7"`), not the older RWKV-5/6 token-shift models:
+本实现对应 HuggingFace `RWKV7ForCausalLM`（`model_type="rwkv7"`），不是旧版
+RWKV-5/6：
 
-- no attention matrix and no KV cache;
-- each block has three per-request states:
-  1. attention token-shift state `[hidden_size]`;
-  2. recurrent state `[num_heads / TP, head_dim, value_dim / num_heads]` in
-     FP32;
-  3. FFN token-shift state `[hidden_size]`;
-- `v_first` (layer 0's raw value projection) is passed between layers inside
-  one forward pass; it is not part of the Mamba state;
-- layer 0 additionally has a `pre_norm` LayerNorm when `norm_first` is true.
+- 无 attention 矩阵、无 KV cache；
+- 每层三个每请求状态：
+  1. attention token-shift state（`[hidden_size]`，按 model dtype 存储）；
+  2. recurrent state（`[num_heads/TP, head_dim, value_dim/num_heads]`，FP32）；
+  3. FFN token-shift state（`[hidden_size]`，model dtype）；
+- layer 0 的 raw value 投影 `v_first` 在层间传递，不属于 Mamba state；
+- 当 `norm_first=True` 时 layer 0 额外有 `pre_norm` LayerNorm。
 
-Sources used for this port:
-
-| Source | Role |
+| 来源 | 作用 |
 | --- | --- |
-| `Xiaoke-5-3B-2611/modeling_rwkv7.py` and `configuration_rwkv7.py` | HF reference semantics used for CPU parity tests and checkpoint format |
-| <https://github.com/TimeMobius/vllm/tree/codex/rwkv7-sp-fast> (`/mnt/data/Codes/reference/vllm-rwkv7-nvidia`) | vLLM RWKV7 model/state/TP structure and CUDA/Triton optimisations |
-| `/hikscale/infer/Codes/xiaoke-vllm/vllm-ascend` | Ascend RWKV7/AscendC/Triton implementation and prior optimization notes |
-| vLLM v0.27.1 (`/mnt/data/Codes/vllm`) and vllm-iluvatar release/v0.27.1 | MambaBase/MambaSpec/LinearAttentionMetadata integration points |
+| `Xiaoke-5-3B-2611/modeling_rwkv7.py`、`configuration_rwkv7.py` | HF 参考语义与 checkpoint 格式；CPU 对拍基准 |
+| <https://github.com/TimeMobius/vllm/tree/codex/rwkv7-sp-fast>（`/mnt/data/Codes/reference/vllm-rwkv7-nvidia`） | vLLM RWKV7 模型/状态/TP 结构、Triton/FLA 内核与优化思路 |
+| `/hikscale/infer/Codes/xiaoke-vllm/vllm-ascend` | 昇腾 RWKV7 实现、tokenizer/renderer/parser 与优化/踩坑记录 |
+| vLLM v0.27.1（`/mnt/data/Codes/vllm`）与 vllm-iluvatar release/v0.27.1 | MambaBase/MambaSpec/LinearAttentionMetadata 接入点 |
 
-The NVIDIA branch targets a newer vLLM revision with prefill-checkpoint
-extensions (`num_prefill_checkpoint_blocks`, checkpoint metadata, `all` cache
-mode).  Those extensions are not present in vLLM v0.27.1 and are deliberately
-not used here.  The first port is a correctness-first pure PyTorch
-implementation; NVIDIA/CoreX fused kernels can be added later behind flags
-without changing the state layout or public model interface.
+NVIDIA 分支面向比 v0.27.1 更新的 vLLM（含 prefill checkpoint 扩展、`all`
+cache 模式）；本实现明确不使用这些字段，支持 `none` 与 `align`，拒绝 `all`。
 
-## 2. Repository integration
+## 2. 仓库集成
 
-New files:
+新增文件：
 
-- `vllm_iluvatar/models/rwkv7/configuration_rwkv7.py` — HF config.
-- `vllm_iluvatar/models/rwkv7/model.py` — model, blocks, attention, FFN,
-  state hooks, `register_model()`.
-- `vllm_iluvatar/models/rwkv7/plugin_config.py` — config registration and
-  cache/compilation defaults.
-- `vllm_iluvatar/ilu_patch/general_patches/patch_rwkv7.py` — maps
-  `RWKV7ForCausalLM` to the plugin config handler and registers the config.
-- `tests/models/rwkv7/rwkv7_cpu_reference_check.py` — CPU parity and
-  checkpoint coverage check.
-- `scripts/serve_xiaoke.sh` — serving launcher for 3B/13B.
+- `vllm_iluvatar/models/rwkv7/configuration_rwkv7.py` — HF config。
+- `vllm_iluvatar/models/rwkv7/model.py` — 模型、block、状态缓存、TP、varlen
+  prefill、decode/logits CUDA Graph、权重加载与 `register_model()`。
+- `vllm_iluvatar/models/rwkv7/triton_ops.py` — RWKV7 Triton 内核与 PyTorch
+  回退封装（全部可用环境变量单独关闭）。
+- `vllm_iluvatar/models/rwkv7/plugin_config.py` — config 注册、Mamba cache
+  默认策略与 eager 默认值。
+- `vllm_iluvatar/ilu_patch/general_patches/patch_rwkv7.py` — 注册
+  `MODELS_CONFIG_MAP["RWKV7ForCausalLM"]` 与 `rwkv7` config。
+- 前端（见 §4）：`vllm_iluvatar/tokenizers/rwkv.py`、
+  `vllm_iluvatar/renderers/rwkv.py`、
+  `vllm_iluvatar/reasoning/rwkv_reasoning_parser.py`、
+  `vllm_iluvatar/tool_parsers/rwkv_tool_parser.py`、集中注册模块与
+  `patch_rwkv7_frontend.py`。
+- 测试：`tests/models/rwkv7/`（CPU 对拍、GPU kernel、GPU graph/varlen、前端）。
+- 启动脚本：`scripts/serve_xiaoke.sh`。
 
-Existing files touched:
+已有文件改动：
 
-- `vllm_iluvatar/ilu_register/__init__.py` — adds
-  `vllm_iluvatar.models.rwkv7` to `_OOT_MODEL_PACKAGES`.
-- `vllm_iluvatar/__init__.py` — registers `rwkv7` with `transformers.AutoConfig`
-  at platform activation so `config.json` loads without
-  `--trust-remote-code`.
+- `vllm_iluvatar/ilu_register/__init__.py` — 将 `vllm_iluvatar.models.rwkv7`
+  加入 `_OOT_MODEL_PACKAGES`。
+- `vllm_iluvatar/__init__.py` — platform 激活时即注册 `rwkv7` 到
+  `transformers.AutoConfig`，无 `--trust-remote-code` 也可解析 config。
 
-## 3. vLLM integration
+## 3. vLLM 集成与优化
 
-### 3.1 State and metadata
+### 3.1 状态与 metadata
 
-Each `RWKV7Block` is a `MambaBase` layer with `mamba_type=LINEAR`.  Its three
-states are exposed as one `MambaSpec` in the fixed order
-`(attn_shift, recurrent, ffn_shift)`.  All three are FP32 and use the temporal
-copy function (`get_temporal_copy_spec`), so vLLM's generic state cache
-allocation, block-aligned state copying, and prefix caching work without core
-changes.
+每个 `RWKV7Block` 是 `MambaBase`，`mamba_type=LINEAR`，三个 state 作为同一个
+`MambaSpec` 暴露，顺序固定 `(attn_shift, recurrent, ffn_shift)`，copy func 为
+`(get_temporal_copy_spec,)*3`，因此 vLLM 的状态缓存分配、align 跨块搬运、
+prefix caching 均无需改核心。
 
-Metadata comes from the community `LinearAttentionMetadata`:
-`num_decodes`, `num_prefills`, `query_start_loc`, `seq_lens`, and
-`state_indices_tensor`.  The model computes
-`context_len = seq_len - query_len` per request:
+metadata 使用社区 `LinearAttentionMetadata`（`query_start_loc`、`seq_lens`、
+`state_indices_tensor` 等）。每请求上下文长度由
+`context_len = seq_len - query_len` 推出：
 
-- `context_len == 0` → start from zero state (new request or first chunk);
-- `context_len > 0` → read state from the request's state slot (continuation,
-  chunked prefill, prefix-cache hit, or normal decode).
+- `context_len == 0` 从零状态开始（新请求/首 chunk/单 token 新 prompt）；
+- `context_len > 0` 读取 state slot（续 chunk、prefix hit、decode）。
 
-This also handles the subtle case where vLLM classifies a brand-new
-one-token prompt as a decode request (`seq_lens == 1`): its slot is zeroed
-before use instead of consuming stale data from a previous request.
+decode 的 all-initial 检查按共享 metadata 对象缓存，每个 scheduler step 最多
+一次小同步；varlen prefill 路径完全不调用 `.item()`。
 
-### 3.2 Cache modes and runner
+### 3.2 缓存模式与 Runner
 
-| Feature | Status |
+| 特性 | 状态 |
 | --- | --- |
-| `mamba_cache_mode=none` (no prefix caching) | Supported; `mamba_block_size=max_model_len` |
-| `mamba_cache_mode=align` (`--enable-prefix-caching`) | Supported; scheduler splits prefill at block boundaries and the V1 runner copies state between blocks |
-| `mamba_cache_mode=all` | Rejected with `NotImplementedError` (vLLM 0.27.1 lacks the required checkpoint metadata) |
-| Model Runner V1 | Default for attention-free models; supported |
-| Model Runner V2 | Not default; explicit `VLLM_USE_V2_MODEL_RUNNER=1` is wired to `MambaHybridModelState` for align state migration |
-| Compile / CUDA graph | Disabled by default for RWKV7 (eager).  `VLLM_ILUVATAR_RWKV7_ENABLE_COMPILE=1` keeps explicit user settings, but compiled/full-graph paths are not yet validated |
-| Tensor parallelism | Head-sharded projections/LoRAs; state shape uses `num_heads / TP`; 3B tested structurally at TP=1, 13B designed for TP=2 |
-| Pipeline parallelism | Unsupported (explicit error) |
-| Speculative decoding | Unsupported (explicit error) |
-| LoRA adapters | Unsupported (explicit error) |
-| KV transfer / PD disaggregation | Not supported by this model integration |
+| `mamba_cache_mode=none` | 支持；`mamba_block_size=max_model_len` |
+| `mamba_cache_mode=align` + `--enable-prefix-caching` | 支持；3B/13B 均实测命中 |
+| `mamba_cache_mode=all` | 显式 `NotImplementedError` |
+| Model Runner V1 | 支持 |
+| Model Runner V2（`VLLM_USE_V2_MODEL_RUNNER=1`） | 支持，实测显著快于 V1；建议默认 |
+| vLLM 自带 compile / CUDA graph | 未启用；`cudagraph_mode` 必须为 `NONE`，否则模型构造拒绝 |
+| 私有 decode CUDA Graph | 支持（按 batch size 懒捕获，纯 decode 批）；与 prefix cache/align、TP 兼容 |
+| 私有 logits CUDA Graph | 支持（TP=1，decode 步） |
+| Tensor Parallel | 支持（3B TP=1/2，13B TP=2/4 实测；头维按 TP 切分） |
+| Pipeline Parallel | 不支持（显式报错） |
+| Speculative decoding / LoRA adapter | 不支持（显式报错） |
+| KV connector / PD 分离 | 未支持 |
 
-The `RWKV7ModelConfig` handler extends vLLM's in-tree `MambaModelConfig`:
+`RWKV7ModelConfig`（继承 `MambaModelConfig`）负责：
 
-- prefix caching enabled → default `mamba_cache_mode=align`,
-  `mamba_block_size=cache_config.block_size`;
-- prefix caching disabled → `mamba_cache_mode=none`,
-  `mamba_block_size=max_model_len`;
-- user compile/CUDA-graph defaults are overridden to eager unless
-  `VLLM_ILUVATAR_RWKV7_ENABLE_COMPILE=1`.
+- prefix caching 开启时默认 `mamba_cache_mode=align`、
+  `mamba_block_size=cache_config.block_size`；
+- 关闭时 `mamba_cache_mode=none`、`mamba_block_size=max_model_len`；
+- 未设置编译选项时默认 eager（`mode=0`、`cudagraph_mode=NONE`）。
+  设置 `VLLM_ILUVATAR_RWKV7_ENABLE_COMPILE=1` 会保留用户显式编译设置，但
+  vLLM 自身的 full graph/compile 尚未适配。
 
-### 3.3 Weight loading
+### 3.3 性能优化（实测有效）
 
-The XiaoKe checkpoints use the canonical HF names (`model.embed_tokens.weight`,
-`model.layers.N.attn.w_lora.lora.0.weight`, ...).  The plugin modules use the
-same names and shapes, so `AutoWeightsLoader` loads them directly with no
-alias/transpose table.  The CPU check validates that all 1,059 tensors of the
-3B checkpoint and all 2,016 tensors of the 13B checkpoint are covered with
-matching shapes.
+1. **Triton recurrent 内核**
+   - `rwkv7_recurrent_t1` / `rwkv7_recurrent_t1_cache`：T=1 decode 的
+     `sa` 归约、state 更新与输出归约融合；`t1_cache` 直接读写持久化 FP32
+     cache（去掉 gather/scatter）。
+   - `rwkv7_recurrent_prefill`：varlen packed scan（`cu_seqlens`），按 V 维
+     切分（默认 `BV=16`，`num_warps=2`），长 prefill 相比纯 torch 逐 token
+     循环提升一个数量级。
+2. **elementwise 融合**
+   - `rwkv7_kk_pre`：normalize + k_a 修正；输出 FP32 k/kk。
+   - `rwkv7_epilogue`：per-head GroupNorm + `r_k` correction + gating。
+   - `rwkv7_mix6`：六路 token-shift 混合。
+   - `rwkv7_decode_shift_mix6` / `rwkv7_decode_shift_mix_k`：decode 路径把
+     shift-state 读取、delta 计算、mix、shift-state 写回融合成一个 kernel。
+3. **varlen packed prefill**：一次投影/FFN 覆盖批内所有 prefill token，
+   recurrent 一次 kernel 扫描所有序列；无 per-request per-layer 同步。
+4. **decode CUDA Graph**：纯 decode 批按 batch size 捕获整模型前向；state
+   slot ids 在 replay 前写入 device tensor，捕获前对触及的 state 行做快照并在
+   `finally` 中恢复，避免污染触发捕获的请求。logits 投影单独按 batch 捕获。
+5. **Model Runner V2**：更低的 CPU 调度开销，C1 TPOT 从 V1 的 14.6ms 降到
+   13.3ms（3B TP1）与 9.8ms（3B TP2）。
+6. **状态 dtype**：token-shift 状态使用 model dtype（bf16），recurrent 保持
+   FP32，减少 cache 与转换开销且不丢精度。
 
-## 4. Launching
+环境开关（默认均为 1；设为 0 回退对应实现，便于 A/B 与排障）：
 
-Inside the SDK 5.0.0 development container:
+- `RWKV7_USE_DECODE_GRAPH`、`RWKV7_USE_LOGITS_GRAPH`
+- `RWKV7_USE_VARLEN_PREFILL`、`RWKV7_USE_TRITON_PREFILL`、
+  `RWKV7_PREFILL_BV`（默认 16）、`RWKV7_PREFILL_WARPS`（默认 2）
+- `RWKV7_USE_TRITON_RECURRENT_T1`、`RWKV7_USE_TRITON_T1_CACHE`
+- `RWKV7_USE_TRITON_KK_PRE`、`RWKV7_USE_TRITON_EPILOGUE`
+- `RWKV7_USE_TRITON_MIX6`、`RWKV7_USE_TRITON_SHIFT_FUSION`
+
+### 3.4 本机性能摘要
+
+环境：6× BI-V150 32GB、SDK 5.0.0、vLLM 0.27.1；测试条件与完整表格见
+`/mnt/data/Codes/benchmarks/README.md`。
+
+| 配置 | 并发 | TTFT | TPOT | 聚合输出 |
+| --- | ---: | ---: | ---: | ---: |
+| 3B 纯 torch 基线 V1（TP1） | 1 / 8 | 0.844 / 6.284 s | 65.2 / 69.7 ms | 11.2 / 30.3 tok/s |
+| 3B 优化 V2（TP1，4096/8） | 1 / 8 | 0.079 / 0.413 s | 13.3 / 15.1 ms | 65.1 / 288.7 tok/s |
+| 3B 优化 V2（TP2，2048/4） | 1 / 4 | 0.083 / 0.220 s | 9.8 / 12.0 ms | 82.7 / 214.7 tok/s |
+| 13B 优化 V2（TP2，2048/4） | 1 / 4 | 0.140 / 0.477 s | 30.9 / 36.2 ms | 29.2 / 79.6 tok/s |
+| 13B 优化 V2（TP4，2048/4） | 1 / 4 | 0.153 / 0.424 s | 21.7 / 26.4 ms | 38.7 / 102.5 tok/s |
+
+- 3B 长 prompt（约 2520 tokens）TTFT：9.46s → 0.444s。
+- 3B TP1 max-num-seqs=32：C8/C16/C32 聚合 305/414/500 tok/s。
+- prefix cache（3B align，1211-token prompt）：full 0.446s → repeat 0.088s，
+  共享前缀+不同后缀 0.296s。
+- 正确性：3B/13B 输出与 HF 参考一致；CUDA Graph vs eager 输出/状态误差
+  ≤ 1e-7（bf16 多数为 0）。
+
+## 4. 前端：Tokenizer / Renderer / Reasoning / Tool Parser
+
+模型目录自带自定义 `RwkvTokenizer`（`auto_map`）与旧版/新版 chat template。
+插件提供独立前端（移植自 vLLM/Ascend 的 RWKV 前端并适配 0.27.1）：
+
+- tokenizer：`--tokenizer-mode rwkv`（`TokenizerRegistry["rwkv"]`），支持
+  `tokenizer_config.json`、`rwkv_vocab_*.txt`，不依赖 `--trust-remote-code`；
+- renderer：`--tokenizer-mode rwkv` 同时选择
+  `RENDERER_REGISTRY["rwkv"]`，EOS 集合按 `<|im_end|>` / `<|endoftext|>` 构建；
+- reasoning：`--reasoning-parser rwkv`，解析 `<think>...</think>`（流式/非流式）；
+- tool parser：`--tool-call-parser rwkv`，支持旧版 JSON `<tool_call>` 与新版
+  XML `<invoke>/<parameter>` 工具调用。
+
+若不想使用插件前端，仍可用 `--trust-remote-code` 让 checkpoint 的
+`RwkvTokenizer` 工作（旧版模板/新版模板差异见 §5）。
+
+## 5. 启动
+
+容器内：
 
 ```bash
-# 3B, single GPU, prefix caching (align)
+# 3B，默认 TP=2、V2 runner、prefix caching align（以脚本实际默认值为准）
 /mnt/data/Codes/vllm-iluvatar/scripts/serve_xiaoke.sh 3b
 
-# 13B, 2 GPUs
+# 13B，默认 TP=4
 /mnt/data/Codes/vllm-iluvatar/scripts/serve_xiaoke.sh 13b
 
-# First correctness pass without prefix caching
-RWKV7_PREFIX_CACHING=0 /mnt/data/Codes/vllm-iluvatar/scripts/serve_xiaoke.sh 3b
+# 关闭 prefix caching 或改 TP
+RWKV7_PREFIX_CACHING=0 RWKV7_TP_SIZE=1 \
+  /mnt/data/Codes/vllm-iluvatar/scripts/serve_xiaoke.sh 3b
 ```
 
-Equivalent explicit command for 3B:
+脚本使用的环境变量见脚本头注释；`RWKV7_TP_SIZE`、`RWKV7_PREFIX_CACHING`、
+`RWKV7_MAX_MODEL_LEN`、`RWKV7_PORT`、`RWKV7_CHAT_TEMPLATE`、
+`RWKV7_EXTRA_ARGS` 可覆盖。
 
-```bash
-vllm serve /hikscale/models/XiaoKe/Xiaoke-5-3B-2611 \
-  --served-model-name xiaoke-5-3b \
-  --dtype bfloat16 --tensor-parallel-size 1 \
-  --max-model-len 32768 --max-num-seqs 16 \
-  --gpu-memory-utilization 0.90 \
-  --trust-remote-code --enforce-eager \
-  --enable-prefix-caching --mamba-cache-mode align
-```
+### 模板说明
 
-### Tokenizer and chat template notes
+- 3B-2611：`tokenizer_config.json` 内嵌模板与 `chat_template.jinja` 相同（旧
+  2026-08 协议，不读取 `enable_thinking`）。
+- 13B-2608：`tokenizer_config.json` 内嵌旧模板，`chat_template.jinja` 是
+  2026-09-20 新版（XML `<invoke>`、`enable_thinking`）。默认按 HF/Tokenizer
+  使用内嵌旧模板；设置 `RWKV7_CHAT_TEMPLATE=/hikscale/models/XiaoKe/Xiaoke-5-13B-2608/chat_template.jinja`
+  可切换新版。启用 prefix caching 时应固定模板并在客户端验证协议。
 
-The checkpoints do not ship `tokenizer.json`; they use the custom
-`RwkvTokenizer` in `hf_rwkv_tokenizer.py` with `auto_map`.  Pass
-`--trust-remote-code` so the tokenizer code in the model directory can be
-loaded.  The config itself is registered natively by the plugin and does not
-need remote code.
-
-- EOS = 65531 (`<|im_end|>`); BOS/PAD = 65532 (`<|endoftext|>`).
-- 3B-2611's embedded `tokenizer_config.json` template is identical to its
-  `chat_template.jinja` (the older 2026-08 protocol; it does **not** read
-  `enable_thinking`).
-- 13B-2608's `tokenizer_config.json` embeds the older template while
-  `chat_template.jinja` is a newer 2026-09-20 template with XML `<invoke>`
-  tool calls and `enable_thinking` support.  vLLM/HF uses the embedded
-  template unless `--chat-template /hikscale/models/XiaoKe/Xiaoke-5-13B-2608/chat_template.jinja`
-  is passed.  Choose the template matching your client protocol and keep it
-  fixed when prefix caching is enabled.
-- vLLM 0.27.1 has no built-in parser for XiaoKe's `<think>` blocks or its
-  JSON/XML `<tool_call>` formats.  Responses may expose these markers as text
-  until a matching reasoning/tool parser plugin is supplied.
-
-## 5. Verification
-
-CPU parity and checkpoint coverage (no GPU required):
+## 6. 验证
 
 ```bash
 cd /mnt/data/Codes/vllm-iluvatar
+# CPU 对拍（无需 GPU）
 PYTHONPATH=. python3 tests/models/rwkv7/rwkv7_cpu_reference_check.py
+# GPU Triton 内核
+PYTHONPATH=. python3 tests/models/rwkv7/rwkv7_gpu_kernel_check.py
+# GPU varlen prefill 与 decode CUDA Graph
+PYTHONPATH=. python3 tests/models/rwkv7/rwkv7_gpu_graph_check.py
+# 前端单元测试
+PYTHONPATH=. python3 -m pytest tests/models/rwkv7/test_frontend.py -q
 ```
 
-The check compares the plugin model against the checkpoint's
-`modeling_rwkv7.py` for:
+CPU 对拍覆盖单请求 prefill/decode、packed prefill、batched decode、续 chunk、
+单 token 新请求、MambaSpec/bind_kv_cache 三状态布局与 3B/13B 权重覆盖。
+GPU 脚本覆盖 T1 direct cache、varlen prefill、kk_pre、epilogue、shift/mix 融合
+以及 graph 与 eager 的状态/输出对拍。
 
-- single-request prefill and decode;
-- packed prefill over two requests;
-- batched decode;
-- continuation prefill consuming saved state;
-- a fresh one-token request classified as decode with a stale state slot;
-- all checkpoint tensor names and shapes for 3B and 13B.
+## 7. 已知限制与后续
 
-Last result in the SDK 5.0.0 container: all comparisons passed (exact match
-for single-request/packed prefill and states; max abs difference ≤ 7.2e-7 for
-batched decode/continuation).
-
-## 6. Known limitations and next steps
-
-1. **GPU runtime requires CoreX SDK 5.0.0 kernel driver.** The current node06
-   host runs CoreX 4.4.0.  The official SDK 5.0.0 image imports torch 2.10 and
-   vLLM 0.27.1, and the plugin builds against SDK 5.0.0, but device execution
-   reports an unsupported driver/runtime combination until the 5.0.0 kernel
-   driver is installed.  Do not treat CPU parity tests as end-to-end GPU
-   verification.
-2. **Performance.** Prefill uses a per-sequence, per-token Python loop; decode
-   is vectorised over requests but still uses unfused PyTorch elementwise
-   math.  This is expected to be slow on BI-V150.  Next optimisations (behind
-   flags, preserving the same state interface): chunked/parallel recurrent
-   scan, fused q/k/v/LoRA projections, fused token-shift/epilogue, and CoreX
-   Triton kernels.
-3. `all` prefix-cache mode, speculative decoding, pipeline parallelism, LoRA,
-   KV connectors, and CUDA graph capture are not implemented.
-4. Reasoning/tool-call parsers and a standalone tokenizer mode (avoiding
-   `--trust-remote-code`) are follow-up work.
+- 不支持 `all` cache、投机解码、PP、LoRA、KV connector、vLLM 自身 compile/
+  full graph；融合内核限定 K=V=64（其它形状回退 torch）。
+- 私有 decode graph 对每个新 batch size 首次捕获有约 0.2–0.3s 开销。
+- 未做权重量化；当前 decode 已接近 BI-V150 bf16 权重读取带宽下限。
+- prefill 仍有许多小算子与 Python 开销；prefill 图/更激进的 chunked scan
+  需在真实业务形状上进一步验证精度与收益。
+- 13B 模板选型与 k8s 5.0.0 监控组件升级是部署侧后续事项。

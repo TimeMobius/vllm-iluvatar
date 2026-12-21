@@ -1,0 +1,181 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Shanghai Iluvatar CoreX Semiconductor Co., Ltd.
+"""GPU parity checks for the RWKV7 Triton kernels.
+
+Run inside the SDK 5.0.0 container with a GPU:
+
+    PYTHONPATH=. python3 tests/models/rwkv7/rwkv7_gpu_kernel_check.py
+
+The script exercises the kernels against their pure PyTorch references on
+realistic XiaoKe shapes (H heads, K=V=64), including non-contiguous state
+cache views like those returned by ``MambaBase.bind_kv_cache``.
+"""
+
+from __future__ import annotations
+
+import os
+import torch
+import torch.nn.functional as F
+
+from vllm_iluvatar.models.rwkv7 import triton_ops as ops
+
+DEV = "cuda"
+
+
+def _ok(name: str, diff: float, tol: float = 2e-3) -> None:
+    print(f"ok {name}: {diff:.3e}")
+    assert diff <= tol, f"{name}: diff {diff} > {tol}"
+
+
+def _norm_kk(T, H, K):
+    return F.normalize(torch.randn(T, H, K, device=DEV), dim=-1, p=2.0)
+
+
+def _reference_t1(state, w, kk, a, k, v, r):
+    sa = (state * (-kk).unsqueeze(-1)).sum(dim=-2)
+    new_state = (
+        torch.exp(w).unsqueeze(-1) * state
+        + (kk * a).unsqueeze(-1) * sa.unsqueeze(-2)
+        + k.unsqueeze(-1) * v.unsqueeze(-2)
+    )
+    return new_state, (new_state * r.unsqueeze(-1)).sum(dim=-2)
+
+
+def test_decode_t1_direct_cache():
+    torch.manual_seed(0)
+    B, H, K, V = 4, 40, 64, 64
+    slots = 8
+    base = torch.randn(slots, H * K * V + 128, device=DEV, dtype=torch.float32)
+    cache = base[:, : H * K * V].view(slots, H, K, V)
+    slots_ids = torch.tensor([0, 2, 5, 7], device=DEV, dtype=torch.int32)
+    before = cache.index_select(0, slots_ids).clone()
+    w = -torch.rand(B, H, K, device=DEV, dtype=torch.float32) * 0.6
+    kk = _norm_kk(B, H, K)
+    a = torch.sigmoid(torch.randn(B, H, K, device=DEV))
+    k = torch.randn(B, H, K, device=DEV, dtype=torch.bfloat16)
+    v = torch.randn(B, H, V, device=DEV, dtype=torch.bfloat16)
+    r = torch.randn(B, H, K, device=DEV, dtype=torch.bfloat16)
+    out = ops.rwkv7_recurrent_t1_cache(cache, slots_ids, w, kk, a, k, v, r)
+    assert out is not None
+    ref_state, ref_out = _reference_t1(
+        before, w, kk, a, k.float(), v.float(), r.float()
+    )
+    _ok("t1_cache state", (cache.index_select(0, slots_ids) - ref_state).abs().max().item(), 1e-4)
+    _ok("t1_cache out", (out - ref_out).abs().max().item(), 2e-3)
+
+
+def test_varlen_prefill():
+    torch.manual_seed(1)
+    H, K, V = 40, 64, 64
+    lens = [5, 9, 3]
+    T = sum(lens)
+    r = torch.randn(T, H, K, device=DEV)
+    w = -torch.rand(T, H, K, device=DEV) * 0.6
+    k = torch.randn(T, H, K, device=DEV)
+    v = torch.randn(T, H, V, device=DEV)
+    kk = _norm_kk(T, H, K)
+    a = torch.sigmoid(torch.randn(T, H, K, device=DEV))
+    init = torch.randn(len(lens), H, K, V, device=DEV) * 0.1
+    cu = torch.tensor([0, 5, 14, 17], dtype=torch.int32, device=DEV)
+    out, final_state = ops.rwkv7_recurrent_prefill(r, w, k, v, kk, a, init, cu)
+    ref_outs = []
+    ref_states = []
+    for i, length in enumerate(lens):
+        state = init[i].clone()
+        bos = sum(lens[:i])
+        for j in range(length):
+            idx = bos + j
+            sa = (state * (-kk[idx]).unsqueeze(-1)).sum(dim=-2)
+            state = (
+                torch.exp(w[idx]).unsqueeze(-1) * state
+                + (kk[idx] * a[idx]).unsqueeze(-1) * sa.unsqueeze(-2)
+                + k[idx].unsqueeze(-1) * v[idx].unsqueeze(-2)
+            )
+            ref_outs.append((state * r[idx].unsqueeze(-1)).sum(dim=-2))
+        ref_states.append(state)
+    _ok("varlen_prefill out", (out - torch.stack(ref_outs)).abs().max().item(), 1e-3)
+    _ok("varlen_prefill state", (final_state - torch.stack(ref_states)).abs().max().item(), 1e-4)
+
+
+def test_kk_pre_and_epilogue():
+    torch.manual_seed(2)
+    T, H, K, V = 16, 40, 64, 64
+    k = torch.randn(T, H, K, device=DEV, dtype=torch.bfloat16)
+    a = torch.sigmoid(torch.randn(T, H, K, device=DEV, dtype=torch.bfloat16))
+    kk = torch.randn(H, K, device=DEV, dtype=torch.bfloat16)
+    ka = torch.randn(H, K, device=DEV, dtype=torch.bfloat16)
+    got_k, got_kk = ops.rwkv7_kk_pre(k, kk, a, ka)
+    ref_k = k.float() * (1 + (a.float() - 1) * ka.float())
+    ref_kk = F.normalize(k.float() * kk.float(), dim=-1, p=2.0)
+    _ok("kk_pre k", (got_k - ref_k).abs().max().item(), 1e-5)
+    _ok("kk_pre kk", (got_kk - ref_kk).abs().max().item(), 1e-5)
+
+    x = torch.randn(T, H, V, device=DEV)
+    r = torch.randn(T, H, K, device=DEV, dtype=torch.bfloat16)
+    v = torch.randn(T, H, V, device=DEV, dtype=torch.bfloat16)
+    g = torch.randn(T, H * V, device=DEV, dtype=torch.bfloat16)
+    r_k = torch.randn(H, K, device=DEV)
+    weight = torch.randn(H * V, device=DEV)
+    bias = torch.randn(H * V, device=DEV)
+    eps = 64 * 1e-5
+    out = ops.rwkv7_epilogue(
+        x, r, got_k, v, r_k, weight, bias, g, eps, torch.bfloat16
+    )
+    y = F.group_norm(
+        x.reshape(-1, H * V).unsqueeze(-1),
+        num_groups=H,
+        weight=weight,
+        bias=bias,
+        eps=eps,
+    ).squeeze(-1)
+    corr = (
+        (r.float() * got_k * r_k.unsqueeze(0)).sum(-1, keepdim=True) * v.float()
+    ).reshape(-1, H * V)
+    ref = ((y + corr) * g.float()).to(torch.bfloat16)
+    _ok("epilogue", (out.float() - ref.float()).abs().max().item(), 1e-2)
+
+
+def test_decode_shift_fusion():
+    torch.manual_seed(3)
+    B, H = 4, 40
+    slots = 6
+    base = torch.randn(slots, H + 16, device=DEV, dtype=torch.bfloat16)
+    cache = base[:, :H]
+    slot_ids = torch.tensor([0, 2, 4, 5], device=DEV, dtype=torch.int32)
+    x = torch.randn(B, H, device=DEV, dtype=torch.bfloat16)
+    params = [torch.randn(H, device=DEV, dtype=torch.bfloat16) for _ in range(6)]
+    old = cache.index_select(0, slot_ids).clone()
+    got = ops.rwkv7_decode_shift_mix6(cache, slot_ids, x, *params)
+    assert got is not None
+    delta = (old.float() - x.float()).to(torch.bfloat16).float()
+    refs = [
+        (x.float() + delta * p.float()).to(torch.bfloat16) for p in params
+    ]
+    diff = max((a.float() - b.float()).abs().max().item() for a, b in zip(got, refs))
+    _ok("decode mix6 refs", diff, 1e-5)
+    _ok("decode mix6 cache", (cache.index_select(0, slot_ids) - x).abs().max().item(), 0.0)
+
+    old2 = cache.index_select(0, slot_ids).clone()
+    x_k = torch.randn(H, device=DEV, dtype=torch.bfloat16)
+    mixed = ops.rwkv7_decode_shift_mix_k(cache, slot_ids, x, x_k)
+    delta2 = (old2.float() - x.float()).to(torch.bfloat16).float()
+    prod = (delta2 * x_k.float()).to(torch.bfloat16).float()
+    ref_mixed = (x.float() + prod).to(torch.bfloat16)
+    _ok("decode mix_k", (mixed.float() - ref_mixed.float()).abs().max().item(), 1e-5)
+    _ok("decode mix_k cache", (cache.index_select(0, slot_ids) - x).abs().max().item(), 0.0)
+
+
+def main() -> int:
+    if not torch.cuda.is_available() or not ops.HAS_TRITON:
+        print("SKIP: CUDA/Triton unavailable")
+        return 0
+    test_decode_t1_direct_cache()
+    test_varlen_prefill()
+    test_kk_pre_and_epilogue()
+    test_decode_shift_fusion()
+    print("ALL GPU KERNEL CHECKS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
