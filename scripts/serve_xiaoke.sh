@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Shanghai Iluvatar CoreX Semiconductor Co., Ltd.
 #
-# Serve XiaoKe-5 RWKV7 with the vllm-iluvatar plugin.
+# Serve XiaoKe-5 RWKV7 with the vllm-iluvatar plugin (optimized defaults).
 #
 # Run inside the SDK 5.0.0 development container (see
 # /mnt/data/Codes/env/start_ilu_dev.sh):
@@ -10,24 +10,37 @@
 #   docker exec -it ilu-dev bash -lc \
 #       '/mnt/data/Codes/vllm-iluvatar/scripts/serve_xiaoke.sh 3b'
 #
+# Defaults (tuned on 6x BI-V150 32GB):
+#   * Model Runner V2 (VLLM_USE_V2_MODEL_RUNNER=1)
+#   * 3B: TP=2 (C1 TPOT ~9.8ms), 13B: TP=4 (C1 TPOT ~21.7ms)
+#   * prefix caching with mamba_cache_mode=align
+#   * plugin tokenizer/renderer (--tokenizer-mode rwkv), reasoning parser and
+#     tool parser ("rwkv"); no --trust-remote-code needed
+#   * eager vLLM execution; the plugin captures its own private decode/logits
+#     CUDA graphs lazily per batch size
+#
 # Environment overrides:
-#   RWKV7_PREFIX_CACHING=0|1   (default 1, mamba_cache_mode=align)
-#   RWKV7_MAX_MODEL_LEN         (default 32768)
-#   RWKV7_MAX_NUM_SEQS          (default 16)
-#   RWKV7_MAX_NUM_BATCHED_TOKENS(default 2048)
-#   RWKV7_TP_SIZE               (default: 1 for 3b, 2 for 13b)
-#   RWKV7_GPU_MEMORY_UTILIZATION(default 0.90)
-#   RWKV7_PORT / RWKV7_HOST     (default 8000 / 0.0.0.0)
-#   RWKV7_CHAT_TEMPLATE         explicit template path; see the 13B note below
-#   RWKV7_EXTRA_ARGS            extra arguments appended to vllm serve
+#   RWKV7_PREFIX_CACHING=0|1        (default 1, mamba_cache_mode=align)
+#   RWKV7_USE_V2=0|1                (default 1)
+#   RWKV7_TP_SIZE                   (default: 2 for 3b, 4 for 13b)
+#   RWKV7_MAX_MODEL_LEN             (default 32768)
+#   RWKV7_MAX_NUM_SEQS              (default 16)
+#   RWKV7_MAX_NUM_BATCHED_TOKENS    (default 2048)
+#   RWKV7_GPU_MEMORY_UTILIZATION    (default 0.90)
+#   RWKV7_PORT / RWKV7_HOST         (default 8000 / 0.0.0.0)
+#   RWKV7_CHAT_TEMPLATE             explicit template path; see the 13B note
+#   RWKV7_USE_PLUGIN_FRONTEND=0     fall back to checkpoint tokenizer with
+#                                   --trust-remote-code (no rwkv parser flags)
+#   RWKV7_ENABLE_TOOL_CHOICE=0      drop --enable-auto-tool-choice
+#   RWKV7_EXTRA_ARGS                extra arguments appended to vllm serve
 #
 # 13B-2608 has two chat templates: tokenizer_config.json embeds the older
 # 2026-08 template, while chat_template.jinja is a newer 2026-09-20 template
-# with a different XML tool protocol and enable_thinking behaviour.  This
-# script leaves the template unspecified for 13B (vLLM/HF then uses the
-# embedded one).  Set RWKV7_CHAT_TEMPLATE to the .jinja path to select the
-# newer template; verify the expected protocol with your client before using
-# prefix caching, because the template changes the prompt prefix.
+# with a different XML tool protocol and enable_thinking behaviour.  The
+# plugin tokenizer/renderer keeps the embedded template by default; set
+# RWKV7_CHAT_TEMPLATE to the .jinja path to select the newer template and
+# verify the expected protocol before enabling prefix caching (the template
+# changes the prompt prefix).
 
 set -euo pipefail
 
@@ -36,12 +49,12 @@ case "${MODEL_KIND}" in
   3b|3B)
     MODEL_DIR="/hikscale/models/XiaoKe/Xiaoke-5-3B-2611"
     MODEL_NAME="xiaoke-5-3b"
-    TP_DEFAULT=1
+    TP_DEFAULT=2
     ;;
   13b|13B)
     MODEL_DIR="/hikscale/models/XiaoKe/Xiaoke-5-13B-2608"
     MODEL_NAME="xiaoke-5-13b"
-    TP_DEFAULT=2
+    TP_DEFAULT=4
     ;;
   *)
     echo "Usage: $0 [3b|13b]" >&2
@@ -55,6 +68,7 @@ if [[ ! -d "${MODEL_DIR}" ]]; then
 fi
 
 PREFIX_CACHING="${RWKV7_PREFIX_CACHING:-1}"
+USE_V2="${RWKV7_USE_V2:-1}"
 MAX_MODEL_LEN="${RWKV7_MAX_MODEL_LEN:-32768}"
 MAX_NUM_SEQS="${RWKV7_MAX_NUM_SEQS:-16}"
 MAX_NUM_BATCHED_TOKENS="${RWKV7_MAX_NUM_BATCHED_TOKENS:-2048}"
@@ -62,6 +76,13 @@ TP_SIZE="${RWKV7_TP_SIZE:-${TP_DEFAULT}}"
 GPU_MEM_UTIL="${RWKV7_GPU_MEMORY_UTILIZATION:-0.90}"
 PORT="${RWKV7_PORT:-8000}"
 HOST="${RWKV7_HOST:-0.0.0.0}"
+USE_PLUGIN_FRONTEND="${RWKV7_USE_PLUGIN_FRONTEND:-1}"
+
+if [[ "${USE_V2}" == "1" ]]; then
+  export VLLM_USE_V2_MODEL_RUNNER=1
+else
+  export VLLM_USE_V2_MODEL_RUNNER=0
+fi
 
 args=(
   serve "${MODEL_DIR}"
@@ -74,9 +95,18 @@ args=(
   --max-num-seqs "${MAX_NUM_SEQS}"
   --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS}"
   --gpu-memory-utilization "${GPU_MEM_UTIL}"
-  --trust-remote-code
   --enforce-eager
 )
+
+if [[ "${USE_PLUGIN_FRONTEND}" == "1" ]]; then
+  # Plugin tokenizer + renderer; no trust_remote_code required.
+  args+=(--tokenizer-mode rwkv --reasoning-parser rwkv --tool-call-parser rwkv)
+  if [[ "${RWKV7_ENABLE_TOOL_CHOICE:-1}" == "1" ]]; then
+    args+=(--enable-auto-tool-choice)
+  fi
+else
+  args+=(--trust-remote-code)
+fi
 
 if [[ "${PREFIX_CACHING}" == "1" ]]; then
   # The plugin's RWKV7ModelConfig hook also selects align automatically when
@@ -105,5 +135,5 @@ if [[ -n "${RWKV7_EXTRA_ARGS:-}" ]]; then
   args+=(${RWKV7_EXTRA_ARGS})
 fi
 
-echo "Launching vLLM for ${MODEL_NAME} (TP=${TP_SIZE}, eager, prefix_caching=${PREFIX_CACHING})"
+echo "Launching vLLM for ${MODEL_NAME} (TP=${TP_SIZE}, V2=${USE_V2}, eager, prefix_caching=${PREFIX_CACHING}, frontend=${USE_PLUGIN_FRONTEND})"
 exec vllm "${args[@]}"
