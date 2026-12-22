@@ -700,6 +700,7 @@ if HAS_TRITON:
     def _rwkv7_recurrent_t1_cache_kernel(
         state_cache_ptr,
         slot_ids_ptr,
+        has_initial_ptr,
         w_ptr,
         kk_ptr,
         a_ptr,
@@ -711,6 +712,7 @@ if HAS_TRITON:
         H: tl.constexpr,
         D: tl.constexpr,
         V: tl.constexpr,
+        USE_INITIAL_MASK: tl.constexpr,
     ):
         batch_idx = tl.program_id(0)
         head_idx = tl.program_id(1)
@@ -724,6 +726,11 @@ if HAS_TRITON:
         state = tl.load(
             state_base + d_rows * V + v_offsets[None, :]
         ).to(tl.float32)
+        if USE_INITIAL_MASK:
+            has_init = (
+                tl.load(has_initial_ptr + batch_idx).to(tl.int32) != 0
+            )
+            state = tl.where(has_init, state, 0.0)
         scalar_base = (batch_idx * H + head_idx) * D
         value_base = (batch_idx * H + head_idx) * V
         kk_val = tl.load(kk_ptr + scalar_base + d_1d).to(tl.float32)
@@ -757,6 +764,7 @@ def rwkv7_recurrent_t1_cache(
     k: torch.Tensor,
     v: torch.Tensor,
     r: torch.Tensor,
+    has_initial: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     """T=1 update directly on persistent FP32 state cache rows.
 
@@ -800,10 +808,27 @@ def rwkv7_recurrent_t1_cache(
         or v.shape != (b, h, vdim)
     ):
         return None
+    initial_mask = None
+    if has_initial is not None:
+        if (
+            has_initial.ndim != 1
+            or has_initial.numel() != b
+            or has_initial.device != state_cache.device
+            or not has_initial.is_contiguous()
+            or has_initial.dtype
+            not in (torch.bool, torch.int8, torch.uint8, torch.int32, torch.int64)
+        ):
+            return None
+        initial_mask = (
+            has_initial
+            if has_initial.dtype == torch.int8
+            else has_initial.to(torch.int8).contiguous()
+        )
     out = torch.empty((b, h, vdim), device=state_cache.device, dtype=torch.float32)
     _rwkv7_recurrent_t1_cache_kernel[(b, h)](
         state_cache,
         slot_ids,
+        initial_mask if initial_mask is not None else slot_ids,
         w,
         kk,
         a,
@@ -815,6 +840,7 @@ def rwkv7_recurrent_t1_cache(
         H=h,
         D=64,
         V=vdim,
+        USE_INITIAL_MASK=initial_mask is not None,
         num_warps=4,
     )
     return out
@@ -831,6 +857,7 @@ if HAS_TRITON:
     def _rwkv7_decode_shift_mix6_kernel(
         cache_ptr,
         slot_ids_ptr,
+        has_initial_ptr,
         x_ptr,
         x_r_ptr,
         x_w_ptr,
@@ -848,6 +875,7 @@ if HAS_TRITON:
         hidden_size,
         cache_block_stride,
         BLOCK_SIZE: tl.constexpr,
+        USE_INITIAL_MASK: tl.constexpr,
     ):
         pid = tl.program_id(0).to(tl.int64)
         offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -860,6 +888,11 @@ if HAS_TRITON:
         cached = tl.load(
             cache_ptr + slot * cache_block_stride + cols, mask=mask, other=0
         ).to(tl.float32)
+        if USE_INITIAL_MASK:
+            has_init = (
+                tl.load(has_initial_ptr + rows, mask=mask, other=1).to(tl.int32) != 0
+            )
+            cached = tl.where(has_init, cached, 0.0)
         delta = (cached - x_val).to(elem_ty).to(tl.float32)
         x_r = tl.load(x_r_ptr + cols, mask=mask, other=0).to(tl.float32)
         x_w = tl.load(x_w_ptr + cols, mask=mask, other=0).to(tl.float32)
@@ -883,6 +916,7 @@ if HAS_TRITON:
     def _rwkv7_decode_shift_mix_k_kernel(
         cache_ptr,
         slot_ids_ptr,
+        has_initial_ptr,
         x_ptr,
         x_k_ptr,
         out_ptr,
@@ -890,6 +924,7 @@ if HAS_TRITON:
         hidden_size,
         cache_block_stride,
         BLOCK_SIZE: tl.constexpr,
+        USE_INITIAL_MASK: tl.constexpr,
     ):
         pid = tl.program_id(0).to(tl.int64)
         offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -902,6 +937,11 @@ if HAS_TRITON:
         cached = tl.load(
             cache_ptr + slot * cache_block_stride + cols, mask=mask, other=0
         ).to(tl.float32)
+        if USE_INITIAL_MASK:
+            has_init = (
+                tl.load(has_initial_ptr + rows, mask=mask, other=1).to(tl.int32) != 0
+            )
+            cached = tl.where(has_init, cached, 0.0)
         delta = (cached - x_val).to(elem_ty).to(tl.float32)
         x_k = tl.load(x_k_ptr + cols, mask=mask, other=0).to(tl.float32)
         # Match eager PyTorch's two bf16 rounding steps: (delta * x_k), then + x.
@@ -944,11 +984,28 @@ def rwkv7_decode_shift_mix6(
     x_v: torch.Tensor,
     x_a: torch.Tensor,
     x_g: torch.Tensor,
+    has_initial: torch.Tensor | None = None,
 ):
     if not _flag("RWKV7_USE_TRITON_SHIFT_FUSION", default=True):
         return None
     if not _shift_cache_ready(cache, slot_ids, hidden):
         return None
+    initial_mask = None
+    if has_initial is not None:
+        if (
+            has_initial.ndim != 1
+            or has_initial.numel() != hidden.shape[0]
+            or has_initial.device != hidden.device
+            or not has_initial.is_contiguous()
+            or has_initial.dtype
+            not in (torch.bool, torch.int8, torch.uint8, torch.int32, torch.int64)
+        ):
+            return None
+        initial_mask = (
+            has_initial
+            if has_initial.dtype == torch.int8
+            else has_initial.to(torch.int8).contiguous()
+        )
     numel = hidden.numel()
     hidden_size = hidden.shape[-1]
     outs = [torch.empty_like(hidden) for _ in range(6)]
@@ -957,6 +1014,7 @@ def rwkv7_decode_shift_mix6(
     _rwkv7_decode_shift_mix6_kernel[(triton.cdiv(numel, block),)](
         cache,
         slot_ids,
+        initial_mask if initial_mask is not None else slot_ids,
         hidden,
         x_r.contiguous(),
         x_w.contiguous(),
@@ -969,6 +1027,7 @@ def rwkv7_decode_shift_mix6(
         hidden_size,
         cache.stride(0),
         BLOCK_SIZE=block,
+        USE_INITIAL_MASK=initial_mask is not None,
         num_warps=num_warps,
     )
     return tuple(outs)
@@ -979,11 +1038,28 @@ def rwkv7_decode_shift_mix_k(
     slot_ids: torch.Tensor,
     hidden: torch.Tensor,
     x_k: torch.Tensor,
+    has_initial: torch.Tensor | None = None,
 ):
     if not _flag("RWKV7_USE_TRITON_SHIFT_FUSION", default=True):
         return None
     if not _shift_cache_ready(cache, slot_ids, hidden):
         return None
+    initial_mask = None
+    if has_initial is not None:
+        if (
+            has_initial.ndim != 1
+            or has_initial.numel() != hidden.shape[0]
+            or has_initial.device != hidden.device
+            or not has_initial.is_contiguous()
+            or has_initial.dtype
+            not in (torch.bool, torch.int8, torch.uint8, torch.int32, torch.int64)
+        ):
+            return None
+        initial_mask = (
+            has_initial
+            if has_initial.dtype == torch.int8
+            else has_initial.to(torch.int8).contiguous()
+        )
     numel = hidden.numel()
     hidden_size = hidden.shape[-1]
     out = torch.empty_like(hidden)
@@ -992,6 +1068,7 @@ def rwkv7_decode_shift_mix_k(
     _rwkv7_decode_shift_mix_k_kernel[(triton.cdiv(numel, block),)](
         cache,
         slot_ids,
+        initial_mask if initial_mask is not None else slot_ids,
         hidden,
         x_k.contiguous(),
         out,
@@ -999,6 +1076,7 @@ def rwkv7_decode_shift_mix_k(
         hidden_size,
         cache.stride(0),
         BLOCK_SIZE=block,
+        USE_INITIAL_MASK=initial_mask is not None,
         num_warps=num_warps,
     )
     return out

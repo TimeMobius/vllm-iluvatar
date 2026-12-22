@@ -381,10 +381,12 @@ class RWKV7FeedForward(nn.Module):
         hidden_states: torch.Tensor,
         shift_cache: torch.Tensor,
         slot_ids: torch.Tensor,
+        has_initial: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Decode FFN with fused shift + addcmul + shift-cache update."""
         mixed = rwkv7_decode_shift_mix_k(
-            shift_cache, slot_ids, hidden_states, self.x_k
+            shift_cache, slot_ids, hidden_states, self.x_k,
+            has_initial=has_initial,
         )
         if mixed is None:
             return None
@@ -844,6 +846,7 @@ class RWKV7Attention(nn.Module):
         slot_ids: torch.Tensor,
         recurrent_cache: torch.Tensor,
         v_first: torch.Tensor | None,
+        has_initial: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Decode attention with fused shift+mix6+shift-cache update."""
         mixed = rwkv7_decode_shift_mix6(
@@ -856,6 +859,7 @@ class RWKV7Attention(nn.Module):
             self.x_v.squeeze(0).squeeze(0),
             self.x_a.squeeze(0).squeeze(0),
             self.x_g.squeeze(0).squeeze(0),
+            has_initial=has_initial,
         )
         if mixed is None:
             return None
@@ -863,7 +867,8 @@ class RWKV7Attention(nn.Module):
             *mixed, v_first
         )
         recurrent_output = rwkv7_recurrent_t1_cache(
-            recurrent_cache, slot_ids, w, kk, a, k, v, r
+            recurrent_cache, slot_ids, w, kk, a, k, v, r,
+            has_initial=has_initial,
         )
         if recurrent_output is None:
             return None
@@ -1259,6 +1264,7 @@ class RWKV7Block(nn.Module, MambaBase):
         hidden_states: torch.Tensor,
         v_first: torch.Tensor | None,
         slot_ids: torch.Tensor,
+        has_initial: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Pure decode step with state slots supplied as a device tensor.
 
@@ -1287,12 +1293,16 @@ class RWKV7Block(nn.Module, MambaBase):
                 slot_ids,
                 self.kv_cache[1],
                 v_first,
+                has_initial=has_initial,
             )
             if attn_out_vf is not None:
                 hidden_mid = residual + attn_out_vf[0]
                 ffn_input = self.ffn_norm(hidden_mid)
                 ffn_out = self.ffn.forward_decode_cache_fused(
-                    ffn_input, self.kv_cache[2], slot_ids
+                    ffn_input,
+                    self.kv_cache[2],
+                    slot_ids,
+                    has_initial=has_initial,
                 )
                 if ffn_out is not None:
                     return hidden_mid + ffn_out, attn_out_vf[1]
@@ -1308,6 +1318,10 @@ class RWKV7Block(nn.Module, MambaBase):
             or self.kv_cache[1].shape[-2:] != (64, 64)
             or not _env_flag("RWKV7_USE_TRITON_T1_CACHE", True)
         ):
+            if has_initial is not None:
+                raise RuntimeError(
+                    "RWKV7 masked fused decode requested without fused kernels"
+                )
             attn_shift = self.kv_cache[0].index_select(0, slot_ids).to(
                 hidden_states.dtype
             )
@@ -1368,6 +1382,13 @@ class RWKV7Block(nn.Module, MambaBase):
         return hidden_mid + ffn_out, v_first_out
 
     # -- metadata-driven batch forward --------------------------------------
+
+    def get_attn_backend(self):
+        from vllm_iluvatar.models.rwkv7.attention_backend import (
+            RWKV7LinearAttentionBackend,
+        )
+
+        return RWKV7LinearAttentionBackend
 
     def forward(
         self,
@@ -1435,6 +1456,36 @@ class RWKV7Block(nn.Module, MambaBase):
         else:
             v_first_out = torch.empty_like(v_first)
 
+        # Fast pure-decode path shared by eager decode, vLLM full-decode CUDA
+        # graph capture, and the private decode graph.  It uses device-side
+        # masks only (no .item() sync), so vLLM can capture it safely.
+        if (
+            num_decode_tokens > 0
+            and num_prefills == 0
+            and HAS_TRITON
+            and hidden_states[:num_decode_tokens].is_cuda
+            and self.kv_cache[1].shape[-2:] == (64, 64)
+        ):
+            dec_hidden = hidden_states[:num_decode_tokens]
+            dec_vf = None if v_first is None else v_first[:num_decode_tokens]
+            slot_ids = attn_metadata.state_indices_tensor[:num_decodes].to(
+                dtype=torch.long
+            )
+            can_fuse = rwkv7_decode_fused_available(
+                self.kv_cache[0], slot_ids, dec_hidden, self.kv_cache[1]
+            ) and rwkv7_decode_fused_available(
+                self.kv_cache[2], slot_ids, dec_hidden, self.kv_cache[1]
+            )
+            if can_fuse:
+                has_initial = attn_metadata.seq_lens[:num_decodes] > 1
+                dec_out, dec_vf_out = self.forward_decode_indices(
+                    dec_hidden, dec_vf, slot_ids, has_initial=has_initial
+                )
+                output[:num_decode_tokens] = dec_out
+                if v_first_out is not None:
+                    v_first_out[:num_decode_tokens] = dec_vf_out
+                return output, v_first_out
+
         # Decode requests are one token each and come first in the reordered
         # batch; prefill tokens follow.
         if num_decode_tokens > 0:
@@ -1458,23 +1509,28 @@ class RWKV7Block(nn.Module, MambaBase):
             # shared metadata object: one small D2H sync per scheduler step
             # instead of one per layer.
             decode_seq_lens = attn_metadata.seq_lens[:num_decodes]
-            cache_key = (
-                id(decode_seq_lens),
-                _tensor_version(decode_seq_lens),
-                num_decodes,
-            )
-            cached = getattr(attn_metadata, "_rwkv7_decode_all_initial", None)
-            if cached is None or cached[0] != cache_key:
-                all_initial = bool((decode_seq_lens > 1).all().item())
-                try:
-                    attn_metadata._rwkv7_decode_all_initial = (
-                        cache_key,
-                        all_initial,
-                    )
-                except Exception:
-                    pass
+            if torch.cuda.is_current_stream_capturing():
+                # A .item() sync is illegal inside CUDA graph capture. Always
+                # emit the device-side mask; it evaluates real seq_lens at replay.
+                all_initial = False
             else:
-                all_initial = cached[1]
+                cache_key = (
+                    id(decode_seq_lens),
+                    _tensor_version(decode_seq_lens),
+                    num_decodes,
+                )
+                cached = getattr(attn_metadata, "_rwkv7_decode_all_initial", None)
+                if cached is None or cached[0] != cache_key:
+                    all_initial = bool((decode_seq_lens > 1).all().item())
+                    try:
+                        attn_metadata._rwkv7_decode_all_initial = (
+                            cache_key,
+                            all_initial,
+                        )
+                    except Exception:
+                        pass
+                else:
+                    all_initial = cached[1]
             if not all_initial:
                 has_initial_state = decode_seq_lens > 1
                 attn_shift = torch.where(
@@ -1851,10 +1907,17 @@ class RWKV7ForCausalLM(nn.Module, HasInnerState, IsAttentionFree):
         cache_config = vllm_config.cache_config
         from vllm.config.compilation import CUDAGraphMode
 
-        if vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
+        cg_mode = vllm_config.compilation_config.cudagraph_mode
+        if cg_mode is not None and cg_mode not in (
+            CUDAGraphMode.NONE,
+            CUDAGraphMode.FULL_DECODE_ONLY,
+        ):
             raise NotImplementedError(
-                "RWKV7 currently supports only cudagraph_mode=NONE "
-                "(eager).  The decode path assumes no PAD_SLOT_ID lanes."
+                "RWKV7 supports cudagraph_mode=NONE (eager) or "
+                "FULL_DECODE_ONLY (full decode CUDA graphs without torch.compile). "
+                f"Got {cg_mode}. Use --enforce-eager or "
+                "--compilation-config '{\"mode\":0,\"cudagraph_mode\":\"FULL_DECODE_ONLY\"}'; "
+                "piecewise/torch.compile graphs are not supported."
             )
         if cache_config.mamba_cache_mode == "all":
             raise NotImplementedError(

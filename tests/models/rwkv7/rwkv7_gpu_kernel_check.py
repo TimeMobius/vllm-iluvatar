@@ -238,6 +238,85 @@ def test_prefill_shift_fusion():
     )
 
 
+def test_decode_initial_mask():
+    torch.manual_seed(5)
+    B, H, K, V = 3, 40, 64, 64
+    slots = 6
+    slot_ids = torch.tensor([0, 2, 5], device=DEV, dtype=torch.int32)
+    has_initial = torch.tensor([True, False, True], device=DEV)
+
+    # Recurrent direct-cache T1 with a fresh row (has_initial=False).
+    state_cache = torch.randn(slots, H, K, V, device=DEV, dtype=torch.float32)
+    init = state_cache.index_select(0, slot_ids).clone()
+    eff_init = init.clone()
+    eff_init[~has_initial] = 0
+    w = -torch.rand(B, H, K, device=DEV, dtype=torch.float32) * 0.6
+    kk = _norm_kk(B, H, K)
+    a = torch.sigmoid(torch.randn(B, H, K, device=DEV))
+    k = torch.randn(B, H, K, device=DEV, dtype=torch.bfloat16)
+    v = torch.randn(B, H, V, device=DEV, dtype=torch.bfloat16)
+    r = torch.randn(B, H, K, device=DEV, dtype=torch.bfloat16)
+    out = ops.rwkv7_recurrent_t1_cache(
+        state_cache, slot_ids, w, kk, a, k, v, r, has_initial=has_initial
+    )
+    assert out is not None
+    ref_state, ref_out = _reference_t1(
+        eff_init, w, kk, a, k.float(), v.float(), r.float()
+    )
+    _ok(
+        "t1_cache mask state",
+        (state_cache.index_select(0, slot_ids) - ref_state).abs().max().item(),
+        1e-4,
+    )
+    _ok("t1_cache mask out", (out - ref_out).abs().max().item(), 2e-3)
+
+    # Fused shift+mix6 / shift+mix_k with a fresh row.
+    base = torch.randn(slots, H + 16, device=DEV, dtype=torch.bfloat16)
+    cache = base[:, :H]
+    initial_cache = cache.index_select(0, slot_ids).clone()
+    x = torch.randn(B, H, device=DEV, dtype=torch.bfloat16)
+    params = [torch.randn(H, device=DEV, dtype=torch.bfloat16) for _ in range(6)]
+    got = ops.rwkv7_decode_shift_mix6(
+        cache, slot_ids, x, *params, has_initial=has_initial
+    )
+    assert got is not None
+    c_old = initial_cache.float()
+    c_old[~has_initial] = 0
+    delta = (c_old - x.float()).to(torch.bfloat16).float()
+    refs = [
+        (x.float() + delta * p.float()).to(torch.bfloat16) for p in params
+    ]
+    _ok(
+        "decode mix6 mask refs",
+        max((a.float() - b.float()).abs().max().item() for a, b in zip(got, refs)),
+        1e-5,
+    )
+    _ok(
+        "decode mix6 mask cache",
+        (cache.index_select(0, slot_ids) - x).abs().max().item(),
+        0.0,
+    )
+
+    cache.index_copy_(0, slot_ids.to(torch.long), initial_cache)
+    x_k = torch.randn(H, device=DEV, dtype=torch.bfloat16)
+    mixed = ops.rwkv7_decode_shift_mix_k(
+        cache, slot_ids, x, x_k, has_initial=has_initial
+    )
+    assert mixed is not None
+    prod = (delta * x_k.float()).to(torch.bfloat16).float()
+    ref_mixed = (x.float() + prod).to(torch.bfloat16)
+    _ok(
+        "decode mix_k mask",
+        (mixed.float() - ref_mixed.float()).abs().max().item(),
+        1e-5,
+    )
+    _ok(
+        "decode mix_k mask cache",
+        (cache.index_select(0, slot_ids) - x).abs().max().item(),
+        0.0,
+    )
+
+
 def main() -> int:
     if not torch.cuda.is_available() or not ops.HAS_TRITON:
         print("SKIP: CUDA/Triton unavailable")
@@ -246,6 +325,7 @@ def main() -> int:
     test_varlen_prefill()
     test_kk_pre_and_epilogue()
     test_decode_shift_fusion()
+    test_decode_initial_mask()
     test_prefill_shift_fusion()
     print("ALL GPU KERNEL CHECKS PASSED")
     return 0

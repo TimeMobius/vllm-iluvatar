@@ -7,12 +7,12 @@ The plugin installs this handler from ``patch_rwkv7.py`` so that out-of-tree
 ``RWKV7ForCausalLM`` receives the same cache-mode/block-size defaults as the
 in-tree Mamba models.
 
-The first RWKV7 port uses Python control flow for per-sequence prefills and
-is therefore eager-only.  Unless the user explicitly asks for a compilation
-mode, the handler selects ``mode=0`` and ``cudagraph_mode=NONE``.  Set
-``VLLM_ILUVATAR_RWKV7_ENABLE_COMPILE=1`` to keep the user's explicit compile
-settings (performance work can then relax this guard).  (The environment name
-is intentionally spelled with the project spelling "ILUVATAR".)
+The handler keeps explicit compile settings when
+``VLLM_ILUVATAR_RWKV7_ENABLE_COMPILE=1``.  Otherwise it selects:
+  * ``--enforce-eager``: mode=NONE, cudagraph_mode=NONE (private decode/logits
+    graphs still work);
+  * default non-eager: mode=NONE, cudagraph_mode=FULL_DECODE_ONLY (full decode
+    CUDA graphs captured by vLLM without torch.compile; prefill/mixed eager).
 """
 
 from __future__ import annotations
@@ -46,15 +46,34 @@ class RWKV7ModelConfig(MambaModelConfig):
         }:
             return
         comp = vllm_config.compilation_config
-        if comp.mode is None:
-            comp.mode = CompilationMode.NONE
-        if comp.cudagraph_mode is None:
-            comp.cudagraph_mode = CUDAGraphMode.NONE
-        logger.info_once(
-            "RWKV7: eager mode selected (compilation/cudagraph defaults "
-            "disabled); set %s=1 to keep explicit compile settings.",
-            ENV_ENABLE_COMPILE,
+        enforce_eager = bool(
+            getattr(getattr(vllm_config, "model_config", None), "enforce_eager", False)
         )
+        if enforce_eager:
+            if comp.mode is None:
+                comp.mode = CompilationMode.NONE
+            if comp.cudagraph_mode is None:
+                comp.cudagraph_mode = CUDAGraphMode.NONE
+            logger.info_once(
+                "RWKV7: eager mode selected (--enforce-eager); private "
+                "decode/logits graphs remain available."
+            )
+        else:
+            # Full decode CUDA graphs work without torch.compile.  Piecewise
+            # compilation is not supported by the plugin, so default to a
+            # graph-only configuration unless the caller explicitly provided
+            # compilation settings (or enabled the compile override env).
+            if comp.mode is None:
+                comp.mode = CompilationMode.NONE
+            if comp.cudagraph_mode is None:
+                comp.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+            logger.info_once(
+                "RWKV7: non-eager mode selected (mode=%s, cudagraph_mode=%s); "
+                "full decode CUDA graphs are captured by vLLM, prefill/mixed "
+                "batches stay eager. Set --enforce-eager to disable graphs.",
+                comp.mode,
+                comp.cudagraph_mode,
+            )
 
 
 def register_config() -> None:

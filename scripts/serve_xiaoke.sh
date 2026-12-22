@@ -16,12 +16,14 @@
 #   * prefix caching with mamba_cache_mode=align
 #   * plugin tokenizer/renderer (--tokenizer-mode rwkv), reasoning parser and
 #     tool parser ("rwkv"); no --trust-remote-code needed
-#   * eager vLLM execution; the plugin captures its own private decode/logits
-#     CUDA graphs lazily per batch size
+#   * vLLM full decode CUDA graphs (mode=NONE, cudagraph_mode=FULL_DECODE_ONLY)
+#     by default; prefill/mixed batches stay eager.  --enforce-eager is still
+#     available via RWKV7_ENFORCE_EAGER=1 (private decode/logits graphs remain).
 #
 # Environment overrides:
 #   RWKV7_PREFIX_CACHING=0|1        (default 1, mamba_cache_mode=align)
 #   RWKV7_USE_V2=0|1                (default 1)
+#   RWKV7_ENFORCE_EAGER=0|1         (default 0; 1 disables vLLM CUDA graphs)
 #   RWKV7_TP_SIZE                   (default: 2 for 3b, 4 for 13b)
 #   RWKV7_MAX_MODEL_LEN             (default 32768)
 #   RWKV7_MAX_NUM_SEQS              (default 16)
@@ -95,8 +97,15 @@ args=(
   --max-num-seqs "${MAX_NUM_SEQS}"
   --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS}"
   --gpu-memory-utilization "${GPU_MEM_UTIL}"
-  --enforce-eager
 )
+
+# Default: graph mode.  The plugin selects cudagraph_mode=FULL_DECODE_ONLY with
+# compilation mode NONE (full decode CUDA graphs without torch.compile) when
+# --enforce-eager is not passed.  Set RWKV7_ENFORCE_EAGER=1 for pure eager
+# execution (the plugin's private decode/logits graphs remain available).
+if [[ "${RWKV7_ENFORCE_EAGER:-0}" == "1" ]]; then
+  args+=(--enforce-eager)
+fi
 
 if [[ "${USE_PLUGIN_FRONTEND}" == "1" ]]; then
   # Plugin tokenizer + renderer; no trust_remote_code required.
