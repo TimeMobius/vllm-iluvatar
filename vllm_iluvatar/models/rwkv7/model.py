@@ -92,7 +92,9 @@ from vllm_iluvatar.models.rwkv7.triton_ops import (
     rwkv7_epilogue,
     rwkv7_kk_pre,
     rwkv7_lora_a4,
+    rwkv7_lora_act_wg,
     rwkv7_lora_decode,
+    rwkv7_lora_epilogue_wav,
     rwkv7_mix6,
     rwkv7_prefill_shift_mix6,
     rwkv7_prefill_shift_mix_k,
@@ -689,6 +691,56 @@ class RWKV7Attention(nn.Module):
             self._fused_lora_a = cached
         return cached if cached else None
 
+    def _project_decode_lora_large_batch(
+        self,
+        xw: torch.Tensor,
+        xa: torch.Tensor,
+        xv: torch.Tensor,
+        xg: torch.Tensor,
+        v_proj: torch.Tensor,
+        v_first: torch.Tensor,
+    ):
+        """Vendor LoRA GEMMs with fused Triton activation/epilogue (B > 4).
+
+        Keeps the four first-stage and four second-stage vendor GEMMs, but
+        replaces the seven PyTorch elementwise launches around them with two
+        Triton launches (tanh/sigmoid before the second GEMM, sigmoid/scale/
+        lerp after it).  Bitwise identical to the eager PyTorch chain.
+        """
+        wh, bias = self.w_lora.lora[0](xw)
+        if bias is not None:
+            wh = wh + bias
+        ah, bias = self.a_lora.lora[0](xa)
+        if bias is not None:
+            ah = ah + bias
+        vh, bias = self.v_lora.lora[0](xv)
+        if bias is not None:
+            vh = vh + bias
+        gh, bias = self.g_lora.lora[0](xg)
+        if bias is not None:
+            gh = gh + bias
+        act = rwkv7_lora_act_wg(wh, gh)
+        if act is None:
+            return None
+        wh, gh = act
+        w_out, bias = self.w_lora.lora[2](wh)
+        if bias is not None:
+            w_out = w_out + bias
+        a_out, bias = self.a_lora.lora[2](ah)
+        if bias is not None:
+            a_out = a_out + bias
+        v_out, bias = self.v_lora.lora[2](vh)
+        if bias is not None:
+            v_out = v_out + bias
+        g, bias = self.g_lora.lora[2](gh)
+        if bias is not None:
+            g = g + bias
+        epilogue = rwkv7_lora_epilogue_wav(w_out, a_out, v_out, v_proj, v_first)
+        if epilogue is None:
+            return None
+        w, a, v = epilogue
+        return w, a, v, g
+
     def _project_decode(
         self,
         xr: torch.Tensor,
@@ -709,12 +761,13 @@ class RWKV7Attention(nn.Module):
         raw_a = False
         fused_done = False
         weights = self._fused_lora_a_weights()
+        lora_max_batch = _env_int("RWKV7_FUSED_LORA_MAX_BATCH", 4)
         if (
             weights is not None
             and v_first is not None
             and xw.dtype == torch.bfloat16
             and xw.ndim == 2
-            and 0 < xw.shape[0] <= _env_int("RWKV7_FUSED_LORA_MAX_BATCH", 4)
+            and 0 < xw.shape[0] <= lora_max_batch
         ):
             if xw.shape[0] == 1 and _env_flag("RWKV7_USE_FUSED_LORA_B4", True):
                 full = rwkv7_lora_decode(
@@ -751,6 +804,20 @@ class RWKV7Attention(nn.Module):
                         w = LOG_DECAY_SCALE * w_out.sigmoid()
                         a = a_out.sigmoid()
                     fused_done = True
+        elif (
+            weights is not None
+            and v_first is not None
+            and xw.dtype == torch.bfloat16
+            and xw.ndim == 2
+            and xw.shape[0] > lora_max_batch
+            and _env_flag("RWKV7_USE_FUSED_LORA_LARGE_BATCH", True)
+        ):
+            large = self._project_decode_lora_large_batch(
+                xw, xa, xv, xg, v, v_first
+            )
+            if large is not None:
+                w, a, v, g = large
+                fused_done = True
         if fused_done:
             v_first_out = v_first
         else:

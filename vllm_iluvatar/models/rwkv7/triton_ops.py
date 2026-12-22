@@ -2817,8 +2817,170 @@ def rwkv7_lora_decode(
     )
 
 
+# ---------------------------------------------------------------------------
+# Large-batch (B > RWKV7_FUSED_LORA_MAX_BATCH) LoRA activation / epilogue
+# ---------------------------------------------------------------------------
+#
+# For decode batches above the A4/B4 fast-path gate the vendor LoRA GEMMs are
+# kept, but the surrounding PyTorch elementwise chain (tanh on the w branch,
+# sigmoid on the g branch, then sigmoid w/a, sigmoid+lerp v, and the decay
+# scale multiply) is folded into two elementwise Triton launches instead of
+# seven.  The bf16 rounding points follow the eager PyTorch ops exactly:
+# tanh/sigmoid results are rounded to bf16 before the scale multiply and the
+# lerp, and libdevice exp/tanh match torch's bf16 kernel outputs bit-for-bit.
+
+if HAS_TRITON:
+
+    @triton.jit(do_not_specialize=["n_w", "n_g"])
+    def _rwkv7_lora_act_wg_kernel(
+        w_in_ptr,
+        g_in_ptr,
+        w_out_ptr,
+        g_out_ptr,
+        n_w,
+        n_g,
+        BLOCK: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        mw = offs < n_w
+        w = tl.load(w_in_ptr + offs, mask=mw, other=0.0).to(tl.float32)
+        tl.store(w_out_ptr + offs, libdevice.tanh(w).to(tl.bfloat16), mask=mw)
+        mg = offs < n_g
+        g = tl.load(g_in_ptr + offs, mask=mg, other=0.0).to(tl.float32)
+        sig = tl.div_rn(1.0, 1.0 + libdevice.exp(-g))
+        tl.store(g_out_ptr + offs, sig.to(tl.bfloat16), mask=mg)
+
+    @triton.jit(do_not_specialize=["n_w", "n_v"])
+    def _rwkv7_lora_epilogue_wav_kernel(
+        w_in_ptr,
+        a_in_ptr,
+        v_in_ptr,
+        vproj_ptr,
+        vfirst_ptr,
+        w_out_ptr,
+        a_out_ptr,
+        v_out_ptr,
+        n_w,
+        n_v,
+        scale,
+        BLOCK: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        mw = offs < n_w
+        w = tl.load(w_in_ptr + offs, mask=mw, other=0.0).to(tl.float32)
+        sig_w = tl.div_rn(1.0, 1.0 + libdevice.exp(-w))
+        sig_w = sig_w.to(tl.bfloat16).to(tl.float32)
+        tl.store(w_out_ptr + offs, (sig_w * scale).to(tl.bfloat16), mask=mw)
+        a = tl.load(a_in_ptr + offs, mask=mw, other=0.0).to(tl.float32)
+        sig_a = tl.div_rn(1.0, 1.0 + libdevice.exp(-a))
+        tl.store(a_out_ptr + offs, sig_a.to(tl.bfloat16), mask=mw)
+        mv = offs < n_v
+        v = tl.load(v_in_ptr + offs, mask=mv, other=0.0).to(tl.float32)
+        sig_v = tl.div_rn(1.0, 1.0 + libdevice.exp(-v))
+        sig_v = sig_v.to(tl.bfloat16).to(tl.float32)
+        vp = tl.load(vproj_ptr + offs, mask=mv, other=0.0).to(tl.float32)
+        vf = tl.load(vfirst_ptr + offs, mask=mv, other=0.0).to(tl.float32)
+        tl.store(
+            v_out_ptr + offs, (vp + (vf - vp) * sig_v).to(tl.bfloat16), mask=mv
+        )
+
+
+def rwkv7_lora_act_wg(
+    w_h: torch.Tensor,
+    g_h: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Fused ``tanh(w_h)`` + ``sigmoid(g_h)`` for the large-batch LoRA path."""
+    if not _flag("RWKV7_USE_FUSED_LORA", default=True) or not HAS_TRITON:
+        return None
+    if (
+        w_h.dtype != torch.bfloat16
+        or g_h.dtype != torch.bfloat16
+        or not w_h.is_contiguous()
+        or not g_h.is_contiguous()
+        or not w_h.is_cuda
+        or not g_h.is_cuda
+        or w_h.numel() == 0
+        or g_h.numel() == 0
+    ):
+        return None
+    n_w = w_h.numel()
+    n_g = g_h.numel()
+    block = 1024
+    w_out = torch.empty_like(w_h)
+    g_out = torch.empty_like(g_h)
+    _rwkv7_lora_act_wg_kernel[(triton.cdiv(max(n_w, n_g), block),)](
+        w_h,
+        g_h,
+        w_out,
+        g_out,
+        n_w,
+        n_g,
+        BLOCK=block,
+        num_warps=4,
+    )
+    return w_out, g_out
+
+
+def rwkv7_lora_epilogue_wav(
+    w_raw: torch.Tensor,
+    a_raw: torch.Tensor,
+    v_raw: torch.Tensor,
+    v_proj: torch.Tensor,
+    v_first: torch.Tensor,
+    *,
+    scale: float = LOG_DECAY_SCALE_T,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Fused w/a/v LoRA epilogue for the large-batch decode path.
+
+    Replaces ``scale * sigmoid(w)``, ``sigmoid(a)`` and
+    ``lerp(v_proj, v_first, sigmoid(v))`` with one launch while preserving the
+    bf16 rounding points of the eager PyTorch ops.
+    """
+    if not _flag("RWKV7_USE_FUSED_LORA", default=True) or not HAS_TRITON:
+        return None
+    tensors = (w_raw, a_raw, v_raw, v_proj, v_first)
+    if (
+        any(
+            t.dtype != torch.bfloat16 or not t.is_contiguous() or not t.is_cuda
+            for t in tensors
+        )
+        or w_raw.shape != a_raw.shape
+        or v_raw.shape != v_proj.shape
+        or v_proj.shape != v_first.shape
+        or w_raw.numel() == 0
+        or v_raw.numel() == 0
+    ):
+        return None
+    n_w = w_raw.numel()
+    n_v = v_raw.numel()
+    block = 1024
+    w_out = torch.empty_like(w_raw)
+    a_out = torch.empty_like(a_raw)
+    v_out = torch.empty_like(v_raw)
+    _rwkv7_lora_epilogue_wav_kernel[(triton.cdiv(max(n_w, n_v), block),)](
+        w_raw,
+        a_raw,
+        v_raw,
+        v_proj,
+        v_first,
+        w_out,
+        a_out,
+        v_out,
+        n_w,
+        n_v,
+        float(scale),
+        BLOCK=block,
+        num_warps=4,
+    )
+    return w_out, a_out, v_out
+
+
 __all__ = [
     "rwkv7_lora_a4",
     "rwkv7_lora_b4",
     "rwkv7_lora_decode",
+    "rwkv7_lora_act_wg",
+    "rwkv7_lora_epilogue_wav",
 ]
