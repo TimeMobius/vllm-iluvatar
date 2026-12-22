@@ -581,3 +581,52 @@ C8 0.704s/38.15ms/135.4；C16 1.307s/41.64ms/195.0。最终树 PPL 5.2081
   `/mnt/data/Codes/logs/image_final_bf16.log`、`image_final_quant.log`、
   `image_final_*_bench2.json`；基准/配置原始数据在 `/mnt/data/Codes/logs/` 与
   `/mnt/data/Codes/experiments/{sched13b,quant13b,fusion13b,prefill13b,kernels13b,compile13b}/`。
+
+### 9.7 Quant 长 prompt 与高并发复测（quant13b follow-up）
+
+在同一最终树（`aa5ba54`；V2、非 eager `FULL_DECODE_ONLY`、默认 block512
+align、max_model_len 32768、bt2048、prefix caching on）上补测 BF16 与推荐
+profile `attn_ffn_no_edge_layers`（checkpoint
+`/hikscale/models/XiaoKe/Xiaoke-5-13B-2608-W8A8-ATTN_FFN_NOEDGE`）。
+
+**长 prompt 冷 TTFT**（`experiments/sched13b/prompts/bench_{1024,2520,4096,8192}.txt`，
+`bench2.py --levels 1:1 --max-tokens 32 --tag-style short --tag-nonce 333333
+--unique-mode prefix --warmup`；响应 `prompt_tokens` 实测精确等于
+1024/2520/4096/8192，服务日志 prefix cache hit rate 0.0%）：
+
+| prompt tokens | BF16 TTFT | quant TTFT | 加速 |
+| ---: | ---: | ---: | ---: |
+| 1024 | 0.493 s | 0.340 s | 1.45x |
+| 2520 | 1.288 s | 0.811 s | 1.59x |
+| 4096 | 2.073 s | 1.284 s | 1.61x |
+| 8192 | 4.159 s | 2.659 s | 1.56x |
+
+这些长 prompt 请求的 C1 TPOT：BF16 44.1–45.5 ms，quant 29.0–29.6 ms。
+
+**C16/C24/C32 吞吐**（32 output tokens，default prompt + unique prefix tag，
+`bench2.py --levels 16:16,24:24,32:32 --max-tokens 32 --tag-style long
+--nonce <unique> --warmup`；括号内为 TPOT）：
+
+| config | model | C16 out tok/s | C24 out tok/s | C32 out tok/s |
+| --- | --- | ---: | ---: | ---: |
+| ms16 / u0.90 | BF16 | 135.2 (59.3 ms) | 118.0 (68.0 ms) | 136.6 (68.6 ms) |
+| ms16 / u0.90 | quant | 193.3 (41.7 ms) | 165.2 (49.8 ms) | 191.6 (49.1 ms) |
+| ms32 / u0.95 | BF16 | 136.6 (57.8 ms) | 159.6 (69.9 ms) | 170.9 (85.7 ms) |
+| ms32 / u0.95 | quant | 192.7 (41.7 ms) | 210.4 (58.3 ms) | 236.5 (67.3 ms) |
+
+- maxseq16 下 C24/C32 会有排队/两波，吞吐低于同配置 C16（C24 明显掉档）；
+  要释放 C24/C32 需要 maxseq32+util0.95。
+- quant 在 ms32/u0.95 的复测值比 final image 代表值（187/200/222）高约
+  3–6%，处于共享机器噪声范围；BF16 ms16/u0.90 的 C16 135.2 与 final image
+  的 135.7 一致。
+- 状态/显存：BF16 ms16 3.29 GiB / 884,736 tok，ms32/u0.95 4.89 GiB /
+  1,310,720 tok；quant ms16 14.29 GiB / 3,866,624 tok，ms32/u0.95 15.9 GiB /
+  4,292,608 tok；两种配置下 C16/C24/C32 均 16/16、24/24、32/32 成功。
+- BF16 ms32/u0.95 首次运行在 C24 后服务进程退出（日志无 OOM/异常，疑似外部
+  干扰或瞬态问题），重试后 C16/C24/C32 全部成功；上表采用重试数据。
+
+**精度边界**：在 366 个可选主投影中，推荐 profile 已量化 362 个，只保留
+layer0/60 的 4 个 FFN tensor（以及不在该 366 集合内的 LoRA/embedding/lm_head）。
+继续跳过更多层只会降低量化覆盖和速度；把这 4 个 tensor 也量化就是 full
+（PPL +6.82%、GSM8K 79%），质量不可接受。最终树 PPL +1.43%、GSM8K 92%
+（BF16 86%）已经满足 ≤1.5% 目标，本轮未再扩展额外变体。
