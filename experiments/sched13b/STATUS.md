@@ -156,3 +156,6 @@ block256 and block512 cold outputs are byte-identical for all four prompts.
   (maxlen 2048/86016, long-prefill-token-threshold 256, block64, async off),
   phase2b2 (bt 512/4096/8192, bt+off), mixed long+short scheduling, outputs at
   C32, tail latency, steady-state tp256, W8A8 (full/FFN/ATTN) if time.
+
+---
+See `FINAL_MATRIX.md` for the final best-config matrix and lever summary (code baseline main d947b47).

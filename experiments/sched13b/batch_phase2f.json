@@ -16,6 +16,10 @@
       "target_tokens": [
         194,
         1024
+      ],
+      "extra_args": [
+        "--block-size",
+        "512"
       ]
     },
     {
@@ -34,6 +38,10 @@
         194,
         8192,
         24576
+      ],
+      "extra_args": [
+        "--block-size",
+        "512"
       ]
     },
     {
@@ -50,6 +58,8 @@
       "gpu_memory_utilization": 0.9,
       "prefix_caching": "align",
       "extra_args": [
+        "--block-size",
+        "512",
         "--long-prefill-token-threshold",
         "256"
       ],
@@ -69,23 +79,6 @@
       }
     },
     {
-      "tag": "f_block64",
-      "desc": "block-size 64 align (fewer state copies/hashes, 64-token cache granularity)",
-      "benches": [
-        "std32",
-        "targets"
-      ],
-      "max_model_len": 32768,
-      "max_num_seqs": 16,
-      "max_num_batched_tokens": 2048,
-      "gpu_memory_utilization": 0.9,
-      "prefix_caching": "align",
-      "extra_args": [
-        "--block-size",
-        "64"
-      ]
-    },
-    {
       "tag": "f_async_off",
       "desc": "align + --no-async-scheduling",
       "benches": [
@@ -98,6 +91,8 @@
       "gpu_memory_utilization": 0.9,
       "prefix_caching": "align",
       "extra_args": [
+        "--block-size",
+        "512",
         "--no-async-scheduling"
       ]
     }

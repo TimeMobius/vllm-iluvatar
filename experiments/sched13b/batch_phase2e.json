@@ -13,7 +13,11 @@
       "max_num_batched_tokens": 2048,
       "gpu_memory_utilization": 0.9,
       "prefix_caching": "align",
-      "frontend": "plugin_min"
+      "frontend": "plugin_min",
+      "extra_args": [
+        "--block-size",
+        "512"
+      ]
     },
     {
       "tag": "e_fe_notools",
@@ -27,7 +31,11 @@
       "max_num_batched_tokens": 2048,
       "gpu_memory_utilization": 0.9,
       "prefix_caching": "align",
-      "frontend": "plugin_notools"
+      "frontend": "plugin_notools",
+      "extra_args": [
+        "--block-size",
+        "512"
+      ]
     },
     {
       "tag": "e_fe_checkpoint",
@@ -41,7 +49,11 @@
       "max_num_batched_tokens": 2048,
       "gpu_memory_utilization": 0.9,
       "prefix_caching": "align",
-      "frontend": "checkpoint"
+      "frontend": "checkpoint",
+      "extra_args": [
+        "--block-size",
+        "512"
+      ]
     }
   ]
 }

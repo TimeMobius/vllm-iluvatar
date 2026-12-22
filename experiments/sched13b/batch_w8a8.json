@@ -1,0 +1,57 @@
+{
+  "batch": "w8a8",
+  "variants": [
+    {
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "extra_args": [
+        "--block-size",
+        "512"
+      ],
+      "benches": [
+        "c1_128",
+        "tp64",
+        "targets"
+      ],
+      "target_tokens": [
+        1024,
+        2520,
+        4096,
+        8192
+      ],
+      "tag": "w8_rec",
+      "desc": "w8_rec block512 align bt2048 maxseq16 util0.90",
+      "model_path": "/hikscale/models/XiaoKe/Xiaoke-5-13B-2608-W8A8-ATTN_FFN_NOEDGE",
+      "model_name": "xiaoke-5-13b-w8a8"
+    },
+    {
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "extra_args": [
+        "--block-size",
+        "512"
+      ],
+      "benches": [
+        "c1_128",
+        "tp64",
+        "targets"
+      ],
+      "target_tokens": [
+        1024,
+        2520,
+        4096,
+        8192
+      ],
+      "tag": "w8_full",
+      "desc": "w8_full block512 align bt2048 maxseq16 util0.90",
+      "model_path": "/mnt/data/Codes/experiments/quant13b/models/Xiaoke-5-13B-2608-W8A8",
+      "model_name": "xiaoke-5-13b-w8a8"
+    }
+  ]
+}

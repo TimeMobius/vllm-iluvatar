@@ -1,0 +1,71 @@
+{
+  "batch": "mixed",
+  "variants": [
+    {
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "extra_args": [
+        "--block-size",
+        "512"
+      ],
+      "benches": [
+        "mixed"
+      ],
+      "tag": "m_base",
+      "desc": "block512 align bt2048 (no long-prefill cap)"
+    },
+    {
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "extra_args": [
+        "--block-size",
+        "512",
+        "--long-prefill-token-threshold",
+        "512"
+      ],
+      "benches": [
+        "mixed"
+      ],
+      "tag": "m_lpt512",
+      "desc": "block512 align bt2048 + --long-prefill-token-threshold 512"
+    },
+    {
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 512,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "extra_args": [
+        "--block-size",
+        "512"
+      ],
+      "benches": [
+        "mixed"
+      ],
+      "tag": "m_bt512",
+      "desc": "block512 align bt512"
+    },
+    {
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 8192,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "none",
+      "extra_args": [
+        "--block-size",
+        "512"
+      ],
+      "benches": [
+        "mixed"
+      ],
+      "tag": "m_bt8192_off",
+      "desc": "prefix off + mamba none block512 bt8192"
+    }
+  ]
+}
