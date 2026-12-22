@@ -357,6 +357,17 @@ class RWKV7FeedForward(nn.Module):
         self.act_fn = get_activation_fn(config.hidden_act)
         self._is_sqrelu = config.hidden_act == "sqrelu"
         self.x_k = nn.Parameter(torch.zeros(self.hidden_size))
+        self._fast_mm = (
+            get_tp_world_size() == 1
+            and quant_config is None
+            and _env_flag("RWKV7_USE_TORCH_PREFILL_GEMM", True)
+        )
+        try:
+            self._fast_mm_min_rows = int(
+                os.environ.get("RWKV7_TORCH_PREFILL_GEMM_MIN_TOKENS", "1024")
+            )
+        except ValueError:
+            self._fast_mm_min_rows = 1024
         self.key = ColumnParallelLinear(
             self.hidden_size,
             intermediate_size,
@@ -373,13 +384,17 @@ class RWKV7FeedForward(nn.Module):
         )
 
     def _apply_ffn(self, mixed: torch.Tensor) -> torch.Tensor:
-        hidden, _ = self.key(mixed)
+        hidden = _dispatch_linear(
+            self.key, mixed, self._fast_mm, self._fast_mm_min_rows
+        )
         if self._is_sqrelu:
             fused = rwkv7_sqrelu(hidden)
             hidden = fused if fused is not None else self.act_fn(hidden)
         else:
             hidden = self.act_fn(hidden)
-        hidden, _ = self.value(hidden)
+        hidden = _dispatch_linear(
+            self.value, hidden, self._fast_mm, self._fast_mm_min_rows
+        )
         return hidden
 
     def forward_prefill(
@@ -415,6 +430,40 @@ class RWKV7FeedForward(nn.Module):
         return self._apply_ffn(mixed)
 
 
+
+def _dispatch_linear(
+    layer: nn.Module,
+    x: torch.Tensor,
+    use_fast_mm: bool,
+    min_rows: int,
+) -> torch.Tensor:
+    """Use torch.matmul for large, bias-free bf16/fp16 prefill GEMMs.
+
+    vLLM's unquantized linear wrapper dispatches to ixf_ops.linear, which is
+    ~3-12% slower than torch.matmul for the large T shapes of 13B prefill
+    (measured T=1024..8192; ixf is faster for small T and decode).  This path
+    is only enabled for TP=1 and unquantized weights; otherwise it falls back
+    to the regular vLLM linear layer.
+    """
+    if (
+        use_fast_mm
+        and x.ndim == 2
+        and x.shape[0] >= min_rows
+        and x.is_contiguous()
+    ):
+        weight = getattr(layer, "weight", None)
+        if (
+            weight is not None
+            and getattr(layer, "bias", None) is None
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and weight.dtype == x.dtype
+            and weight.is_contiguous()
+        ):
+            return torch.matmul(x, weight.t())
+    out = layer(x)
+    return out[0] if isinstance(out, tuple) else out
+
+
 class RWKV7Attention(nn.Module):
     def __init__(
         self,
@@ -440,6 +489,17 @@ class RWKV7Attention(nn.Module):
         self.key_end = self.key_start + self.local_key_dim
         self.value_start = self.tp_rank * self.local_value_dim
         self.value_end = self.value_start + self.local_value_dim
+        self._fast_mm = (
+            self.tp_size == 1
+            and quant_config is None
+            and _env_flag("RWKV7_USE_TORCH_PREFILL_GEMM", True)
+        )
+        try:
+            self._fast_mm_min_rows = int(
+                os.environ.get("RWKV7_TORCH_PREFILL_GEMM_MIN_TOKENS", "1024")
+            )
+        except ValueError:
+            self._fast_mm_min_rows = 1024
 
         self.x_r = nn.Parameter(torch.zeros(1, 1, self.hidden_size))
         self.x_w = nn.Parameter(torch.zeros(1, 1, self.hidden_size))
@@ -759,10 +819,16 @@ class RWKV7Attention(nn.Module):
         torch.Tensor,
         torch.Tensor,
     ]:
-        r, _ = self.r_proj(xr)
+        r = _dispatch_linear(
+            self.r_proj, xr, self._fast_mm, self._fast_mm_min_rows
+        )
         w = LOG_DECAY_SCALE * self.w_lora(xw).sigmoid()
-        k, _ = self.k_proj(xk)
-        v, _ = self.v_proj(xv)
+        k = _dispatch_linear(
+            self.k_proj, xk, self._fast_mm, self._fast_mm_min_rows
+        )
+        v = _dispatch_linear(
+            self.v_proj, xv, self._fast_mm, self._fast_mm_min_rows
+        )
         if self.layer_idx == 0:
             v_first_out = v
         else:
@@ -904,7 +970,9 @@ class RWKV7Attention(nn.Module):
             ).reshape(-1, self.local_value_dim)
             output = (output + correction) * g.float()
             output = output.to(hidden_dtype)
-        output, _ = self.o_proj(output)
+        output = _dispatch_linear(
+            self.o_proj, output, self._fast_mm, self._fast_mm_min_rows
+        )
         return output
 
     def forward_prefill(

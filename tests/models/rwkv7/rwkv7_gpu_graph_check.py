@@ -268,6 +268,33 @@ def _check_decode_graph(model, vc):
         assert out_diff <= 1e-4 and state_diff <= 1e-4
 
 
+
+
+def _check_fast_prefill_gemm():
+    """The optional torch.matmul fast path must match the vLLM linear layer
+    and fall back for small batches and biased layers."""
+    from vllm_iluvatar.models.rwkv7.model import _dispatch_linear
+
+    torch.manual_seed(9)
+    layer = torch.nn.Linear(128, 256, bias=False).cuda().to(torch.bfloat16)
+    x = torch.randn(8, 128, device="cuda", dtype=torch.bfloat16)
+    fast = _dispatch_linear(layer, x, True, 8)
+    ref = _dispatch_linear(layer, x, False, 8)
+    diff = (fast.float() - ref.float()).abs().max().item()
+    assert diff <= 1e-2, diff
+    # Below min_rows the regular layer path is used.
+    small = x[:4]
+    got = _dispatch_linear(layer, small, True, 8)
+    ref_small = layer(small)
+    assert (got.float() - ref_small.float()).abs().max().item() <= 1e-2
+    # Bias is never skipped: the helper must fall back.
+    layer_b = torch.nn.Linear(128, 256, bias=True).cuda().to(torch.bfloat16)
+    got_b = _dispatch_linear(layer_b, x, True, 8)
+    ref_b = layer_b(x)
+    assert (got_b.float() - ref_b.float()).abs().max().item() <= 1e-2
+    print("ok fast prefill GEMM dispatch")
+
+
 def main() -> int:
     if not torch.cuda.is_available():
         print("SKIP: CUDA unavailable")
@@ -276,6 +303,7 @@ def main() -> int:
     torch.set_default_dtype(torch.float32)
     model, vc, _ = _build_model()
     _check_varlen_prefill(model, vc)
+    _check_fast_prefill_gemm()
     _check_prefill_graph(model, vc)
     _check_decode_graph(model, vc)
     print("ALL GPU GRAPH/VARLEN CHECKS PASSED")
