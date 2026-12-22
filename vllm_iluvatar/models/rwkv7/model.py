@@ -368,6 +368,14 @@ class RWKV7FeedForward(nn.Module):
             )
         except ValueError:
             self._fast_mm_min_rows = 1024
+        try:
+            self._fast_mm_key_min_rows = int(
+                os.environ.get(
+                    "RWKV7_TORCH_PREFILL_GEMM_FFN_KEY_MIN_TOKENS", "256"
+                )
+            )
+        except ValueError:
+            self._fast_mm_key_min_rows = 256
         self.key = ColumnParallelLinear(
             self.hidden_size,
             intermediate_size,
@@ -385,7 +393,7 @@ class RWKV7FeedForward(nn.Module):
 
     def _apply_ffn(self, mixed: torch.Tensor) -> torch.Tensor:
         hidden = _dispatch_linear(
-            self.key, mixed, self._fast_mm, self._fast_mm_min_rows
+            self.key, mixed, self._fast_mm, self._fast_mm_key_min_rows
         )
         if self._is_sqrelu:
             fused = rwkv7_sqrelu(hidden)
@@ -440,10 +448,13 @@ def _dispatch_linear(
     """Use torch.matmul for large, bias-free bf16/fp16 prefill GEMMs.
 
     vLLM's unquantized linear wrapper dispatches to ixf_ops.linear, which is
-    ~3-12% slower than torch.matmul for the large T shapes of 13B prefill
-    (measured T=1024..8192; ixf is faster for small T and decode).  This path
-    is only enabled for TP=1 and unquantized weights; otherwise it falls back
-    to the regular vLLM linear layer.
+    ~3-8% slower than torch.matmul for the large T shapes of 13B prefill
+    (T>=1024; ixf is faster for small T and decode).  ``min_rows`` is per
+    call site: the FFN key projection has a separate, much larger loss window
+    at T=256..416 where ixf is 1.4-1.9x slower than torch.matmul, while the
+    attention projections and FFN value stay on ixf below 1024.  The path is
+    only enabled for TP=1 and unquantized weights; otherwise it falls back to
+    the regular vLLM linear layer.
     """
     if (
         use_fast_mm
