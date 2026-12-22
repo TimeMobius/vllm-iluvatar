@@ -116,6 +116,16 @@ def _env_flag(name: str, default: bool = True) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _env_int(name: str, default: int) -> int:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    try:
+        return int(value.strip())
+    except ValueError:
+        return default
+
+
 def _tensor_version(tensor: torch.Tensor):
     """Return ``tensor._version`` if it exists (inference tensors do not)."""
     try:
@@ -635,7 +645,7 @@ class RWKV7Attention(nn.Module):
             and xw.ndim == 2
             and 0 < xw.shape[0] <= 16
         ):
-            if xw.shape[0] == 1:
+            if xw.shape[0] == 1 and _env_flag("RWKV7_USE_FUSED_LORA_B4", True):
                 full = rwkv7_lora_decode(
                     xw, xa, xv, xg,
                     weights[0], weights[1], weights[2],
@@ -1070,7 +1080,10 @@ class RWKV7Attention(nn.Module):
         has_initial: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Decode attention with shift/mix already produced by a fused kernel."""
-        if _env_flag("RWKV7_USE_FUSED_STATE", True):
+        if (
+            _env_flag("RWKV7_USE_FUSED_STATE", True)
+            and slot_ids.numel() <= _env_int("RWKV7_FUSED_STATE_MAX_BATCH", 4)
+        ):
             (
                 r, w, k_raw, v, _kk, a, g, v_first_out, raw_w, raw_a,
             ) = self._project_decode(*mixed, v_first, with_kk=False)
@@ -1553,7 +1566,7 @@ class RWKV7Block(nn.Module, MambaBase):
             if self.pre_norm is not None:
                 residual = self.pre_norm(residual)
             attn_out_vf = None
-            use_ln_shift = _env_flag("RWKV7_USE_FUSED_LN_SHIFT", True)
+            use_ln_shift = _env_flag("RWKV7_USE_FUSED_LN_SHIFT", False)
             if use_ln_shift:
                 attn_mixed = rwkv7_decode_ln_shift_mix6(
                     residual,

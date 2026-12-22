@@ -2075,7 +2075,7 @@ def rwkv7_decode_ln_shift_mix6(
     has_initial: torch.Tensor | None = None,
 ):
     """Fused attn_norm + decode shift/mix6 + shift-cache update."""
-    if not _flag("RWKV7_USE_FUSED_LN_SHIFT", default=True) or not HAS_TRITON:
+    if not _flag("RWKV7_USE_FUSED_LN_SHIFT", default=False) or not HAS_TRITON:
         return None
     if (
         hidden.ndim != 2
@@ -2141,7 +2141,7 @@ def rwkv7_decode_add_ln_shift_mix_k(
 
     Returns ``(hidden_mid, mixed)``.
     """
-    if not _flag("RWKV7_USE_FUSED_LN_SHIFT", default=True) or not HAS_TRITON:
+    if not _flag("RWKV7_USE_FUSED_LN_SHIFT", default=False) or not HAS_TRITON:
         return None
     if (
         residual.ndim != 2
