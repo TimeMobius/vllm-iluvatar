@@ -15,7 +15,6 @@ import ixformer.inference.functions as ixf_ops
 import torch
 from compressed_tensors.quantization import QuantizationStrategy
 from ixformer.inference.functions.w8a8 import w8a8_gemm
-from ixformer.inference.functions.w8a8_shapes import w8a8_perf_gemv_supported
 from vllm import _custom_ops as ops
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_scheme import (  # noqa: E501
@@ -40,6 +39,26 @@ from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.ilu_uti
 )
 
 logger = init_logger(__name__)
+
+try:
+    from ixformer.inference.functions.w8a8_shapes import (
+        w8a8_perf_gemv_supported,
+    )
+except ImportError:
+    # Older ixformer builds (e.g. 0.7.0+corex.5.0.0.rc.3) ship the W8A8
+    # kernels but not this shape-predicate helper.  It is only consulted when
+    # a PERF-table entry selects ``_w8a8_ixformer_perf`` (backed by an
+    # ``ixformer_perf`` backend that is also absent from those builds), so
+    # conservatively decline the PERF path and use the generic w8a8 facade.
+    logger.warning_once(
+        "ixformer.inference.functions.w8a8_shapes is unavailable; "
+        "W8A8 PERF gemv shape checks are disabled and the generic "
+        "w8a8 facade will be used."
+    )
+
+    def w8a8_perf_gemv_supported(m: int, n: int, k: int) -> bool:
+        del m, n, k
+        return False
 
 
 def _w8a8_ixformer_perf(
