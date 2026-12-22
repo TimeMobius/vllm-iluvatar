@@ -643,7 +643,7 @@ class RWKV7Attention(nn.Module):
             and v_first is not None
             and xw.dtype == torch.bfloat16
             and xw.ndim == 2
-            and 0 < xw.shape[0] <= 16
+            and 0 < xw.shape[0] <= _env_int("RWKV7_FUSED_LORA_MAX_BATCH", 4)
         ):
             if xw.shape[0] == 1 and _env_flag("RWKV7_USE_FUSED_LORA_B4", True):
                 full = rwkv7_lora_decode(
