@@ -1395,6 +1395,8 @@ class RWKV7Block(nn.Module, MambaBase):
         hidden_states: torch.Tensor,
         v_first: torch.Tensor | None,
         attn_metadata: LinearAttentionMetadata | None = None,
+        decode_slot_ids: torch.Tensor | None = None,
+        decode_has_initial: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if attn_metadata is None:
             # Offline/no-forward-context path used by small unit tests.
@@ -1468,16 +1470,32 @@ class RWKV7Block(nn.Module, MambaBase):
         ):
             dec_hidden = hidden_states[:num_decode_tokens]
             dec_vf = None if v_first is None else v_first[:num_decode_tokens]
-            slot_ids = attn_metadata.state_indices_tensor[:num_decodes].to(
-                dtype=torch.long
-            )
+            if (
+                decode_slot_ids is not None
+                and decode_slot_ids.dtype == torch.long
+                and decode_slot_ids.numel() >= num_decodes
+            ):
+                slot_ids = decode_slot_ids[:num_decodes]
+            else:
+                slot_ids = attn_metadata.state_indices_tensor[:num_decodes].to(
+                    dtype=torch.long
+                )
             can_fuse = rwkv7_decode_fused_available(
                 self.kv_cache[0], slot_ids, dec_hidden, self.kv_cache[1]
             ) and rwkv7_decode_fused_available(
                 self.kv_cache[2], slot_ids, dec_hidden, self.kv_cache[1]
             )
             if can_fuse:
-                has_initial = attn_metadata.seq_lens[:num_decodes] > 1
+                if (
+                    decode_has_initial is not None
+                    and decode_has_initial.dtype == torch.int8
+                    and decode_has_initial.numel() >= num_decodes
+                ):
+                    has_initial = decode_has_initial[:num_decodes]
+                else:
+                    has_initial = (
+                        attn_metadata.seq_lens[:num_decodes] > 1
+                    ).to(torch.int8)
                 dec_out, dec_vf_out = self.forward_decode_indices(
                     dec_hidden, dec_vf, slot_ids, has_initial=has_initial
                 )
@@ -1871,6 +1889,28 @@ class RWKV7Model(nn.Module):
             if inputs_embeds is not None
             else self.embed_tokens(input_ids)
         )
+        # Hoist the per-step decode slot ids and initial-state mask out of the
+        # 61-layer loop.  The mask is materialized as int8 once, so the three
+        # masked Triton wrappers per layer no longer cast it on every call.
+        # All of these ops are captured into the CUDA graph and read the
+        # persistent runtime buffers at replay.
+        decode_slot_ids = None
+        decode_has_initial = None
+        if attn_metadata:
+            first_meta = attn_metadata.get(self.layers[0].prefix)
+            if (
+                isinstance(first_meta, LinearAttentionMetadata)
+                and first_meta.num_prefills == 0
+                and first_meta.num_decode_tokens == first_meta.num_decodes
+                and first_meta.num_decodes > 0
+            ):
+                n_dec = first_meta.num_decodes
+                decode_slot_ids = first_meta.state_indices_tensor[:n_dec].to(
+                    dtype=torch.long
+                )
+                decode_has_initial = (
+                    first_meta.seq_lens[:n_dec] > 1
+                ).to(torch.int8)
         v_first = None
         for layer in self.layers:
             layer_metadata = (
@@ -1883,6 +1923,8 @@ class RWKV7Model(nn.Module):
                 hidden_states,
                 v_first,
                 layer_metadata,
+                decode_slot_ids=decode_slot_ids,
+                decode_has_initial=decode_has_initial,
             )
         return self.norm(hidden_states)
 
@@ -1943,6 +1985,10 @@ class RWKV7ForCausalLM(nn.Module, HasInnerState, IsAttentionFree):
             not _env_flag("RWKV7_USE_LOGITS_GRAPH", True)
             or vllm_config.parallel_config.tensor_parallel_size != 1
         )
+        self._cudagraph_full = bool(
+            cg_mode is not None and cg_mode.has_full_cudagraphs()
+        )
+        self._max_num_seqs = vllm_config.scheduler_config.max_num_seqs
 
     def _capture_logits_graph(self, hidden_states: torch.Tensor):
         static_in = hidden_states.detach().clone()
@@ -1979,6 +2025,19 @@ class RWKV7ForCausalLM(nn.Module, HasInnerState, IsAttentionFree):
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         batch = getattr(self.model, "_decode_graph_batch", None)
+        if (
+            batch is None
+            and self._cudagraph_full
+            and hidden_states.ndim == 2
+            and hidden_states.is_cuda
+            and 0 < hidden_states.shape[0] <= self._max_num_seqs
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # In non-eager vLLM full-decode-graph mode Python does not run the
+            # model forward on replay, so ``_decode_graph_batch`` stays None.
+            # Capture the lm_head/logits projection graph per row count as
+            # well; the surrounding sampler remains vLLM-owned.
+            batch = int(hidden_states.shape[0])
         if (
             not self._logits_graph_disabled
             and batch is not None
