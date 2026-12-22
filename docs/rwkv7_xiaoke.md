@@ -39,8 +39,10 @@ cache 模式）；本实现明确不使用这些字段，支持 `none` 与 `alig
   prefill、decode/logits CUDA Graph、权重加载与 `register_model()`。
 - `vllm_iluvatar/models/rwkv7/triton_ops.py` — RWKV7 Triton 内核与 PyTorch
   回退封装（全部可用环境变量单独关闭）。
+- `vllm_iluvatar/models/rwkv7/attention_backend.py` — 自定义 LINEAR attention
+  backend/metadata builder，full-decode graph 的 align state-index 持久化 staging。
 - `vllm_iluvatar/models/rwkv7/plugin_config.py` — config 注册、Mamba cache
-  默认策略与 eager 默认值。
+  默认策略、graph/eager 默认值。
 - `vllm_iluvatar/ilu_patch/general_patches/patch_rwkv7.py` — 注册
   `MODELS_CONFIG_MAP["RWKV7ForCausalLM"]` 与 `rwkv7` config。
 - 前端（见 §4）：`vllm_iluvatar/tokenizers/rwkv.py`、
@@ -86,8 +88,9 @@ decode 的 all-initial 检查按共享 metadata 对象缓存，每个 scheduler 
 | `mamba_cache_mode=all` | 显式 `NotImplementedError` |
 | Model Runner V1 | 支持 |
 | Model Runner V2（`VLLM_USE_V2_MODEL_RUNNER=1`） | 支持，实测显著快于 V1；建议默认 |
-| vLLM 自带 compile / CUDA graph | 未启用；`cudagraph_mode` 必须为 `NONE`，否则模型构造拒绝 |
-| 私有 decode CUDA Graph | 支持（按 batch size 懒捕获，纯 decode 批）；与 prefix cache/align、TP 兼容 |
+| vLLM CUDA Graph（非 eager） | 支持 `mode=NONE` + `cudagraph_mode=FULL_DECODE_ONLY`（full decode graph，无 torch.compile）；prefill/mixed eager；V1/V2、TP=1/2/4、align/none 已验证 |
+| vLLM compile / piecewise graph | 不支持（显式拒绝；`VLLM_ILUVATAR_RWKV7_ENABLE_COMPILE=1` 仅保留显式 compile 设置） |
+| 私有 decode CUDA Graph（`--enforce-eager` 时） | 支持（按 batch size 懒捕获，纯 decode 批）；与 prefix cache/align、TP 兼容 |
 | 私有 logits CUDA Graph | 支持（TP=1，decode 步） |
 | Tensor Parallel | 支持（3B TP=1/2，13B TP=2/4 实测；头维按 TP 切分） |
 | Pipeline Parallel | 不支持（显式报错） |
@@ -99,9 +102,13 @@ decode 的 all-initial 检查按共享 metadata 对象缓存，每个 scheduler 
 - prefix caching 开启时默认 `mamba_cache_mode=align`、
   `mamba_block_size=cache_config.block_size`；
 - 关闭时 `mamba_cache_mode=none`、`mamba_block_size=max_model_len`；
-- 未设置编译选项时默认 eager（`mode=0`、`cudagraph_mode=NONE`）。
-  设置 `VLLM_ILUVATAR_RWKV7_ENABLE_COMPILE=1` 会保留用户显式编译设置，但
-  vLLM 自身的 full graph/compile 尚未适配。
+- 未传 `--enforce-eager` 时默认 graph 模式：`mode=0`、
+  `cudagraph_mode=FULL_DECODE_ONLY`（vLLM 在启动时捕获 FULL decode graph，
+  无 torch.compile；prefill/mixed 仍 eager）。
+- 传 `--enforce-eager` 时 `mode=0`、`cudagraph_mode=NONE`，私有 decode/logits
+  graph 仍可用。
+- `VLLM_ILUVATAR_RWKV7_ENABLE_COMPILE=1` 保留用户显式编译设置；当前不支持
+  vLLM compile/piecewise graph，模型构造会拒绝 piecewise 模式。
 
 ### 3.3 性能优化（实测有效）
 
@@ -134,6 +141,10 @@ decode 的 all-initial 检查按共享 metadata 对象缓存，每个 scheduler 
    13.3ms（3B TP1）与 9.8ms（3B TP2）。
 6. **状态 dtype**：token-shift 状态使用 model dtype（bf16），recurrent 保持
    FP32，减少 cache 与转换开销且不丢精度。
+7. **vLLM full-decode CUDA Graph**：非 eager 默认由 vLLM 捕获 FULL decode graph；
+   `attention_backend.py` 将 align 模式的 state indices staging 到持久缓冲，
+   运行时 `build()` 原位刷新；decode 捕获路径使用带 `has_initial` mask 的融合
+   kernel（fresh token/padding 动态处理）。3B/13B、V1/V2、TP=1/2/4 实测通过。
 
 环境开关（默认均为 1；设为 0 回退对应实现，便于 A/B 与排障）：
 
@@ -162,6 +173,10 @@ decode 的 all-initial 检查按共享 metadata 对象缓存，每个 scheduler 
 
 - 3B 长 prompt：2520 tokens TTFT 9.46s → 0.423s；3359 tokens 0.568s；
   6663 tokens 1.080s（max-model-len=8192）。
+- 默认非 eager vLLM full-decode graph 实测（2048/4、align）：3B TP1 C1 TPOT
+  13.77ms / C4 14.53ms；3B TP2 C1 10.32ms / C4 12.06ms；13B TP1 C1 52.73ms /
+  C4 55.98ms；13B TP4 C1 22.74ms / C4 26.51ms（111.3 tok/s）。prefix repeat
+  0.070s。私有 graph（eager）数据见 `benchmarks/README.md` 历史表。
 - 3B TP1 max-num-seqs=32：C8/C16/C32 聚合 305/414/500 tok/s。
 - prefix cache（3B align，1211-token prompt，融合后复测）：full 0.391s →
   repeat 0.068s，共享前缀+不同后缀 0.277s；强制 chunked prefill
@@ -204,7 +219,8 @@ RWKV7_PREFIX_CACHING=0 RWKV7_TP_SIZE=1 \
 
 脚本使用的环境变量见脚本头注释；`RWKV7_TP_SIZE`、`RWKV7_PREFIX_CACHING`、
 `RWKV7_MAX_MODEL_LEN`、`RWKV7_PORT`、`RWKV7_CHAT_TEMPLATE`、
-`RWKV7_EXTRA_ARGS` 可覆盖。
+`RWKV7_ENFORCE_EAGER`（默认 0，即 vLLM full-decode graph；设为 1 回到 eager
+并保留私有 graph）、`RWKV7_EXTRA_ARGS` 可覆盖。
 
 ### 模板说明
 
@@ -236,14 +252,20 @@ PYTHONPATH=. python3 -m pytest tests/models/rwkv7/test_frontend.py -q
 CPU 对拍覆盖单请求 prefill/decode、packed prefill、batched decode、续 chunk、
 单 token 新请求、MambaSpec/bind_kv_cache 三状态布局与 3B/13B 权重覆盖。
 GPU 脚本覆盖 T1 direct cache、varlen prefill、kk_pre、epilogue、decode/prefill
-shift/mix 融合、prefill shift store 以及 graph 与 eager 的状态/输出对拍。
+shift/mix 融合、prefill shift store、decode initial mask 以及 graph 与 eager 的
+状态/输出对拍。服务级验证覆盖非 eager vLLM full-decode graph（3B/13B、V1/V2、
+TP=1/2/4、align/none）、prefix cache 与 `--enforce-eager` 私有 graph 路径。
 
 ## 7. 已知限制与后续
 
 - 不支持 `all` cache、投机解码、PP、LoRA、KV connector、vLLM 自身 compile/
-  full graph；融合内核限定 K=V=64（其它形状回退 torch）。
-- 私有 decode graph 对每个新 batch size 首次捕获有约 0.2–0.3s 开销。
+  piecewise graph；支持 `mode=NONE` + `FULL_DECODE_ONLY` full-decode graph。
+  融合内核限定 K=V=64（其它形状回退 torch）。
+- 非 eager 模式在启动时捕获 decode graph（3B/13B 约数秒、图内存约 0.02 GiB）；
+  eager 模式私有 graph 对每个新 batch size 首次捕获有约 0.2–0.3s 开销。
+- 非 eager 模式下 prefill/mixed 批仍走 eager。
 - 未做权重量化；当前 decode 已接近 BI-V150 bf16 权重读取带宽下限。
 - prefill 仍有许多小算子与 Python 开销；prefill 图/更激进的 chunked scan
   需在真实业务形状上进一步验证精度与收益。
+- vLLM compile / piecewise graph 未适配（保持 mode=NONE + full-decode graph）。
 - 13B 模板选型与 k8s 5.0.0 监控组件升级是部署侧后续事项。
