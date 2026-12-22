@@ -974,6 +974,23 @@ def _shift_cache_ready(cache, slot_ids, hidden) -> bool:
     )
 
 
+def _decode_shift_block(hidden: torch.Tensor) -> tuple[int, int]:
+    """Pick a decode-shift tile that keeps all 16 SMs busy.
+
+    A 4096-wide hidden state at B=1 used to launch only two 2048-element
+    programs, leaving most SMs idle.  512-element tiles (8 warps) are
+    fastest on BI-V150 for the 13B TP1 decode shapes and still scale to
+    batched decode; smaller hidden sizes/TP slices shrink the tile further
+    to keep at least eight programs.
+    """
+    hidden_size = hidden.shape[-1]
+    numel = hidden.numel()
+    block = min(512, triton.next_power_of_2(hidden_size))
+    while block > 64 and numel // block < 8:
+        block //= 2
+    return block, (8 if block >= 512 else 4)
+
+
 def rwkv7_decode_shift_mix6(
     cache: torch.Tensor,
     slot_ids: torch.Tensor,
@@ -1009,8 +1026,7 @@ def rwkv7_decode_shift_mix6(
     numel = hidden.numel()
     hidden_size = hidden.shape[-1]
     outs = [torch.empty_like(hidden) for _ in range(6)]
-    block = min(2048, triton.next_power_of_2(hidden_size))
-    num_warps = 4 if block <= 1024 else 8
+    block, num_warps = _decode_shift_block(hidden)
     _rwkv7_decode_shift_mix6_kernel[(triton.cdiv(numel, block),)](
         cache,
         slot_ids,
@@ -1063,8 +1079,7 @@ def rwkv7_decode_shift_mix_k(
     numel = hidden.numel()
     hidden_size = hidden.shape[-1]
     out = torch.empty_like(hidden)
-    block = min(2048, triton.next_power_of_2(hidden_size))
-    num_warps = 4 if block <= 1024 else 8
+    block, num_warps = _decode_shift_block(hidden)
     _rwkv7_decode_shift_mix_k_kernel[(triton.cdiv(numel, block),)](
         cache,
         slot_ids,
