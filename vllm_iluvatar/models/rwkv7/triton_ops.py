@@ -320,12 +320,14 @@ def rwkv7_recurrent_prefill(
     env_bv = os.environ.get("RWKV7_PREFILL_BV")
     env_warps = os.environ.get("RWKV7_PREFILL_WARPS")
     # Number of programs at the baseline V tile (16).  Measured on BI-V150:
-    # - single-sequence scans with >=128 programs benefit from BV=8 (more
-    #   parallelism), e.g. 3B TP1 long prompts;
-    # - multi-sequence scans with >=1200 programs benefit from 1 warp (less
-    #   per-program overhead), e.g. 3B TP1 packed batches;
-    # - smaller/TP-sharded grids (e.g. 13B TP4: 64–256 programs) are faster
-    #   with the baseline BV=16 / 2 warps.
+    # - single-sequence scans with 128..255 programs benefit from BV=8 (more
+    #   parallelism), e.g. 3B TP1 / 13B TP2 long prompts;
+    # - grids with >=256 programs are fastest with BV=16 and 1 warp: 13B TP1
+    #   uses 256 programs for C1 and 1024 for C4 (T=1024: 2.09 ms vs 2.24 ms
+    #   with BV=8/2 warps; T=4096: 8.21 vs 9.03 ms; 4x256 packed: 1.25 vs
+    #   2.04 ms).  BV=8 with 1 warp is pathological (9.5 ms at T=1024), so the
+    #   two choices must not be combined;
+    # - smaller/TP-sharded grids stay at the baseline BV=16 / 2 warps.
     programs16 = triton.cdiv(V, 16) * num_seqs * H
     if env_bv:
         try:
@@ -333,7 +335,9 @@ def rwkv7_recurrent_prefill(
         except ValueError:
             block_v = 16
     else:
-        block_v = 8 if (num_seqs == 1 and programs16 >= 128) else 16
+        block_v = (
+            8 if (num_seqs == 1 and 128 <= programs16 < 256) else 16
+        )
     if block_v not in (8, 16, 32, 64):
         block_v = 16
     if env_warps:
@@ -342,7 +346,9 @@ def rwkv7_recurrent_prefill(
         except ValueError:
             prefill_warps = 2
     else:
-        prefill_warps = 1 if (num_seqs > 1 and programs16 >= 1200) else 2
+        prefill_warps = 1 if programs16 >= 256 else 2
+    if block_v == 8 and prefill_warps == 1:
+        prefill_warps = 2
     grid = (triton.cdiv(V, block_v), num_seqs * H)
     _rwkv7_recurrent_prefill_kernel[grid](
         r,
@@ -388,23 +394,28 @@ if HAS_TRITON:
         head_dim,
         eps,
         BLOCK: tl.constexpr,
+        BLOCK_R: tl.constexpr,
     ):
-        row = tl.program_id(0).to(tl.int64)
-        if row >= num_rows:
-            return
+        pid = tl.program_id(0).to(tl.int64)
+        rows = pid * BLOCK_R + tl.arange(0, BLOCK_R)
+        row_mask = rows < num_rows
         offsets = tl.arange(0, BLOCK)
-        mask = offsets < head_dim
-        head_idx = row % num_heads
-        row_offset = row * head_dim
-        head_offset = head_idx * head_dim
-        k_val = tl.load(k_ptr + row_offset + offsets, mask=mask, other=0).to(tl.float32)
-        a_val = tl.load(a_ptr + row_offset + offsets, mask=mask, other=0).to(tl.float32)
-        kk_val = tl.load(kk_ptr + head_offset + offsets, mask=mask, other=0).to(tl.float32)
-        ka_val = tl.load(ka_ptr + head_offset + offsets, mask=mask, other=0).to(tl.float32)
+        mask = (offsets[None, :] < head_dim) & row_mask[:, None]
+        head_idx = rows % num_heads
+        row_offset = rows[:, None] * head_dim + offsets[None, :]
+        head_offset = head_idx[:, None] * head_dim + offsets[None, :]
+        k_val = tl.load(k_ptr + row_offset, mask=mask, other=0).to(tl.float32)
+        a_val = tl.load(a_ptr + row_offset, mask=mask, other=0).to(tl.float32)
+        kk_val = tl.load(kk_ptr + head_offset, mask=mask, other=0).to(tl.float32)
+        ka_val = tl.load(ka_ptr + head_offset, mask=mask, other=0).to(tl.float32)
         kk_raw = k_val * kk_val
-        rstd = tl.rsqrt(tl.sum(kk_raw * kk_raw, axis=0) + eps)
-        tl.store(k_out_ptr + row_offset + offsets, k_val * (1 + (a_val - 1) * ka_val), mask=mask)
-        tl.store(kk_out_ptr + row_offset + offsets, kk_raw * rstd, mask=mask)
+        rstd = tl.rsqrt(tl.sum(kk_raw * kk_raw, axis=1) + eps)
+        tl.store(
+            k_out_ptr + row_offset,
+            k_val * (1 + (a_val - 1) * ka_val),
+            mask=mask,
+        )
+        tl.store(kk_out_ptr + row_offset, kk_raw * rstd[:, None], mask=mask)
 
 
 def rwkv7_kk_pre(
@@ -436,7 +447,13 @@ def rwkv7_kk_pre(
     k_out = torch.empty(k.shape, device=k.device, dtype=torch.float32)
     kk_out = torch.empty(k.shape, device=k.device, dtype=torch.float32)
     num_rows = k.shape[0] * k.shape[1]
-    _rwkv7_kk_pre_kernel[(num_rows,)](
+    try:
+        block_r = int(os.environ.get("RWKV7_KKPRE_ROWS", "4"))
+    except ValueError:
+        block_r = 4
+    if block_r not in (1, 2, 4, 8, 16, 32):
+        block_r = 4
+    _rwkv7_kk_pre_kernel[(triton.cdiv(num_rows, block_r),)](
         k,
         a,
         k_k.contiguous(),
@@ -448,6 +465,7 @@ def rwkv7_kk_pre(
         head_dim,
         1e-12,
         BLOCK=block,
+        BLOCK_R=block_r,
         num_warps=4,
     )
     return k_out, kk_out
@@ -460,7 +478,9 @@ def rwkv7_kk_pre(
 
 if HAS_TRITON:
 
-    @triton.jit(do_not_specialize=["num_heads", "head_dim", "head_v_dim"])
+    @triton.jit(
+        do_not_specialize=["num_rows", "num_heads", "head_dim", "head_v_dim"]
+    )
     def _rwkv7_lnx_rkvres_xg_kernel(
         recurrent_output,
         r,
@@ -471,42 +491,57 @@ if HAS_TRITON:
         bias,
         g,
         out,
+        num_rows,
         num_heads,
         head_dim,
         head_v_dim,
         eps,
         BLOCK_K: tl.constexpr,
         BLOCK_V: tl.constexpr,
+        BLOCK_R: tl.constexpr,
     ):
-        row_head = tl.program_id(0).to(tl.int64)
+        pid = tl.program_id(0).to(tl.int64)
+        row_head = pid * BLOCK_R + tl.arange(0, BLOCK_R)
+        row_mask = row_head < num_rows
         head_idx = row_head % num_heads
         token_idx = row_head // num_heads
         k_offsets = tl.arange(0, BLOCK_K)
         v_offsets = tl.arange(0, BLOCK_V)
-        mask_k = k_offsets < head_dim
-        mask_v = v_offsets < head_v_dim
-        key_base = row_head * head_dim
-        value_base = row_head * head_v_dim
-        gate_base = token_idx * num_heads * head_v_dim + head_idx * head_v_dim
-        r_k_base = head_idx * head_dim
-        affine_base = head_idx * head_v_dim
+        mask_k = (k_offsets[None, :] < head_dim) & row_mask[:, None]
+        mask_v = (v_offsets[None, :] < head_v_dim) & row_mask[:, None]
+        key_base = row_head[:, None] * head_dim + k_offsets[None, :]
+        value_base = row_head[:, None] * head_v_dim + v_offsets[None, :]
+        gate_base = (
+            (token_idx[:, None] * num_heads + head_idx[:, None]) * head_v_dim
+            + v_offsets[None, :]
+        )
+        r_k_base = head_idx[:, None] * head_dim + k_offsets[None, :]
+        affine_base = head_idx[:, None] * head_v_dim + v_offsets[None, :]
         x_vals = tl.load(
-            recurrent_output + value_base + v_offsets, mask=mask_v, other=0
+            recurrent_output + value_base, mask=mask_v, other=0
         ).to(tl.float32)
-        mean = tl.sum(x_vals, axis=0) / head_v_dim
-        centered = tl.where(mask_v, x_vals - mean, 0.0)
-        var = tl.sum(centered * centered, axis=0) / head_v_dim
+        mean = tl.sum(x_vals, axis=1) / head_v_dim
+        centered = tl.where(mask_v, x_vals - mean[:, None], 0.0)
+        var = tl.sum(centered * centered, axis=1) / head_v_dim
         rstd = tl.rsqrt(var + eps)
-        r_vals = tl.load(r + key_base + k_offsets, mask=mask_k, other=0).to(tl.float32)
-        k_vals = tl.load(k + key_base + k_offsets, mask=mask_k, other=0).to(tl.float32)
-        r_k_vals = tl.load(r_k + r_k_base + k_offsets, mask=mask_k, other=0).to(tl.float32)
-        correction_scale = tl.sum(r_vals * k_vals * r_k_vals, axis=0)
-        v_vals = tl.load(v + value_base + v_offsets, mask=mask_v, other=0).to(tl.float32)
-        weight_vals = tl.load(weight + affine_base + v_offsets, mask=mask_v, other=0).to(tl.float32)
-        bias_vals = tl.load(bias + affine_base + v_offsets, mask=mask_v, other=0).to(tl.float32)
-        g_vals = tl.load(g + gate_base + v_offsets, mask=mask_v, other=0).to(tl.float32)
-        y = centered * rstd * weight_vals + bias_vals + correction_scale * v_vals
-        tl.store(out + gate_base + v_offsets, y * g_vals, mask=mask_v)
+        r_vals = tl.load(r + key_base, mask=mask_k, other=0).to(tl.float32)
+        k_vals = tl.load(k + key_base, mask=mask_k, other=0).to(tl.float32)
+        r_k_vals = tl.load(r_k + r_k_base, mask=mask_k, other=0).to(tl.float32)
+        correction_scale = tl.sum(r_vals * k_vals * r_k_vals, axis=1)
+        v_vals = tl.load(v + value_base, mask=mask_v, other=0).to(tl.float32)
+        weight_vals = tl.load(weight + affine_base, mask=mask_v, other=0).to(
+            tl.float32
+        )
+        bias_vals = tl.load(bias + affine_base, mask=mask_v, other=0).to(
+            tl.float32
+        )
+        g_vals = tl.load(g + gate_base, mask=mask_v, other=0).to(tl.float32)
+        y = (
+            centered * rstd[:, None] * weight_vals
+            + bias_vals
+            + correction_scale[:, None] * v_vals
+        )
+        tl.store(out + gate_base, y * g_vals, mask=mask_v)
 
 
 def rwkv7_epilogue(
@@ -556,7 +591,18 @@ def rwkv7_epilogue(
     out = torch.empty(
         (num_tokens, local_value_dim), device=g.device, dtype=output_dtype
     )
-    _rwkv7_lnx_rkvres_xg_kernel[(num_tokens * num_heads,)](
+    num_rows = num_tokens * num_heads
+    try:
+        block_r = int(os.environ.get("RWKV7_EPILOGUE_ROWS", "4"))
+    except ValueError:
+        block_r = 4
+    if block_r not in (1, 2, 4, 8, 16, 32):
+        block_r = 4
+    try:
+        ep_warps = int(os.environ.get("RWKV7_EPILOGUE_WARPS", "4"))
+    except ValueError:
+        ep_warps = 4
+    _rwkv7_lnx_rkvres_xg_kernel[(triton.cdiv(num_rows, block_r),)](
         recurrent_output,
         r,
         k,
@@ -566,13 +612,69 @@ def rwkv7_epilogue(
         bias,
         g,
         out,
+        num_rows,
         num_heads,
         head_dim,
         head_v_dim,
         eps,
         BLOCK_K=64,
         BLOCK_V=64,
-        num_warps=4,
+        BLOCK_R=block_r,
+        num_warps=ep_warps,
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Fused sqrelu activation (relu(x)^2)
+# ---------------------------------------------------------------------------
+
+
+if HAS_TRITON:
+
+    @triton.jit(do_not_specialize=["numel"])
+    def _rwkv7_sqrelu_kernel(
+        x_ptr,
+        out_ptr,
+        numel,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < numel
+        x_vals = tl.load(x_ptr + offsets, mask=mask, other=0).to(tl.float32)
+        y_vals = tl.maximum(x_vals, 0.0)
+        tl.store(out_ptr + offsets, y_vals * y_vals, mask=mask)
+
+
+def rwkv7_sqrelu(x: torch.Tensor) -> torch.Tensor | None:
+    """Fused ``relu(x).square()`` for contiguous bf16/fp16/fp32 tensors."""
+    if not _flag("RWKV7_USE_TRITON_SQRELU", default=True):
+        return None
+    if (
+        not _triton_ready(x)
+        or x.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or not x.is_contiguous()
+    ):
+        return None
+    numel = x.numel()
+    try:
+        block = int(os.environ.get("RWKV7_SQRELU_BLOCK", "2048"))
+    except ValueError:
+        block = 2048
+    if block not in (512, 1024, 2048, 4096, 8192):
+        block = 2048
+    try:
+        warps = int(os.environ.get("RWKV7_SQRELU_WARPS", "4"))
+    except ValueError:
+        warps = 4
+    out = torch.empty_like(x)
+    _rwkv7_sqrelu_kernel[(triton.cdiv(numel, block),)](
+        x,
+        out,
+        numel,
+        BLOCK_SIZE=block,
+        num_warps=warps,
     )
     return out
 
@@ -686,6 +788,7 @@ __all__ = [
     "rwkv7_prefill_shift_mix6",
     "rwkv7_prefill_shift_mix_k",
     "rwkv7_recurrent_t1_cache",
+    "rwkv7_sqrelu",
 ]
 
 

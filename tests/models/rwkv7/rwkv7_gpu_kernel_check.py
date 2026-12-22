@@ -135,6 +135,111 @@ def test_kk_pre_and_epilogue():
     _ok("epilogue", (out.float() - ref.float()).abs().max().item(), 1e-2)
 
 
+def test_row_blocked_kernels_and_sqrelu():
+    """Row-tiled kk_pre/epilogue and the fused sqrelu activation.
+
+    Row tiling must be bit-identical to the single-row kernel (it is a pure
+    scheduling change), and the row count must be tunable through
+    ``RWKV7_KKPRE_ROWS`` / ``RWKV7_EPILOGUE_ROWS``.  ``rwkv7_sqrelu`` must
+    match ``relu(x).square()`` exactly and must return ``None`` when disabled
+    so callers can fall back to PyTorch.
+    """
+    torch.manual_seed(7)
+    H, K, V = 40, 64, 64
+    for rows in (1, 4, 16):
+        os.environ["RWKV7_KKPRE_ROWS"] = str(rows)
+        os.environ["RWKV7_EPILOGUE_ROWS"] = str(rows)
+        for T in (1, 16, 194):
+            k = torch.randn(T, H, K, device=DEV, dtype=torch.bfloat16)
+            a = torch.sigmoid(
+                torch.randn(T, H, K, device=DEV, dtype=torch.bfloat16)
+            )
+            kk = torch.randn(H, K, device=DEV, dtype=torch.bfloat16)
+            ka = torch.randn(H, K, device=DEV, dtype=torch.bfloat16)
+            got_k, got_kk = ops.rwkv7_kk_pre(k, kk, a, ka)
+            if rows == 1:
+                ref_k, ref_kk = got_k, got_kk
+            else:
+                _ok(
+                    f"kk_pre rows={rows} T={T} k",
+                    (got_k - ref_k).abs().max().item(),
+                    0.0,
+                )
+                _ok(
+                    f"kk_pre rows={rows} T={T} kk",
+                    (got_kk - ref_kk).abs().max().item(),
+                    0.0,
+                )
+            x = torch.randn(T, H, V, device=DEV)
+            r = torch.randn(T, H, K, device=DEV, dtype=torch.bfloat16)
+            v = torch.randn(T, H, V, device=DEV, dtype=torch.bfloat16)
+            g = torch.randn(T, H * V, device=DEV, dtype=torch.bfloat16)
+            r_k = torch.randn(H, K, device=DEV)
+            weight = torch.randn(H * V, device=DEV)
+            bias = torch.randn(H * V, device=DEV)
+            eps = 64 * 1e-5
+            out = ops.rwkv7_epilogue(
+                x, r, got_k, v, r_k, weight, bias, g, eps, torch.bfloat16
+            )
+            if rows == 1:
+                ref_ep = out
+            else:
+                _ok(
+                    f"epilogue rows={rows} T={T}",
+                    (out.float() - ref_ep.float()).abs().max().item(),
+                    0.0,
+                )
+        os.environ.pop("RWKV7_KKPRE_ROWS", None)
+        os.environ.pop("RWKV7_EPILOGUE_ROWS", None)
+
+    for T in (1, 16, 1024):
+        for D in (64, 16384):
+            x = torch.randn(T, D, device=DEV, dtype=torch.bfloat16)
+            ref = torch.relu(x).square()
+            got = ops.rwkv7_sqrelu(x)
+            assert got is not None
+            _ok(
+                f"sqrelu T={T} D={D}",
+                (got.float() - ref.float()).abs().max().item(),
+                0.0,
+            )
+    os.environ["RWKV7_USE_TRITON_SQRELU"] = "0"
+    try:
+        x = torch.randn(4, 64, device=DEV, dtype=torch.bfloat16)
+        assert ops.rwkv7_sqrelu(x) is None
+    finally:
+        os.environ.pop("RWKV7_USE_TRITON_SQRELU", None)
+    # Scan env overrides for the two auto-tuned configurations stay correct.
+    T, H = 32, 40
+    r = torch.randn(T, H, K, device=DEV)
+    w = -torch.rand(T, H, K, device=DEV) * 0.3
+    k = torch.randn(T, H, K, device=DEV)
+    v = torch.randn(T, H, V, device=DEV)
+    kk = _norm_kk(T, H, K)
+    a = torch.sigmoid(torch.randn(T, H, K, device=DEV))
+    init = torch.randn(1, H, K, V, device=DEV) * 0.1
+    cu = torch.tensor([0, T], dtype=torch.int32, device=DEV)
+    ref_out, ref_state = ops.rwkv7_recurrent_prefill(
+        r, w, k, v, kk, a, init, cu
+    )
+    for bv, warps in ((8, 2), (16, 1)):
+        os.environ["RWKV7_PREFILL_BV"] = str(bv)
+        os.environ["RWKV7_PREFILL_WARPS"] = str(warps)
+        out, state = ops.rwkv7_recurrent_prefill(r, w, k, v, kk, a, init, cu)
+        _ok(
+            f"scan bv={bv} warps={warps} out",
+            (out - ref_out).abs().max().item(),
+            1e-3,
+        )
+        _ok(
+            f"scan bv={bv} warps={warps} state",
+            (state - ref_state).abs().max().item(),
+            1e-4,
+        )
+    os.environ.pop("RWKV7_PREFILL_BV", None)
+    os.environ.pop("RWKV7_PREFILL_WARPS", None)
+
+
 def test_decode_shift_fusion():
     torch.manual_seed(3)
     B, H = 4, 40
@@ -324,6 +429,7 @@ def main() -> int:
     test_decode_t1_direct_cache()
     test_varlen_prefill()
     test_kk_pre_and_epilogue()
+    test_row_blocked_kernels_and_sqrelu()
     test_decode_shift_fusion()
     test_decode_initial_mask()
     test_prefill_shift_fusion()

@@ -95,6 +95,7 @@ from vllm_iluvatar.models.rwkv7.triton_ops import (
     rwkv7_recurrent_prefill,
     rwkv7_recurrent_t1,
     rwkv7_recurrent_t1_cache,
+    rwkv7_sqrelu,
 )
 
 LOG_DECAY_SCALE = -0.6065306597126334
@@ -338,6 +339,7 @@ class RWKV7FeedForward(nn.Module):
         self.layer_idx = layer_idx
         self.hidden_size = config.hidden_size
         self.act_fn = get_activation_fn(config.hidden_act)
+        self._is_sqrelu = config.hidden_act == "sqrelu"
         self.x_k = nn.Parameter(torch.zeros(self.hidden_size))
         self.key = ColumnParallelLinear(
             self.hidden_size,
@@ -356,7 +358,11 @@ class RWKV7FeedForward(nn.Module):
 
     def _apply_ffn(self, mixed: torch.Tensor) -> torch.Tensor:
         hidden, _ = self.key(mixed)
-        hidden = self.act_fn(hidden)
+        if self._is_sqrelu:
+            fused = rwkv7_sqrelu(hidden)
+            hidden = fused if fused is not None else self.act_fn(hidden)
+        else:
+            hidden = self.act_fn(hidden)
         hidden, _ = self.value(hidden)
         return hidden
 
