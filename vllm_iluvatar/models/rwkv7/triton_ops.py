@@ -28,6 +28,9 @@ import torch
 
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+if HAS_TRITON:
+    from triton.language.extra.cuda import libdevice
+
 LOG_DECAY_SCALE = -0.6065306597126334
 
 
@@ -40,6 +43,39 @@ def _flag(name: str, default: bool = True) -> bool:
 
 def _triton_ready(tensor: torch.Tensor) -> bool:
     return HAS_TRITON and tensor.is_cuda and tensor.numel() > 0
+
+
+# Hidden sizes whose LayerNorm statistics are reproduced bit-for-bit by the
+# fused LN+shift kernels below.  PyTorch's CUDA vectorized LayerNorm kernel
+# uses 256 logical threads (4 warps of 64) with vec_size=4; the exact path
+# emulates that Welford reduction for hidden sizes that divide evenly into
+# 256 lanes (H = 1024, 2048, 4096 for the XiaoKe models).  Other sizes keep
+# the approximate fused kernel opt-in only.
+_EXACT_LN_HIDDEN_SIZES = (1024, 2048, 4096)
+_LN_SHIFT_RECIPS = {
+    size // 256: tuple(
+        float(torch.tensor(1.0 / (j + 1), dtype=torch.float32).item())
+        for j in range(size // 256)
+    )
+    for size in _EXACT_LN_HIDDEN_SIZES
+}
+
+
+def _ln_shift_mode(hidden_size: int) -> tuple[bool, bool]:
+    """Return ``(enabled, exact)`` for the fused LN+shift path.
+
+    With ``RWKV7_USE_FUSED_LN_SHIFT`` unset the fused path is enabled only
+    when the exact Welford LayerNorm can be used, so the default path stays
+    bitwise identical to PyTorch ``layer_norm`` + the shift kernels.
+    Setting the variable to ``1`` opts into the approximate fused kernel for
+    other hidden sizes; ``0`` disables the fused path.
+    """
+    exact = hidden_size in _EXACT_LN_HIDDEN_SIZES
+    raw = os.getenv("RWKV7_USE_FUSED_LN_SHIFT")
+    if raw is None:
+        return exact, exact
+    enabled = raw.strip().lower() in {"1", "true", "yes", "on"}
+    return enabled, enabled and exact
 
 
 # ---------------------------------------------------------------------------
@@ -1878,6 +1914,106 @@ def rwkv7_decode_t1_epilogue_cache(
 if HAS_TRITON:
 
     @triton.jit
+    def _rwkv7_ln_leaf_lane(p):
+        """Map a reduction-tree leaf position to PyTorch's logical lane.
+
+        PyTorch's vectorized LayerNorm reduces 256 partially reduced lanes
+        (4 warps of 64 threads, vec_size=4) with a shuffle tree.  That tree is
+        equivalent to a balanced pairwise combine over the lanes in
+        bit-reversed order within each warp and across warps.  Loading the
+        row in this order lets the explicit balanced combine below reproduce
+        the exact rounding order of the reference kernel.
+        """
+        w0 = (p >> 7) & 1
+        w1 = (p >> 6) & 1
+        lane = (
+            ((p & 1) << 5)
+            | (((p >> 1) & 1) << 4)
+            | (((p >> 2) & 1) << 3)
+            | (((p >> 3) & 1) << 2)
+            | (((p >> 4) & 1) << 1)
+            | ((p >> 5) & 1)
+        )
+        return w1 * 128 + w0 * 64 + lane
+
+    @triton.jit
+    def _rwkv7_ln_exact_finalize(
+        mean_l, s2_l, scratch_ptr, row,
+        J: tl.constexpr, H: tl.constexpr, eps,
+    ):
+        """Bit-exact Welford combine tree and rstd for PyTorch LayerNorm.
+
+        ``mean_l``/``s2_l`` hold the per-lane online Welford partials in
+        reduction-tree leaf order.  Levels 0-3 are combined directly; the
+        remaining 16 partials round-trip through a tiny per-row scratch buffer
+        so the compiler resets the layout before the final levels (without the
+        round-trip Triton replicates the whole tree in every thread, which is
+        much slower).  The combine order and FMA/rounding points match
+        PyTorch's ``vectorized_layer_norm_kernel`` for equal-count groups.
+        """
+        lm, rm = tl.split(tl.reshape(mean_l, [128, 2]))
+        mean_l = 0.5 * rm + 0.5 * lm
+        ls, rs = tl.split(tl.reshape(s2_l, [128, 2]))
+        d = lm - rm
+        s2_l = (rs + ls) + (d * d) * (J * 0.5)
+
+        lm, rm = tl.split(tl.reshape(mean_l, [64, 2]))
+        mean_l = 0.5 * rm + 0.5 * lm
+        ls, rs = tl.split(tl.reshape(s2_l, [64, 2]))
+        d = lm - rm
+        s2_l = (rs + ls) + (d * d) * (J * 1.0)
+
+        lm, rm = tl.split(tl.reshape(mean_l, [32, 2]))
+        mean_l = 0.5 * rm + 0.5 * lm
+        ls, rs = tl.split(tl.reshape(s2_l, [32, 2]))
+        d = lm - rm
+        s2_l = (rs + ls) + (d * d) * (J * 2.0)
+
+        lm, rm = tl.split(tl.reshape(mean_l, [16, 2]))
+        mean_l = 0.5 * rm + 0.5 * lm
+        ls, rs = tl.split(tl.reshape(s2_l, [16, 2]))
+        d = lm - rm
+        s2_l = (rs + ls) + (d * d) * (J * 4.0)
+
+        q = tl.arange(0, 16)
+        sb = scratch_ptr + row * 32
+        tl.store(sb + q, mean_l)
+        tl.store(sb + 16 + q, s2_l)
+        # Make the scratch round-trip visible to all warps of the CTA.
+        tl.debug_barrier()
+        mean_l = tl.load(sb + q)
+        s2_l = tl.load(sb + 16 + q)
+
+        lm, rm = tl.split(tl.reshape(mean_l, [8, 2]))
+        mean_l = 0.5 * rm + 0.5 * lm
+        ls, rs = tl.split(tl.reshape(s2_l, [8, 2]))
+        d = lm - rm
+        s2_l = (rs + ls) + (d * d) * (J * 8.0)
+
+        lm, rm = tl.split(tl.reshape(mean_l, [4, 2]))
+        mean_l = 0.5 * rm + 0.5 * lm
+        ls, rs = tl.split(tl.reshape(s2_l, [4, 2]))
+        d = lm - rm
+        s2_l = (rs + ls) + (d * d) * (J * 16.0)
+
+        lm, rm = tl.split(tl.reshape(mean_l, [2, 2]))
+        mean_l = 0.5 * rm + 0.5 * lm
+        ls, rs = tl.split(tl.reshape(s2_l, [2, 2]))
+        d = lm - rm
+        s2_l = (rs + ls) + (d * d) * (J * 32.0)
+
+        lm, rm = tl.split(tl.reshape(mean_l, [1, 2]))
+        mean_l = 0.5 * rm + 0.5 * lm
+        ls, rs = tl.split(tl.reshape(s2_l, [1, 2]))
+        d = lm - rm
+        s2_l = (rs + ls) + (d * d) * (J * 64.0)
+
+        mean_s = tl.reshape(mean_l, [1])
+        var = tl.reshape(s2_l, [1]) * (1.0 / H)
+        rstd_s = libdevice.rsqrt(var + eps)
+        return mean_s, rstd_s
+
+    @triton.jit
     def _rwkv7_decode_ln_shift_mix6_kernel(
         x_ptr,
         w_ptr,
@@ -1897,27 +2033,55 @@ if HAS_TRITON:
         outv_ptr,
         outa_ptr,
         outg_ptr,
+        scratch_ptr,
         hidden_size,
         cache_block_stride,
         eps,
         BLOCK: tl.constexpr,
         USE_INITIAL_MASK: tl.constexpr,
+        WELFORD: tl.constexpr,
+        J: tl.constexpr,
+        H_CONST: tl.constexpr,
+        RECIPS: tl.constexpr,
     ):
         row = tl.program_id(0)
         slot = tl.load(slot_ids_ptr + row).to(tl.int64)
         cols = tl.arange(0, BLOCK)
         mask = cols < hidden_size
-        x = tl.load(
-            x_ptr + row * hidden_size + cols, mask=mask, other=0.0
-        ).to(tl.float32)
-        inv_n = 1.0 / hidden_size
-        mean = tl.sum(x, axis=0) * inv_n
-        centered = tl.where(mask, x - mean, 0.0)
-        var = tl.sum(centered * centered, axis=0) * inv_n
-        rstd = tl.rsqrt(var + eps)
-        gamma = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        beta = tl.load(b_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        y = (centered * rstd) * gamma + beta
+        base = row * hidden_size
+        if WELFORD:
+            p = tl.arange(0, 256)
+            t = _rwkv7_ln_leaf_lane(p)
+            mean_l = tl.zeros([256], dtype=tl.float32)
+            s2_l = tl.zeros([256], dtype=tl.float32)
+            for jj in tl.static_range(J):
+                idx = 4 * t + (jj // 4) * 1024 + (jj % 4)
+                val = tl.load(x_ptr + base + idx).to(tl.float32)
+                delta = val - mean_l
+                new_mean = tl.fma(delta, RECIPS[jj], mean_l)
+                s2_l = tl.fma(delta, val - new_mean, s2_l)
+                mean_l = new_mean
+            mean, rstd = _rwkv7_ln_exact_finalize(
+                mean_l, s2_l, scratch_ptr, row, J, H_CONST, eps
+            )
+            x = tl.load(
+                x_ptr + base + cols, mask=mask, other=0.0
+            ).to(tl.float32)
+            gamma = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            beta = tl.load(b_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            y = gamma * (rstd * (x - mean)) + beta
+        else:
+            x = tl.load(
+                x_ptr + base + cols, mask=mask, other=0.0
+            ).to(tl.float32)
+            inv_n = 1.0 / hidden_size
+            mean = tl.sum(x, axis=0) * inv_n
+            centered = tl.where(mask, x - mean, 0.0)
+            var = tl.sum(centered * centered, axis=0) * inv_n
+            rstd = tl.rsqrt(var + eps)
+            gamma = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            beta = tl.load(b_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            y = (centered * rstd) * gamma + beta
         y_bf = y.to(tl.bfloat16).to(tl.float32)
         cached = tl.load(
             cache_ptr + slot * cache_block_stride + cols, mask=mask, other=0.0
@@ -1932,7 +2096,6 @@ if HAS_TRITON:
         xv_p = tl.load(xv_p_ptr + cols, mask=mask, other=0.0).to(tl.float32)
         xa_p = tl.load(xa_p_ptr + cols, mask=mask, other=0.0).to(tl.float32)
         xg_p = tl.load(xg_p_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        base = row * hidden_size
         tl.store(
             outr_ptr + base + cols,
             (y_bf + delta * xr_p).to(tl.bfloat16),
@@ -1981,30 +2144,61 @@ if HAS_TRITON:
         xk_p_ptr,
         out_mixed_ptr,
         out_hidden_ptr,
+        scratch_ptr,
         hidden_size,
         cache_block_stride,
         eps,
         BLOCK: tl.constexpr,
         USE_INITIAL_MASK: tl.constexpr,
+        WELFORD: tl.constexpr,
+        J: tl.constexpr,
+        H_CONST: tl.constexpr,
+        RECIPS: tl.constexpr,
     ):
         row = tl.program_id(0)
         slot = tl.load(slot_ids_ptr + row).to(tl.int64)
         cols = tl.arange(0, BLOCK)
         mask = cols < hidden_size
         base = row * hidden_size
-        res = tl.load(res_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
-        attn = tl.load(attn_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
-        hm_bf = (res + attn).to(tl.bfloat16)
-        tl.store(out_hidden_ptr + base + cols, hm_bf, mask=mask)
-        x = hm_bf.to(tl.float32)
-        inv_n = 1.0 / hidden_size
-        mean = tl.sum(x, axis=0) * inv_n
-        centered = tl.where(mask, x - mean, 0.0)
-        var = tl.sum(centered * centered, axis=0) * inv_n
-        rstd = tl.rsqrt(var + eps)
-        gamma = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        beta = tl.load(b_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        y = (centered * rstd) * gamma + beta
+        if WELFORD:
+            p = tl.arange(0, 256)
+            t = _rwkv7_ln_leaf_lane(p)
+            mean_l = tl.zeros([256], dtype=tl.float32)
+            s2_l = tl.zeros([256], dtype=tl.float32)
+            for jj in tl.static_range(J):
+                idx = 4 * t + (jj // 4) * 1024 + (jj % 4)
+                res = tl.load(res_ptr + base + idx).to(tl.float32)
+                attn = tl.load(attn_ptr + base + idx).to(tl.float32)
+                hm_bf = (res + attn).to(tl.bfloat16)
+                tl.store(out_hidden_ptr + base + idx, hm_bf)
+                val = hm_bf.to(tl.float32)
+                delta = val - mean_l
+                new_mean = tl.fma(delta, RECIPS[jj], mean_l)
+                s2_l = tl.fma(delta, val - new_mean, s2_l)
+                mean_l = new_mean
+            mean, rstd = _rwkv7_ln_exact_finalize(
+                mean_l, s2_l, scratch_ptr, row, J, H_CONST, eps
+            )
+            x = tl.load(
+                out_hidden_ptr + base + cols, mask=mask, other=0.0
+            ).to(tl.float32)
+            gamma = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            beta = tl.load(b_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            y = gamma * (rstd * (x - mean)) + beta
+        else:
+            res = tl.load(res_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+            attn = tl.load(attn_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+            hm_bf = (res + attn).to(tl.bfloat16)
+            tl.store(out_hidden_ptr + base + cols, hm_bf, mask=mask)
+            x = hm_bf.to(tl.float32)
+            inv_n = 1.0 / hidden_size
+            mean = tl.sum(x, axis=0) * inv_n
+            centered = tl.where(mask, x - mean, 0.0)
+            var = tl.sum(centered * centered, axis=0) * inv_n
+            rstd = tl.rsqrt(var + eps)
+            gamma = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            beta = tl.load(b_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            y = (centered * rstd) * gamma + beta
         y_bf = y.to(tl.bfloat16).to(tl.float32)
         cached = tl.load(
             cache_ptr + slot * cache_block_stride + cols, mask=mask, other=0.0
@@ -2022,7 +2216,6 @@ if HAS_TRITON:
             y_bf.to(tl.bfloat16),
             mask=mask,
         )
-
 
 def _fused_norm_ready(norm_weight, norm_bias, hidden: torch.Tensor) -> bool:
     return bool(
@@ -2075,7 +2268,7 @@ def rwkv7_decode_ln_shift_mix6(
     has_initial: torch.Tensor | None = None,
 ):
     """Fused attn_norm + decode shift/mix6 + shift-cache update."""
-    if not _flag("RWKV7_USE_FUSED_LN_SHIFT", default=False) or not HAS_TRITON:
+    if not HAS_TRITON:
         return None
     if (
         hidden.ndim != 2
@@ -2085,13 +2278,28 @@ def rwkv7_decode_ln_shift_mix6(
         or hidden.shape[0] <= 0
     ):
         return None
+    hidden_size = hidden.shape[1]
+    if hidden_size <= 0 or hidden_size > 4096:
+        return None
+    use_fused, exact = _ln_shift_mode(hidden_size)
+    if not use_fused:
+        return None
     if not _shift_cache_ready(cache, slot_ids, hidden):
         return None
     if not _fused_norm_ready(norm_weight, norm_bias, hidden):
         return None
-    hidden_size = hidden.shape[1]
-    if hidden_size <= 0 or hidden_size > 4096:
-        return None
+    if exact:
+        # PyTorch's vectorized LayerNorm fast path is only taken for aligned
+        # bf16 inputs/parameters with a matching dtype; otherwise fall back to
+        # the reference path so the result can never differ.
+        if (
+            norm_weight.dtype != torch.bfloat16
+            or norm_bias.dtype != torch.bfloat16
+            or hidden.data_ptr() % 8 != 0
+            or norm_weight.data_ptr() % 8 != 0
+            or norm_bias.data_ptr() % 8 != 0
+        ):
+            return None
     params = (x_r, x_w, x_k, x_v, x_a, x_g)
     if any(
         p.dtype not in (torch.float32, torch.bfloat16, torch.float16)
@@ -2105,7 +2313,25 @@ def rwkv7_decode_ln_shift_mix6(
     if not valid:
         return None
     block = triton.next_power_of_2(hidden_size)
-    num_warps = 8 if block >= 2048 else 4
+    if exact:
+        welford = True
+        j = hidden_size // 256
+        h_const = hidden_size
+        recips = _LN_SHIFT_RECIPS[j]
+        scratch = torch.empty(
+            (hidden.shape[0], 32), dtype=torch.float32, device=hidden.device
+        )
+        # 8 warps keep the shift/epilogue loads and stores at 8 elements per
+        # thread; the CTA barrier before the scratch reload keeps the Welford
+        # combine order independent of the warp count.
+        num_warps = 8
+    else:
+        welford = False
+        j = 1
+        h_const = 1
+        recips = ()
+        scratch = hidden
+        num_warps = 8 if block >= 2048 else 4
     outs = [torch.empty_like(hidden) for _ in range(6)]
     _rwkv7_decode_ln_shift_mix6_kernel[(hidden.shape[0],)](
         hidden,
@@ -2116,11 +2342,16 @@ def rwkv7_decode_ln_shift_mix6(
         initial_mask if initial_mask is not None else slot_ids,
         x_r, x_w, x_k, x_v, x_a, x_g,
         *outs,
+        scratch,
         hidden_size,
         cache.stride(0),
         float(eps),
         BLOCK=block,
         USE_INITIAL_MASK=initial_mask is not None,
+        WELFORD=welford,
+        J=j,
+        H_CONST=h_const,
+        RECIPS=recips,
         num_warps=num_warps,
     )
     return tuple(outs)
@@ -2141,7 +2372,7 @@ def rwkv7_decode_add_ln_shift_mix_k(
 
     Returns ``(hidden_mid, mixed)``.
     """
-    if not _flag("RWKV7_USE_FUSED_LN_SHIFT", default=False) or not HAS_TRITON:
+    if not HAS_TRITON:
         return None
     if (
         residual.ndim != 2
@@ -2153,13 +2384,26 @@ def rwkv7_decode_add_ln_shift_mix_k(
         return None
     if attn_out.shape != residual.shape or attn_out.dtype != torch.bfloat16 or not attn_out.is_contiguous():
         return None
+    hidden_size = residual.shape[1]
+    if hidden_size <= 0 or hidden_size > 4096:
+        return None
+    use_fused, exact = _ln_shift_mode(hidden_size)
+    if not use_fused:
+        return None
     if not _shift_cache_ready(cache, slot_ids, residual):
         return None
     if not _fused_norm_ready(norm_weight, norm_bias, residual):
         return None
-    hidden_size = residual.shape[1]
-    if hidden_size <= 0 or hidden_size > 4096:
-        return None
+    if exact:
+        if (
+            norm_weight.dtype != torch.bfloat16
+            or norm_bias.dtype != torch.bfloat16
+            or residual.data_ptr() % 8 != 0
+            or attn_out.data_ptr() % 8 != 0
+            or norm_weight.data_ptr() % 8 != 0
+            or norm_bias.data_ptr() % 8 != 0
+        ):
+            return None
     if (
         x_k.dtype not in (torch.float32, torch.bfloat16, torch.float16)
         or not x_k.is_contiguous()
@@ -2171,7 +2415,25 @@ def rwkv7_decode_add_ln_shift_mix_k(
     if not valid:
         return None
     block = triton.next_power_of_2(hidden_size)
-    num_warps = 8 if block >= 2048 else 4
+    if exact:
+        welford = True
+        j = hidden_size // 256
+        h_const = hidden_size
+        recips = _LN_SHIFT_RECIPS[j]
+        scratch = torch.empty(
+            (residual.shape[0], 32), dtype=torch.float32, device=residual.device
+        )
+        # 8 warps keep the shift/epilogue loads and stores at 8 elements per
+        # thread; the CTA barrier before the scratch reload keeps the Welford
+        # combine order independent of the warp count.
+        num_warps = 8
+    else:
+        welford = False
+        j = 1
+        h_const = 1
+        recips = ()
+        scratch = residual
+        num_warps = 8 if block >= 2048 else 4
     hidden_mid = torch.empty_like(residual)
     mixed = torch.empty_like(residual)
     _rwkv7_decode_add_ln_shift_mix_k_kernel[(residual.shape[0],)](
@@ -2185,11 +2447,16 @@ def rwkv7_decode_add_ln_shift_mix_k(
         x_k,
         mixed,
         hidden_mid,
+        scratch,
         hidden_size,
         cache.stride(0),
         float(eps),
         BLOCK=block,
         USE_INITIAL_MASK=initial_mask is not None,
+        WELFORD=welford,
+        J=j,
+        H_CONST=h_const,
+        RECIPS=recips,
         num_warps=num_warps,
     )
     return hidden_mid, mixed

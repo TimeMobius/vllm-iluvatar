@@ -1685,7 +1685,7 @@ class RWKV7Block(nn.Module, MambaBase):
             if self.pre_norm is not None:
                 residual = self.pre_norm(residual)
             attn_out_vf = None
-            use_ln_shift = _env_flag("RWKV7_USE_FUSED_LN_SHIFT", False)
+            use_ln_shift = _env_flag("RWKV7_USE_FUSED_LN_SHIFT", True)
             if use_ln_shift:
                 attn_mixed = rwkv7_decode_ln_shift_mix6(
                     residual,
