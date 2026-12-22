@@ -82,6 +82,8 @@ if HAS_TRITON:
         H: tl.constexpr,
         D: tl.constexpr,
         V: tl.constexpr,
+        USE_SIGMOID_W: tl.constexpr,
+        USE_SIGMOID_A: tl.constexpr,
     ):
         batch_idx = tl.program_id(0)
         head_idx = tl.program_id(1)
@@ -98,8 +100,14 @@ if HAS_TRITON:
         ).to(tl.float32)
         kk_val = tl.load(kk_ptr + scalar_base + d_1d).to(tl.float32)
         sa = tl.sum(state * (-kk_val[:, None]), axis=0)
-        w_val = tl.exp(tl.load(w_ptr + scalar_base + d_1d).to(tl.float32))
+        w_raw = tl.load(w_ptr + scalar_base + d_1d).to(tl.float32)
+        if USE_SIGMOID_W:
+            w_sig = (1.0 / (1.0 + tl.exp(-w_raw))).to(tl.bfloat16).to(tl.float32)
+            w_raw = (-0.6065306597126334 * w_sig).to(tl.bfloat16).to(tl.float32)
+        w_val = tl.exp(w_raw)
         a_val = tl.load(a_ptr + scalar_base + d_1d).to(tl.float32)
+        if USE_SIGMOID_A:
+            a_val = (1.0 / (1.0 + tl.exp(-a_val))).to(tl.bfloat16).to(tl.float32)
         k_val = tl.load(k_ptr + scalar_base + d_1d).to(tl.float32)
         r_val = tl.load(r_ptr + scalar_base + d_1d).to(tl.float32)
         value = tl.load(v_ptr + value_base + v_offsets).to(tl.float32)
@@ -126,6 +134,9 @@ def rwkv7_recurrent_t1(
     k: torch.Tensor,
     v: torch.Tensor,
     r: torch.Tensor,
+    *,
+    sigmoid_w: bool = False,
+    sigmoid_a: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """One decode step for a batch: returns (new_state, output) or None."""
     if not _flag("RWKV7_USE_TRITON_RECURRENT_T1", default=True):
@@ -170,6 +181,8 @@ def rwkv7_recurrent_t1(
         H=h,
         D=d,
         V=vdim,
+        USE_SIGMOID_W=sigmoid_w,
+        USE_SIGMOID_A=sigmoid_a,
         num_warps=4,
     )
     return new_state, out
@@ -395,6 +408,7 @@ if HAS_TRITON:
         eps,
         BLOCK: tl.constexpr,
         BLOCK_R: tl.constexpr,
+        SIGMOID_A: tl.constexpr,
     ):
         pid = tl.program_id(0).to(tl.int64)
         rows = pid * BLOCK_R + tl.arange(0, BLOCK_R)
@@ -406,6 +420,8 @@ if HAS_TRITON:
         head_offset = head_idx[:, None] * head_dim + offsets[None, :]
         k_val = tl.load(k_ptr + row_offset, mask=mask, other=0).to(tl.float32)
         a_val = tl.load(a_ptr + row_offset, mask=mask, other=0).to(tl.float32)
+        if SIGMOID_A:
+            a_val = (1.0 / (1.0 + tl.exp(-a_val))).to(tl.bfloat16).to(tl.float32)
         kk_val = tl.load(kk_ptr + head_offset, mask=mask, other=0).to(tl.float32)
         ka_val = tl.load(ka_ptr + head_offset, mask=mask, other=0).to(tl.float32)
         kk_raw = k_val * kk_val
@@ -423,6 +439,8 @@ def rwkv7_kk_pre(
     k_k: torch.Tensor,
     a: torch.Tensor,
     k_a: torch.Tensor,
+    *,
+    sigmoid_a: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     if not _flag("RWKV7_USE_TRITON_KK_PRE", default=True):
         return None
@@ -466,9 +484,73 @@ def rwkv7_kk_pre(
         1e-12,
         BLOCK=block,
         BLOCK_R=block_r,
+        SIGMOID_A=sigmoid_a,
         num_warps=4,
     )
     return k_out, kk_out
+
+
+# ---------------------------------------------------------------------------
+# Fused v = lerp(v_proj, v_first, sigmoid(v_raw))
+# ---------------------------------------------------------------------------
+
+
+if HAS_TRITON:
+
+    @triton.jit(do_not_specialize=["numel"])
+    def _rwkv7_v_sigmoid_lerp_kernel(
+        v_raw_ptr,
+        v_proj_ptr,
+        v_first_ptr,
+        out_ptr,
+        numel,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < numel
+        raw = tl.load(v_raw_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        sig = (1.0 / (1.0 + tl.exp(-raw))).to(tl.bfloat16).to(tl.float32)
+        vp = tl.load(v_proj_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        vf = tl.load(v_first_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        out = vp + (vf - vp) * sig
+        tl.store(out_ptr + offsets, out.to(tl.bfloat16), mask=mask)
+
+
+def rwkv7_v_sigmoid_lerp(
+    v_raw: torch.Tensor,
+    v_proj: torch.Tensor,
+    v_first: torch.Tensor,
+) -> torch.Tensor | None:
+    """Fused ``lerp(v_proj, v_first, sigmoid(v_raw))`` with bf16 rounding."""
+    if not _flag("RWKV7_USE_FUSED_LORA", default=True) or not HAS_TRITON:
+        return None
+    if (
+        v_raw.dtype != torch.bfloat16
+        or v_proj.dtype != torch.bfloat16
+        or v_first.dtype != torch.bfloat16
+        or v_raw.shape != v_proj.shape
+        or v_first.shape != v_proj.shape
+        or not v_raw.is_contiguous()
+        or not v_proj.is_contiguous()
+        or not v_first.is_contiguous()
+        or not v_raw.is_cuda
+        or v_raw.numel() == 0
+    ):
+        return None
+    out = torch.empty_like(v_proj)
+    numel = v_proj.numel()
+    block = 2048
+    _rwkv7_v_sigmoid_lerp_kernel[(triton.cdiv(numel, block),)](
+        v_raw,
+        v_proj,
+        v_first,
+        out,
+        numel,
+        BLOCK_SIZE=block,
+        num_warps=4,
+    )
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -816,6 +898,8 @@ if HAS_TRITON:
         D: tl.constexpr,
         V: tl.constexpr,
         USE_INITIAL_MASK: tl.constexpr,
+        USE_SIGMOID_W: tl.constexpr,
+        USE_SIGMOID_A: tl.constexpr,
     ):
         batch_idx = tl.program_id(0)
         head_idx = tl.program_id(1)
@@ -838,8 +922,14 @@ if HAS_TRITON:
         value_base = (batch_idx * H + head_idx) * V
         kk_val = tl.load(kk_ptr + scalar_base + d_1d).to(tl.float32)
         sa = tl.sum(state * (-kk_val[:, None]), axis=0)
-        w_val = tl.exp(tl.load(w_ptr + scalar_base + d_1d).to(tl.float32))
+        w_raw = tl.load(w_ptr + scalar_base + d_1d).to(tl.float32)
+        if USE_SIGMOID_W:
+            w_sig = (1.0 / (1.0 + tl.exp(-w_raw))).to(tl.bfloat16).to(tl.float32)
+            w_raw = (-0.6065306597126334 * w_sig).to(tl.bfloat16).to(tl.float32)
+        w_val = tl.exp(w_raw)
         a_val = tl.load(a_ptr + scalar_base + d_1d).to(tl.float32)
+        if USE_SIGMOID_A:
+            a_val = (1.0 / (1.0 + tl.exp(-a_val))).to(tl.bfloat16).to(tl.float32)
         k_val = tl.load(k_ptr + scalar_base + d_1d).to(tl.float32)
         r_val = tl.load(r_ptr + scalar_base + d_1d).to(tl.float32)
         value = tl.load(v_ptr + value_base + v_offsets).to(tl.float32)
@@ -868,6 +958,9 @@ def rwkv7_recurrent_t1_cache(
     v: torch.Tensor,
     r: torch.Tensor,
     has_initial: torch.Tensor | None = None,
+    *,
+    sigmoid_w: bool = False,
+    sigmoid_a: bool = False,
 ) -> torch.Tensor | None:
     """T=1 update directly on persistent FP32 state cache rows.
 
@@ -944,6 +1037,8 @@ def rwkv7_recurrent_t1_cache(
         D=64,
         V=vdim,
         USE_INITIAL_MASK=initial_mask is not None,
+        USE_SIGMOID_W=sigmoid_w,
+        USE_SIGMOID_A=sigmoid_a,
         num_warps=4,
     )
     return out
@@ -1522,3 +1617,428 @@ def rwkv7_prefill_shift_store(
         num_warps=8,
     )
     return True
+
+# ---------------------------------------------------------------------------
+# Fused decode LoRA (w/a/v/g) for TP=1 bf16
+# ---------------------------------------------------------------------------
+#
+# The four RWKV7 LoRA branches are tiny GEMVs (hidden -> 192/192/128/384 and
+# back to value_dim) that are latency-bound when issued separately: the vendor
+# backend runs the first stage through a split-K GEMM plus an fp32 merge kernel
+# and adds the second-stage bias with separate elementwise/copy kernels.
+#
+# Two Triton kernels batch all four branches into one launch each:
+#   * A4: one program per output row (896 rows for XiaoKe), full-K dot product
+#     with ``BB`` batch lanes sharing the weight row; folds tanh/sigmoid.
+#   * B4: one program per (branch, value tile); row-major weight rows with a
+#     BK=64 reduction; folds bias, sigmoid, the w decay scale and the v
+#     sigmoid+lerp epilogue.
+#
+# The bf16 rounding points follow the eager PyTorch path step by step: every
+# GEMV result is rounded to bf16 before its activation, each activation result
+# is rounded to bf16, and ``torch.lerp`` is evaluated in fp32 from bf16 inputs.
+# Only bf16 tensors, TP=1 weights and decode-sized batches are accepted; the
+# caller falls back to the original path otherwise.
+
+LOG_DECAY_SCALE_T = -0.6065306597126334
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _rwkv7_lora_a_tile(
+        x_ptr,
+        w_ptr,
+        out_ptr,
+        n,
+        B,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        BB: tl.constexpr,
+        BK: tl.constexpr,
+        ACT: tl.constexpr,
+    ):
+        b_off = tl.arange(0, BB)
+        bmask = b_off < B
+        k_off = tl.arange(0, BK)
+        acc = tl.zeros((BB,), dtype=tl.float32)
+        for k0 in range(0, K, BK):
+            kmask = k0 + k_off < K
+            wv = tl.load(
+                w_ptr + n * K + k0 + k_off, mask=kmask, other=0.0
+            ).to(tl.float32)
+            xv = tl.load(
+                x_ptr
+                + b_off[:, None] * K
+                + (k0 + k_off)[None, :],
+                mask=bmask[:, None] & kmask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            acc += tl.sum(wv[None, :] * xv, axis=1)
+        val = acc.to(tl.bfloat16).to(tl.float32)
+        if ACT == 1:
+            val = 2.0 / (1.0 + tl.exp(-2.0 * val)) - 1.0
+        elif ACT == 2:
+            val = 1.0 / (1.0 + tl.exp(-val))
+        tl.store(
+            out_ptr + b_off * N + n, val.to(tl.bfloat16), mask=bmask
+        )
+
+    @triton.jit
+    def _rwkv7_lora_a4_kernel(
+        xw_ptr,
+        xa_ptr,
+        xv_ptr,
+        xg_ptr,
+        ww_ptr,
+        wa_ptr,
+        wv_ptr,
+        wg_ptr,
+        ow_ptr,
+        oa_ptr,
+        ov_ptr,
+        og_ptr,
+        B,
+        K: tl.constexpr,
+        NW: tl.constexpr,
+        NA: tl.constexpr,
+        NV: tl.constexpr,
+        NG: tl.constexpr,
+        BB: tl.constexpr,
+        BK: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        if pid < NW:
+            _rwkv7_lora_a_tile(
+                xw_ptr, ww_ptr, ow_ptr, pid, B, NW, K, BB, BK, 1
+            )
+        elif pid < NW + NA:
+            _rwkv7_lora_a_tile(
+                xa_ptr, wa_ptr, oa_ptr, pid - NW, B, NA, K, BB, BK, 0
+            )
+        elif pid < NW + NA + NV:
+            _rwkv7_lora_a_tile(
+                xv_ptr, wv_ptr, ov_ptr, pid - NW - NA, B, NV, K, BB, BK, 0
+            )
+        else:
+            _rwkv7_lora_a_tile(
+                xg_ptr, wg_ptr, og_ptr, pid - NW - NA - NV, B, NG, K, BB, BK, 2
+            )
+
+    @triton.jit
+    def _rwkv7_lora_b_tile(
+        x_ptr,
+        w_ptr,
+        bias_ptr,
+        out_ptr,
+        v_proj_ptr,
+        v_first_ptr,
+        scale,
+        n_rows,
+        row_mask,
+        B,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        BN: tl.constexpr,
+        BK: tl.constexpr,
+        BB: tl.constexpr,
+        MODE: tl.constexpr,
+    ):
+        b_off = tl.arange(0, BB)
+        bmask = b_off < B
+        k_off = tl.arange(0, BK)
+        acc = tl.zeros((BB, BN), dtype=tl.float32)
+        for k0 in range(0, K, BK):
+            kmask = k0 + k_off < K
+            wv = tl.load(
+                w_ptr + n_rows[:, None] * K + (k0 + k_off)[None, :],
+                mask=row_mask[:, None] & kmask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            for b in tl.static_range(0, BB):
+                xmask = kmask & (b < B)
+                xv = tl.load(
+                    x_ptr + b * K + k0 + k_off, mask=xmask, other=0.0
+                ).to(tl.float32)
+                dot = tl.sum(wv * xv[None, :], axis=1)
+                acc += tl.where((b_off == b)[:, None], dot[None, :], 0.0)
+        if MODE != 2:
+            bias = tl.load(bias_ptr + n_rows, mask=row_mask, other=0.0).to(
+                tl.float32
+            )
+            val = (acc + bias[None, :]).to(tl.bfloat16).to(tl.float32)
+        else:
+            val = acc.to(tl.bfloat16).to(tl.float32)
+        if MODE == 0:
+            sig = 1.0 / (1.0 + tl.exp(-val))
+            sig = sig.to(tl.bfloat16).to(tl.float32)
+            out = (scale * sig).to(tl.bfloat16)
+        elif MODE == 1:
+            out = (1.0 / (1.0 + tl.exp(-val))).to(tl.bfloat16)
+        elif MODE == 3:
+            sig = 1.0 / (1.0 + tl.exp(-val))
+            sig = sig.to(tl.bfloat16).to(tl.float32)
+            offs = b_off[:, None] * N + n_rows[None, :]
+            omask = bmask[:, None] & row_mask[None, :]
+            vp = tl.load(v_proj_ptr + offs, mask=omask, other=0.0).to(tl.float32)
+            vf = tl.load(v_first_ptr + offs, mask=omask, other=0.0).to(tl.float32)
+            out = (vp + (vf - vp) * sig).to(tl.bfloat16)
+        else:
+            out = val.to(tl.bfloat16)
+        offs = b_off[:, None] * N + n_rows[None, :]
+        omask = bmask[:, None] & row_mask[None, :]
+        tl.store(out_ptr + offs, out, mask=omask)
+
+    @triton.jit
+    def _rwkv7_lora_b4_kernel(
+        xw_ptr,
+        xa_ptr,
+        xv_ptr,
+        xg_ptr,
+        wa_ptr,
+        wb_ptr,
+        wbias_ptr,
+        aa_ptr,
+        ab_ptr,
+        abias_ptr,
+        va_ptr,
+        vb_ptr,
+        vbias_ptr,
+        ga_ptr,
+        gb_ptr,
+        ow_ptr,
+        oa_ptr,
+        ov_ptr,
+        og_ptr,
+        v_proj_ptr,
+        v_first_ptr,
+        scale,
+        B,
+        N: tl.constexpr,
+        RW: tl.constexpr,
+        RA: tl.constexpr,
+        RV: tl.constexpr,
+        RG: tl.constexpr,
+        BN: tl.constexpr,
+        BK: tl.constexpr,
+        BB: tl.constexpr,
+    ):
+        branch = tl.program_id(0)
+        tile = tl.program_id(1)
+        n_rows = tile * BN + tl.arange(0, BN)
+        row_mask = n_rows < N
+        if branch == 0:
+            _rwkv7_lora_b_tile(
+                xw_ptr, wb_ptr, wbias_ptr, ow_ptr, v_proj_ptr, v_first_ptr,
+                scale, n_rows, row_mask, B,
+                N, RW, BN, BK, BB, 0,
+            )
+        elif branch == 1:
+            _rwkv7_lora_b_tile(
+                xa_ptr, ab_ptr, abias_ptr, oa_ptr, v_proj_ptr, v_first_ptr,
+                scale, n_rows, row_mask, B,
+                N, RA, BN, BK, BB, 1,
+            )
+        elif branch == 2:
+            _rwkv7_lora_b_tile(
+                xv_ptr, vb_ptr, vbias_ptr, ov_ptr, v_proj_ptr, v_first_ptr,
+                scale, n_rows, row_mask, B,
+                N, RV, BN, BK, BB, 3,
+            )
+        else:
+            _rwkv7_lora_b_tile(
+                xg_ptr, gb_ptr, gb_ptr, og_ptr, v_proj_ptr, v_first_ptr,
+                scale, n_rows, row_mask, B,
+                N, RG, BN, BK, BB, 2,
+            )
+
+
+def _lora_plan(bsz: int):
+    """Pick (BB, BK) for decode batch sizes; None when unsupported."""
+    if bsz <= 0 or bsz > 16:
+        return None
+    bb = triton.next_power_of_2(bsz)
+    if bb <= 4:
+        bk = 1024
+    elif bb <= 8:
+        bk = 512
+    else:
+        bk = 256
+    return bb, bk
+
+
+def rwkv7_lora_a4(
+    xw: torch.Tensor,
+    xa: torch.Tensor,
+    xv: torch.Tensor,
+    xg: torch.Tensor,
+    ww: torch.Tensor,
+    wa: torch.Tensor,
+    wv: torch.Tensor,
+    wg: torch.Tensor,
+    *,
+    bn: int | None = None,
+    bk: int | None = None,
+    num_warps: int | None = None,
+):
+    """Batched first-stage LoRA projections (hidden -> ranks) in one launch."""
+    if not _flag("RWKV7_USE_FUSED_LORA", default=True) or not HAS_TRITON:
+        return None
+    xs = (xw, xa, xv, xg)
+    ws = (ww, wa, wv, wg)
+    if any(t.dtype != torch.bfloat16 for t in (*xs, *ws)):
+        return None
+    if any(not t.is_cuda or not t.is_contiguous() for t in (*xs, *ws)):
+        return None
+    if xw.ndim != 2 or any(t.shape != xw.shape for t in xs):
+        return None
+    bsz, k = xw.shape
+    ranks = tuple(w.shape[0] for w in ws)
+    if any(w.ndim != 2 or w.shape[1] != k for w in ws):
+        return None
+    if any(w.shape[0] <= 0 for w in ws):
+        return None
+    plan = _lora_plan(bsz)
+    if plan is None:
+        return None
+    bb, default_bk = plan
+    if bk is not None:
+        default_bk = bk
+    if num_warps is None:
+        num_warps = 4
+    nw, na, nv, ng = ranks
+    outs = [
+        torch.empty((bsz, n), device=xw.device, dtype=torch.bfloat16)
+        for n in ranks
+    ]
+    _rwkv7_lora_a4_kernel[(nw + na + nv + ng,)](
+        xw, xa, xv, xg, ww, wa, wv, wg, *outs,
+        bsz,
+        K=k,
+        NW=nw, NA=na, NV=nv, NG=ng,
+        BB=bb, BK=default_bk,
+        num_warps=num_warps,
+    )
+    return tuple(outs)
+
+
+def rwkv7_lora_b4(
+    wh: torch.Tensor,
+    ah: torch.Tensor,
+    vh: torch.Tensor,
+    gh: torch.Tensor,
+    ww: torch.Tensor,
+    wb: torch.Tensor,
+    wbias: torch.Tensor,
+    wa: torch.Tensor,
+    ab: torch.Tensor,
+    abias: torch.Tensor,
+    wv: torch.Tensor,
+    vb: torch.Tensor,
+    vbias: torch.Tensor,
+    wg: torch.Tensor,
+    gb: torch.Tensor,
+    v_proj: torch.Tensor,
+    v_first: torch.Tensor,
+    *,
+    scale: float = LOG_DECAY_SCALE_T,
+    bn: int | None = None,
+    num_warps: int | None = None,
+):
+    """Batched second-stage LoRA projections with folded epilogues."""
+    if not _flag("RWKV7_USE_FUSED_LORA", default=True) or not HAS_TRITON:
+        return None
+    hs = (wh, ah, vh, gh)
+    bs = (wb, ab, vb, gb)
+    biases = (wbias, abias, vbias)
+    if any(t.dtype != torch.bfloat16 for t in (*hs, *bs, *biases, v_proj, v_first)):
+        return None
+    if any(
+        not t.is_cuda or not t.is_contiguous()
+        for t in (*hs, *bs, *biases, v_proj, v_first)
+    ):
+        return None
+    if wh.ndim != 2:
+        return None
+    bsz = wh.shape[0]
+    ranks = (wb.shape[1], ab.shape[1], vb.shape[1], gb.shape[1])
+    if any(
+        h.ndim != 2 or h.shape[0] != bsz or h.shape[1] != r
+        for h, r in zip(hs, ranks)
+    ):
+        return None
+    if any(w.ndim != 2 for w in bs):
+        return None
+    n = wb.shape[0]
+    if any(w.shape[0] != n for w in bs):
+        return None
+    if any(b.shape != (n,) for b in biases):
+        return None
+    if v_proj.shape != (bsz, n) or v_first.shape != (bsz, n):
+        return None
+    plan = _lora_plan(bsz)
+    if plan is None:
+        return None
+    bb, _ = plan
+    if bn is None:
+        bn = 16
+    if num_warps is None:
+        num_warps = 4
+    outs = [
+        torch.empty((bsz, n), device=wh.device, dtype=torch.bfloat16)
+        for _ in range(4)
+    ]
+    n_tiles = triton.cdiv(n, bn)
+    _rwkv7_lora_b4_kernel[(4, n_tiles)](
+        wh, ah, vh, gh,
+        ww, wb, wbias, wa, ab, abias, wv, vb, vbias, wg, gb,
+        *outs,
+        v_proj, v_first,
+        1.0 * scale,
+        bsz,
+        N=n,
+        RW=ranks[0], RA=ranks[1], RV=ranks[2], RG=ranks[3],
+        BN=bn, BK=64, BB=bb,
+        num_warps=num_warps,
+    )
+    return tuple(outs)
+
+
+def rwkv7_lora_decode(
+    xw: torch.Tensor,
+    xa: torch.Tensor,
+    xv: torch.Tensor,
+    xg: torch.Tensor,
+    w_a: torch.Tensor,
+    w_b: torch.Tensor,
+    w_bias: torch.Tensor,
+    a_a: torch.Tensor,
+    a_b: torch.Tensor,
+    a_bias: torch.Tensor,
+    v_a: torch.Tensor,
+    v_b: torch.Tensor,
+    v_bias: torch.Tensor,
+    g_a: torch.Tensor,
+    g_b: torch.Tensor,
+    v_proj: torch.Tensor,
+    v_first: torch.Tensor,
+    *,
+    scale: float = LOG_DECAY_SCALE_T,
+):
+    """Full fused w/a/v/g LoRA chain for decode (two Triton launches)."""
+    phi = rwkv7_lora_a4(xw, xa, xv, xg, w_a, a_a, v_a, g_a)
+    if phi is None:
+        return None
+    return rwkv7_lora_b4(
+        phi[0], phi[1], phi[2], phi[3],
+        w_a, w_b, w_bias, a_a, a_b, a_bias, v_a, v_b, v_bias, g_a, g_b,
+        v_proj, v_first,
+        scale=scale,
+    )
+
+
+__all__ = [
+    "rwkv7_lora_a4",
+    "rwkv7_lora_b4",
+    "rwkv7_lora_decode",
+]

@@ -88,6 +88,7 @@ from vllm_iluvatar.models.rwkv7.triton_ops import (
     rwkv7_decode_shift_mix_k,
     rwkv7_epilogue,
     rwkv7_kk_pre,
+    rwkv7_lora_a4,
     rwkv7_mix6,
     rwkv7_prefill_shift_mix6,
     rwkv7_prefill_shift_mix_k,
@@ -96,6 +97,7 @@ from vllm_iluvatar.models.rwkv7.triton_ops import (
     rwkv7_recurrent_t1,
     rwkv7_recurrent_t1_cache,
     rwkv7_sqrelu,
+    rwkv7_v_sigmoid_lerp,
 )
 
 LOG_DECAY_SCALE = -0.6065306597126334
@@ -530,6 +532,128 @@ class RWKV7Attention(nn.Module):
             hidden_states + delta * x_g,
         )
 
+    def _fused_lora_a_weights(self):
+        """Cached (w_a, a_a, v_a, g_a) LoRA first-stage weights.
+
+        The fused A4 kernel batches the four first-stage projections and
+        folds the tanh/sigmoid activations.  Only decode-sized bf16 batches on
+        TP=1 with the regular XiaoKe shapes take this path; everything else
+        (prefill, other dtypes, TP>1, layer 0 without v_lora) uses the vendor
+        projections unchanged.
+        """
+        cached = getattr(self, "_fused_lora_a", None)
+        if cached is None:
+            cached = False
+            if (
+                _env_flag("RWKV7_USE_FUSED_LORA", True)
+                and self.tp_size == 1
+                and self.layer_idx != 0
+                and hasattr(self, "v_lora")
+                and self.hidden_size % 256 == 0
+                and self.hidden_size <= 8192
+            ):
+                try:
+                    weights = (
+                        self.w_lora.lora[0].weight,
+                        self.a_lora.lora[0].weight,
+                        self.v_lora.lora[0].weight,
+                        self.g_lora.lora[0].weight,
+                    )
+                    if all(
+                        w.dtype == torch.bfloat16
+                        and w.ndim == 2
+                        and w.shape[1] == self.hidden_size
+                        and w.is_contiguous()
+                        for w in weights
+                    ):
+                        cached = weights
+                except AttributeError:
+                    cached = False
+            self._fused_lora_a = cached
+        return cached if cached else None
+
+    def _project_decode(
+        self,
+        xr: torch.Tensor,
+        xw: torch.Tensor,
+        xk: torch.Tensor,
+        xv: torch.Tensor,
+        xa: torch.Tensor,
+        xg: torch.Tensor,
+        v_first: torch.Tensor | None,
+    ):
+        """Decode projection with the fused LoRA A4 + folded-epilogue path."""
+        r, _ = self.r_proj(xr)
+        k, _ = self.k_proj(xk)
+        v, _ = self.v_proj(xv)
+        raw_w = False
+        raw_a = False
+        fused_done = False
+        weights = self._fused_lora_a_weights()
+        if (
+            weights is not None
+            and v_first is not None
+            and xw.dtype == torch.bfloat16
+            and xw.ndim == 2
+            and 0 < xw.shape[0] <= 16
+        ):
+            phi = rwkv7_lora_a4(xw, xa, xv, xg, *weights)
+            if phi is not None:
+                wh, ah, vh, gh = phi
+                w_out, _ = self.w_lora.lora[2](wh)
+                a_out, _ = self.a_lora.lora[2](ah)
+                v_out, _ = self.v_lora.lora[2](vh)
+                g, _ = self.g_lora.lora[2](gh)
+                v_lerp = rwkv7_v_sigmoid_lerp(v_out, v, v_first)
+                if v_lerp is not None:
+                    v = v_lerp
+                    w = w_out
+                    a = a_out
+                    raw_w = True
+                    raw_a = True
+                else:
+                    v = torch.lerp(v, v_first, v_out.sigmoid())
+                    w = LOG_DECAY_SCALE * w_out.sigmoid()
+                    a = a_out.sigmoid()
+                fused_done = True
+        if fused_done:
+            v_first_out = v_first
+        else:
+            w = LOG_DECAY_SCALE * self.w_lora(xw).sigmoid()
+            if self.layer_idx == 0:
+                v_first_out = v
+            else:
+                v = torch.lerp(v, v_first, self.v_lora(xv).sigmoid())
+                v_first_out = v_first
+            a = self.a_lora(xa).sigmoid()
+            g = self.g_lora(xg)
+
+        r = r.view(-1, self.local_num_heads, self.head_dim)
+        w = w.view(-1, self.local_num_heads, self.head_dim)
+        k = k.view(-1, self.local_num_heads, self.head_dim)
+        a = a.view(-1, self.local_num_heads, self.head_dim)
+        v = v.view(-1, self.local_num_heads, self.head_v_dim)
+
+        k_k = self.k_k[self.key_start : self.key_end].view(
+            self.local_num_heads, self.head_dim
+        )
+        k_a = self.k_a[self.key_start : self.key_end].view(
+            self.local_num_heads, self.head_dim
+        )
+        fused = rwkv7_kk_pre(k, k_k, a, k_a, sigmoid_a=raw_a)
+        if fused is not None:
+            k, kk = fused
+        else:
+            if raw_a:
+                a = a.sigmoid()
+                raw_a = False
+            k_f = k.float()
+            kk = F.normalize(k_f * k_k.float(), dim=-1, p=2.0)
+            k = k_f * (1 + (a.float() - 1) * k_a.float())
+        return (
+            r, w, k, v, kk, a, g, v_first_out, raw_w, raw_a,
+        )
+
     def _project(
         self,
         hidden_states: torch.Tensor,
@@ -826,16 +950,22 @@ class RWKV7Attention(nn.Module):
         v_first: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         delta = cached_shift_state.to(hidden_states.dtype) - hidden_states
-        r, w, k, v, kk, a, g, v_first_out = self._project(
-            hidden_states, delta, v_first
-        )
+        mixed = self._mix_inputs(hidden_states, delta)
+        (
+            r, w, k, v, kk, a, g, v_first_out, raw_w, raw_a,
+        ) = self._project_decode(*mixed, v_first)
         state_fp32 = recurrent_state.to(torch.float32)
         fused_recurrent = rwkv7_recurrent_t1(
-            state_fp32, w, kk, a, k, v, r
+            state_fp32, w, kk, a, k, v, r,
+            sigmoid_w=raw_w, sigmoid_a=raw_a,
         )
         if fused_recurrent is not None:
             final_state, recurrent_output = fused_recurrent
         else:
+            if raw_w:
+                w = LOG_DECAY_SCALE * w.sigmoid()
+            if raw_a:
+                a = a.sigmoid()
             recurrent_output, final_state = self._recurrent_step(
                 r.float(), w.float(), k.float(), v.float(), kk.float(), a.float(),
                 state_fp32,
@@ -869,12 +999,13 @@ class RWKV7Attention(nn.Module):
         )
         if mixed is None:
             return None
-        r, w, k, v, kk, a, g, v_first_out = self._project_mixed(
-            *mixed, v_first
-        )
+        (
+            r, w, k, v, kk, a, g, v_first_out, raw_w, raw_a,
+        ) = self._project_decode(*mixed, v_first)
         recurrent_output = rwkv7_recurrent_t1_cache(
             recurrent_cache, slot_ids, w, kk, a, k, v, r,
             has_initial=has_initial,
+            sigmoid_w=raw_w, sigmoid_a=raw_a,
         )
         if recurrent_output is None:
             return None
@@ -893,11 +1024,13 @@ class RWKV7Attention(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Decode attention using direct in-place recurrent cache IO."""
         delta = cached_shift_state.to(hidden_states.dtype) - hidden_states
-        r, w, k, v, kk, a, g, v_first_out = self._project(
-            hidden_states, delta, v_first
-        )
+        mixed = self._mix_inputs(hidden_states, delta)
+        (
+            r, w, k, v, kk, a, g, v_first_out, raw_w, raw_a,
+        ) = self._project_decode(*mixed, v_first)
         recurrent_output = rwkv7_recurrent_t1_cache(
-            recurrent_cache, slot_ids, w, kk, a, k, v, r
+            recurrent_cache, slot_ids, w, kk, a, k, v, r,
+            sigmoid_w=raw_w, sigmoid_a=raw_a,
         )
         if recurrent_output is None:
             raise RuntimeError(
