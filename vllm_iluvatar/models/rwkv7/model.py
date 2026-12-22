@@ -1499,10 +1499,11 @@ class RWKV7Block(nn.Module, MambaBase):
                 dec_out, dec_vf_out = self.forward_decode_indices(
                     dec_hidden, dec_vf, slot_ids, has_initial=has_initial
                 )
-                output[:num_decode_tokens] = dec_out
-                if v_first_out is not None:
-                    v_first_out[:num_decode_tokens] = dec_vf_out
-                return output, v_first_out
+                # Pure decode: return the computed tensors directly instead of
+                # copying them into the preallocated output/v_first_out
+                # buffers.  Saves two DtoD copies (and allocations) per layer
+                # on the vLLM full-graph and eager decode paths.
+                return dec_out, dec_vf_out
 
         # Decode requests are one token each and come first in the reordered
         # batch; prefill tokens follow.
