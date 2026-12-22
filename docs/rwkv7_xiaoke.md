@@ -91,7 +91,8 @@ decode 的 all-initial 检查按共享 metadata 对象缓存，每个 scheduler 
 | vLLM CUDA Graph（非 eager） | 支持 `mode=NONE` + `cudagraph_mode=FULL_DECODE_ONLY`（full decode graph，无 torch.compile）；prefill/mixed eager；V1/V2、TP=1/2/4、align/none 已验证 |
 | 13B TP=1 默认块大小 | 未指定 `--block-size` 时插件自动用 512（消除 194-token 等尾块整模 forward；可显式传 16 恢复细粒度短 prompt 缓存） |
 | decode 融合（默认） | LoRA A4（B<=4）、B=1 B4fast、T1+epilogue（内联 kk_pre，B<=4）、sqrelu；B>4 自动回退 vendor 路径，逐位一致 |
-| LN+shift 融合 | 已实现但默认关闭（1-ulp 差异；`RWKV7_USE_FUSED_LN_SHIFT=1` opt-in） |
+| LN+shift 融合 | H∈{1024,2048,4096} bf16/8B 对齐默认启用且逐位一致（复现 PyTorch Welford/归并顺序）；其它 H 默认回退 PyTorch；`RWKV7_USE_FUSED_LN_SHIFT=0` 关闭 / `=1` 显式启用旧近似融合（仅其它 H） |
+| B>4 decode LoRA 激活/epilogue 融合 | B>4 保留 vendor A/B GEMM，把每层 7 个 PyTorch elementwise 合为 2 个 Triton kernel，逐位一致；默认开（`RWKV7_USE_FUSED_LORA_LARGE_BATCH=0` 回退） |
 | prefill 图 / 大 T 快速 GEMM | 私有 prefill 图默认仅捕获 16/32/64 小桶（max_seqs=1）；TP1 未量化 T>=1024 默认走 torch.matmul（可 env 回退） |
 | W8A8 INT8 量化（可选） | 支持 full/attn/ffn 及 edge-aware profile；推荐 `attn_ffn_no_edge_layers`（PPL +1.5%、GSM8K 持平、1.3–1.7x）；见 §8/§9 |
 | vLLM compile / piecewise graph | 不支持（显式拒绝；`VLLM_ILUVATAR_RWKV7_ENABLE_COMPILE=1` 仅保留显式 compile 设置） |
@@ -279,8 +280,9 @@ TP=1/2/4、align/none）、prefix cache 与 `--enforce-eager` 私有 graph 路�
   （当前 T=8192 scan 约 1s），是后续最大空间。
 - vLLM compile / piecewise graph 未适配（保持 mode=NONE + full-decode graph）；
   torch.compile 路线经评估为负收益/硬阻塞（见 §9）。
-- `RWKV7_USE_FUSED_LN_SHIFT=1` 可省约 0.55–0.9ms，但 LN 1-ulp 差会放大到少数
-  greedy 分叉，默认关闭。
+- LN+shift 对 H∈{1024,2048,4096}、bf16、8B 对齐已逐位复现 PyTorch Welford，
+  默认开启（其它 H 默认回退 PyTorch；`=0` 关闭，`=1` 对其它 H 显式旧近似会
+  1-ulp 分叉）。实权重 golden 默认 vs 关闭 6/6 相同。
 - 13B 模板选型与 k8s 5.0.0 监控组件升级是部署侧后续事项。
 
 ## 8. W8A8 INT8 权重量化（可选，非默认）
@@ -457,12 +459,26 @@ C8 0.704s/38.15ms/135.4；C16 1.307s/41.64ms/195.0。最终树 PPL 5.2081
   去掉每层 3 次 bool→int8 cast + compare + to(long)；**pure decode 直接返回**
   dec_out/dec_vf_out 去掉每层 2 次 DtoD copy；**full-graph logits CUDA graph**
   在非 eager TP1 捕获 lm_head/logits 图。
-- **LN+shift / add+LN+shift_k**：已实现但默认关闭（`RWKV7_USE_FUSED_LN_SHIFT=1`
-  开启约省 0.55–0.9ms）；Triton LN 与 PyTorch Welford 的 1-ulp 差会放大到少数
-  greedy 分叉，默认保持 0。
-- 已否决：LN+shift 默认、B>4 LoRA/state 融合、multi-row A4、自定义 dense
-  multi-GEMV/bmm（vendor 已接近 HBM 带宽；自研 Triton 最高约 430GB/s vs
-  vendor ~640；堆叠 4×4096² 需 +5.9GB 放不下）。
+- **LN+shift / add+LN+shift_k（逐位一致，默认启用）**：按 PyTorch 2.10
+  `vectorized_layer_norm_kernel` 的 256-logical-thread/vec4 Welford、正确倒数、
+  warp/lane 位反转 8 层归并、`rsqrtf` 与 bf16 rounding 复现；H∈{1024,2048,
+  4096}、bf16、8B 对齐默认启用，独立 kernel 与整模型 B=1/2/4/8/16、CUDA graph
+  对拍 0 mismatch；其它 H（如 3B 2560）默认回退 PyTorch（显式
+  `RWKV7_USE_FUSED_LN_SHIFT=1` 可 opt-in 旧近似融合，`=0` 关闭）。真权重
+  golden 默认与关闭 6/6 相同。收益：随机 13B eager B=1 -0.64ms、B=16
+  -1.24ms；真服务 C2/C4 TPOT -0.6~0.7ms。
+- **B>4 LoRA 激活/epilogue 融合（逐位一致，默认启用）**：B>4 不启用 A4（实测
+  B=8 A4 150.7us vs vendor 88us、B=16 302.5 vs 66.2us，仍负收益），但保留
+  vendor A/B GEMM，把每层 7 个 PyTorch elementwise（w tanh、g sigmoid、w/a
+  sigmoid、v sigmoid+lerp、scale）折成 `rwkv7_lora_act_wg` +
+  `rwkv7_lora_epilogue_wav` 两个 Triton launch（libdevice.tanh/exp +
+  `tl.div_rn` 与相同 bf16 rounding 点），独立 kernel 4M 随机 bf16 0 mismatch，
+  整模型 B=8/16 输出/state 0 mismatch；eager B=8 -1.74ms、B=16 -0.82ms；
+  真服务 C8 -1.84ms、C16 -2.01ms（含 LN exact）。`RWKV7_USE_FUSED_LORA_LARGE_BATCH=0`
+  回退。
+- 已否决：B>4 用 A4 替代 vendor A、B>4 LoRA/state A4 融合、multi-row A4、
+  自定义 dense multi-GEMV/bmm（vendor 已接近 HBM 带宽；自研 Triton 最高约
+  430GB/s vs vendor ~640；堆叠 4×4096² 需 +5.9GB 放不下）。
 
 ### 9.3 Prefill / 长上下文 / 调度
 
@@ -553,7 +569,8 @@ C8 0.704s/38.15ms/135.4；C16 1.307s/41.64ms/195.0。最终树 PPL 5.2081
   VLLM_COMPILE 因模型无 `@support_torch_compile` 仅警告 no-op；完整接入需
   custom op/metadata 重构，且 GEMM 占 88%、剩余非 GEMM 仅 ~2.8ms，理论上限
   1–2%，不划算。
-- **LN+shift**：1-ulp 差导致少数 greedy 分叉，默认关（opt-in 省 0.55–0.9ms）。
+- **LN+shift（旧近似 kernel）**：1-ulp 差导致少数 greedy 分叉，不再默认；仅
+  H∈{1024,2048,4096} 的逐位精确版默认启用，其它 H 回退 PyTorch。
 - **dense custom GEMV/multi-GEMV/bmm/multi-row A4**：均不敌 vendor 或显存不可行。
 - **prefix-match-unit=1**：单 KV group 下 hash_block_size=block_size，被忽略。
 - **W8A8 full/ffn、FP8、W8A16**：精度或性能不满足推荐标准。
@@ -570,8 +587,9 @@ C8 0.704s/38.15ms/135.4；C16 1.307s/41.64ms/195.0。最终树 PPL 5.2081
   RWKV7_USE_PREFILL_GRAPH=0`，并 `--block-size 16`。
 - 相关 env 默认：`RWKV7_USE_FUSED_LORA=1`、`RWKV7_USE_FUSED_LORA_B4=1`、
   `RWKV7_FUSED_LORA_MAX_BATCH=4`、`RWKV7_USE_FUSED_STATE=1`、
-  `RWKV7_FUSED_STATE_MAX_BATCH=4`、`RWKV7_USE_FUSED_LN_SHIFT=0`、
-  `RWKV7_USE_PREFILL_GRAPH=1`、`RWKV7_PREFILL_GRAPH_SIZES=16,32,64`、
+  `RWKV7_FUSED_STATE_MAX_BATCH=4`、`RWKV7_USE_FUSED_LN_SHIFT`（未设时
+  H∈{1024,2048,4096} 精确融合默认开；`=0` 关闭，`=1` 对其它 H 显式旧近似）、
+  `RWKV7_USE_FUSED_LORA_LARGE_BATCH=1`、`RWKV7_USE_PREFILL_GRAPH=1`、`RWKV7_PREFILL_GRAPH_SIZES=16,32,64`、
   `RWKV7_PREFILL_GRAPH_MAX_SEQS=1`、`RWKV7_USE_TORCH_PREFILL_GEMM=1`、
   `RWKV7_TORCH_PREFILL_GEMM_FFN_KEY_MIN_TOKENS=256`、
   `RWKV7_KKPRE_ROWS=4`、`RWKV7_EPILOGUE_ROWS=4`、`RWKV7_USE_TRITON_SQRELU=1`。
