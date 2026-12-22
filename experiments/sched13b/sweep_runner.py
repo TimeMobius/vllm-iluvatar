@@ -30,6 +30,8 @@ EXP = Path("/mnt/data/Codes/experiments/sched13b")
 LOGS = Path("/mnt/data/Codes/logs")
 BENCH2 = str(EXP / "bench2.py")
 PREFIX_BENCH = str(EXP / "prefix_bench.py")
+CHECK_OUT = str(EXP / "check_outputs.py")
+MIXED = str(EXP / "mixed_bench.py")
 PROMPTS = EXP / "prompts"
 MODEL = "/hikscale/models/XiaoKe/Xiaoke-5-13B-2608"
 MODEL_NAME = "xiaoke-5-13b"
@@ -100,7 +102,7 @@ def _handle_sigterm(signum, frame):  # noqa: ARG001
 
 def build_server_cmd(variant: dict) -> tuple[list[str], dict]:
     env = os.environ.copy()
-    env["PYTHONPATH"] = COREX_WORKTREE
+    env["PYTHONPATH"] = variant.get("pythonpath", COREX_WORKTREE)
     env["OPENBLAS_NUM_THREADS"] = "1"
     env["VLLM_USE_V2_MODEL_RUNNER"] = "1"
     env.update({k: str(v) for k, v in (variant.get("env") or {}).items()})
@@ -271,6 +273,30 @@ def bench_specs(variant: dict) -> list[dict]:
                     "max_tokens": 32,
                 }
             )
+        elif name == "tp256":
+            specs.append(
+                {
+                    "name": "tp256",
+                    "levels": [(1, 2), (2, 4), (4, 8), (8, 16), (16, 16), (24, 24), (32, 32)],
+                    "max_tokens": 256,
+                }
+            )
+        elif name == "tp128":
+            specs.append(
+                {
+                    "name": "tp128",
+                    "levels": [(1, 4), (2, 8), (4, 8), (8, 16), (16, 16), (24, 24), (32, 32)],
+                    "max_tokens": 128,
+                }
+            )
+        elif name == "tail64":
+            specs.append(
+                {
+                    "name": "tail64",
+                    "levels": [(8, 32), (16, 64), (24, 48), (32, 64)],
+                    "max_tokens": 64,
+                }
+            )
         elif name == "pad64":
             specs.append(
                 {
@@ -305,6 +331,18 @@ def bench_specs(variant: dict) -> list[dict]:
             )
         elif name == "prefix":
             specs.append({"name": "prefix"})
+        elif name in ("ex194", "ex1024"):
+            T = 194 if name == "ex194" else 1024
+            specs.append(
+                {
+                    "name": name,
+                    "prompt_file": str(PROMPTS / f"bench_{T}.txt"),
+                    "levels": variant.get(
+                        "ex_levels", [(1, 8), (2, 8), (4, 8), (8, 16), (16, 16), (32, 32)]
+                    ),
+                    "max_tokens": variant.get("ex_max_tokens", 32),
+                }
+            )
         elif name == "targets":
             specs.append(
                 {
@@ -315,6 +353,8 @@ def bench_specs(variant: dict) -> list[dict]:
                     "max_tokens": variant.get("target_max_tokens", 32),
                 }
             )
+        elif name in ("outputs", "outputs_long", "mixed"):
+            specs.append({"name": name})
         elif name == "prefix_targets":
             specs.append(
                 {
@@ -400,6 +440,67 @@ def run_benches(variant: dict, tag: str, outdir: Path, result: dict) -> None:
                 summary.append(entry)
                 log(f"  prefix chars={chars}: {entry}")
             continue
+        if spec["name"] == "mixed":
+            out = outdir / "mixed.json"
+            cmd = [
+                "python3", MIXED,
+                "--url", url, "--model", mname,
+                "--long-file", str(PROMPTS / f"bench_{variant.get('mixed_long_tokens', 8192)}.txt"),
+                "--short-file", str(PROMPTS / f"bench_{variant.get('mixed_short_tokens', 194)}.txt"),
+                "--n-short", str(variant.get("mixed_n_short", 4)),
+                "--delay", str(variant.get("mixed_delay", 0.05)),
+                "--trials", str(variant.get("mixed_trials", 2)),
+                "--max-tokens", "32", "--long-max-tokens", "8",
+                "--save", str(out),
+            ]
+            rc = run_cmd(cmd, outdir / "mixed.log", timeout=1200)
+            entry = {"bench": "mixed", "rc": rc, "file": str(out)}
+            if out.is_file():
+                data = json.loads(out.read_text())
+                entry["trials"] = [
+                    {"long_ttft": t["long"].get("ttft"),
+                     "long_ptok": t["long"].get("prompt_tokens"),
+                     "short_ttft": [r.get("ttft") for r in t["short"]],
+                     "short_ttft_mean": t.get("short_ttft_mean"),
+                     "short_ttft_max": t.get("short_ttft_max"),
+                     "long_ok": t["long"].get("ok"),
+                     "short_ok": sum(1 for r in t["short"] if r.get("ok"))}
+                    for t in data.get("trials", [])
+                ]
+            summary.append(entry)
+            log(f"  mixed: {entry}")
+            continue
+        if spec["name"] in ("outputs", "outputs_long"):
+            out = outdir / f"{spec['name']}.json"
+            if spec["name"] == "outputs":
+                pfiles = [str(PROMPTS / f"prefix_{t}.txt") for t in (194, 1024, 2520)]
+                conc, nreq, mt = 32, 32, 32
+            else:
+                pfiles = [str(PROMPTS / f"prefix_{t}.txt") for t in (4096, 8192)]
+                conc, nreq, mt = 4, 4, 16
+            cmd = [
+                "python3", CHECK_OUT,
+                "--url", url, "--model", mname,
+                "--prompt-files", *pfiles,
+                "--concurrency", str(conc),
+                "--num-requests", str(nreq),
+                "--max-tokens", str(mt),
+                "--save", str(out),
+            ]
+            rc = run_cmd(cmd, outdir / f"{spec['name']}.log", timeout=1800)
+            entry = {"bench": spec["name"], "rc": rc, "file": str(out)}
+            if out.is_file():
+                data = json.loads(out.read_text())
+                entry["cases"] = [
+                    {"prompt": r["prompt_file"], "match": r["match"],
+                     "batch_ok": r["batch_ok"], "batch_failed": r["batch_failed"],
+                     "match_count": r["hash_match_count"],
+                     "batch_hashes": len(r["batch_hashes"])}
+                    for r in data["results"]
+                ]
+            summary.append(entry)
+            log(f"  {spec['name']}: {entry}")
+            continue
         if spec["name"] == "targets":
             tag_nonce = "333333"
             for T in spec["targets"]:
@@ -466,12 +567,64 @@ def run_benches(variant: dict, tag: str, outdir: Path, result: dict) -> None:
                 summary.append(entry)
                 log(f"  prefix_targets {T}: {entry}")
             continue
+        if spec.get("prompt_file"):
+            levels_arg = ",".join(f"{c}:{n}" for c, n in spec["levels"])
+            out = outdir / f"{spec['name']}.json"
+            tn = {"ex194": "121212", "ex1024": "131313"}.get(spec["name"], "141414")
+            cmd = [
+                "python3", BENCH2,
+                "--url", url, "--model", mname,
+                "--levels", levels_arg,
+                "--max-tokens", str(spec["max_tokens"]),
+                "--prompt-file", spec["prompt_file"],
+                "--timeout", "1200",
+                "--unique-mode", "prefix",
+                "--tag-style", "short", "--tag-nonce", tn,
+                "--nonce", f"{nonce_base}-{spec['name']}",
+                "--warmup",
+                "--save", str(out),
+            ]
+            rc = run_cmd(cmd, outdir / f"{spec['name']}.log", timeout=2400)
+            if out.is_file():
+                data = json.loads(out.read_text())
+                for lv in data["levels"]:
+                    entry = {
+                        "bench": spec["name"],
+                        "concurrency": lv["concurrency"],
+                        "num_requests": lv["num_requests"],
+                        "max_tokens": spec["max_tokens"],
+                        "rc": rc,
+                        "file": str(out),
+                        "ok": lv["ok"],
+                        "failed": lv["failed"],
+                        "prompt_tokens": lv["prompt_tokens"],
+                        "ttft_mean": lv["ttft_mean"],
+                        "ttft_p95": lv["ttft_p95"],
+                        "tpot_mean": lv["tpot_mean"],
+                        "tpot_p95": lv["tpot_p95"],
+                        "latency_mean": lv["latency_mean"],
+                        "latency_p95": lv["latency_p95"],
+                        "output_tps": lv["output_tps"],
+                        "wall_s": lv["wall_s"],
+                    }
+                    summary.append(entry)
+                    log(
+                        f"  {spec['name']} C{lv['concurrency']}: "
+                        f"TTFT={lv['ttft_mean']:.3f}s p95={lv['ttft_p95']:.3f}s "
+                        f"TPOT={(lv['tpot_mean'] or 0)*1000:.2f}ms "
+                        f"tps={lv['output_tps']:.1f} ok={lv['ok']}/{lv['num_requests']} ptok={lv['prompt_tokens']}"
+                    )
+            else:
+                summary.append({"bench": spec["name"], "rc": rc, "file": str(out), "failed_to_save": True})
+                log(f"  {spec['name']} FAILED rc={rc}")
+            continue
         levels_arg = ",".join(f"{c}:{n}" for c, n in spec["levels"])
         out = outdir / f"{spec['name']}.json"
         tag_nonces = {
             "std32": "111111", "std64": "111112", "c1_128": "222222",
             "c1_256": "222223", "c1_32": "999999", "tp64": "444444",
             "tp32": "444445", "pad64": "666666", "levels": "777777",
+            "tp256": "454545", "tp128": "474747", "tail64": "464646",
         }
         cmd = [
             "python3", BENCH2,

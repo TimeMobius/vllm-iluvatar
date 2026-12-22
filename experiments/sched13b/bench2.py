@@ -117,7 +117,7 @@ async def one_request(session, url, model, messages, max_tokens, timeout) -> Res
 
 def content_for(args, prompt, idx, run_tag, concurrency):
     if args.tag_style == "short":
-        tag = f"[{args.nonce[-6:]}{run_tag[0]}{concurrency}{idx}]"
+        tag = f"[{args.tag_nonce}{run_tag[0]}{concurrency:02d}{idx:02d}]"
     else:
         tag = f"（{run_tag} {args.nonce} 请求编号：{idx}）"
     if args.unique_mode == "prefix":
@@ -182,7 +182,10 @@ async def run_level(args, concurrency, num_requests, prompt, max_tokens, run_tag
 
 
 async def main_async(args):
-    prompt = make_prompt(args.prompt_length)
+    if args.prompt_file:
+        prompt = open(args.prompt_file, encoding="utf-8").read()
+    else:
+        prompt = make_prompt(args.prompt_length)
     results = []
     for level, nreq in args.levels:
         if args.warmup:
@@ -211,6 +214,8 @@ async def main_async(args):
                     "prompt_length": args.prompt_length,
                     "unique_mode": args.unique_mode,
                     "tag_style": args.tag_style,
+                    "tag_nonce": args.tag_nonce,
+                    "prompt_file": args.prompt_file,
                     "nonce": args.nonce,
                     "levels": results,
                 },
@@ -233,8 +238,12 @@ def parse_args():
     p.add_argument("--unique-mode", choices=["none", "prefix", "suffix", "both"], default="prefix")
     p.add_argument("--nonce", default="bench")
     p.add_argument("--tag-style", choices=["long", "short"], default="long")
+    p.add_argument("--tag-nonce", default="123456", help="6-digit tag nonce for short tags")
+    p.add_argument("--prompt-file", default="", help="read prompt content from file")
     p.add_argument("--warmup", action="store_true")
     a = p.parse_args()
+    if len(a.tag_nonce) != 6:
+        p.error("--tag-nonce must be exactly 6 chars")
     raw_levels = a.levels
     a.levels = []
     for part in raw_levels.split(","):

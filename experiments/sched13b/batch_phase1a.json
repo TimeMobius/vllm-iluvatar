@@ -1,0 +1,16 @@
+{
+  "batch": "phase1a",
+  "variants": [
+    {
+      "tag": "p1_none",
+      "desc": "V2 non-eager vLLM FULL_DECODE_ONLY graph; 32768/16/util0.90/align/bt2048",
+      "env": {"VLLM_USE_V2_MODEL_RUNNER": "1"},
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.90,
+      "prefix_caching": "align",
+      "benches": ["std32", "c1_128", "prefix"]
+    }
+  ]
+}

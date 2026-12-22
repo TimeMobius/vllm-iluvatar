@@ -1,0 +1,62 @@
+{
+  "batch": "phase2d",
+  "variants": [
+    {
+      "tag": "d_capdef",
+      "desc": "maxseq24 util0.90 align, default capture sizes",
+      "benches": [
+        "pad64"
+      ],
+      "max_model_len": 32768,
+      "max_num_seqs": 24,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align"
+    },
+    {
+      "tag": "d_capcustom",
+      "desc": "maxseq24 util0.90 align, capture sizes [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24]",
+      "benches": [
+        "pad64"
+      ],
+      "max_model_len": 32768,
+      "max_num_seqs": 24,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "extra_args": [
+        "--compilation-config",
+        "{\"cudagraph_mode\": \"FULL_DECODE_ONLY\", \"cudagraph_capture_sizes\": [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24]}"
+      ]
+    },
+    {
+      "tag": "d_capdense",
+      "desc": "maxseq24 util0.90 align, capture sizes 1..24",
+      "benches": [
+        "pad64"
+      ],
+      "max_model_len": 32768,
+      "max_num_seqs": 24,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "extra_args": [
+        "--compilation-config",
+        "{\"cudagraph_mode\": \"FULL_DECODE_ONLY\", \"cudagraph_capture_sizes\": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]}"
+      ]
+    },
+    {
+      "tag": "d_capeager",
+      "desc": "maxseq24 util0.90 align, --enforce-eager private exact-B graphs",
+      "benches": [
+        "pad64"
+      ],
+      "max_model_len": 32768,
+      "max_num_seqs": 24,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "enforce_eager": true
+    }
+  ]
+}

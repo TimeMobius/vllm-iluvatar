@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import time
 import urllib.request
@@ -125,26 +126,44 @@ async def one_request(session, url, model, content, max_tokens, timeout):
         "ok": True, "status": status, "ttft": ttft, "latency": latency,
         "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
         "tpot": tpot, "text": "".join(text)[:120],
+        "text_sha1": hashlib.sha1("".join(text).encode("utf-8")).hexdigest(),
+        "text_len": len("".join(text)),
     }
 
 
 async def main_async(args):
     url = args.url.rstrip("/") + "/v1/chat/completions"
     nonce = args.nonce or f"pt-{int(time.time() * 1000)}"
-    prefix = make_prompt(args.prefix_chars, nonce)
-    half = make_prompt(args.prefix_chars // 2, nonce + "-half")
+    if args.prompt_file:
+        prefix = open(args.prompt_file, encoding="utf-8").read()
+        warm_text = (
+            open(args.warm_file, encoding="utf-8").read()
+            if args.warm_file else prefix
+        )
+        miss_text = (
+            open(args.miss_file, encoding="utf-8").read()
+            if args.miss_file else prefix
+        )
+        half = prefix[: max(1, len(prefix) // 2)]
+        warm_half = warm_text[: max(1, len(warm_text) // 2)]
+    else:
+        prefix = make_prompt(args.prefix_chars, nonce)
+        warm_text = make_prompt(args.prefix_chars, nonce + "-warmup")
+        miss_text = make_prompt(args.prefix_chars, nonce + "-other")
+        half = make_prompt(args.prefix_chars // 2, nonce + "-half")
+        warm_half = make_prompt(args.prefix_chars // 2, nonce + "-warmhalf")
     suffix = "\n请用一句话回答：上述材料的核心观点是什么？"
     suffix2 = "\n请列出上述材料中提到的三个要点。"
     cases = [
-        ("warmup", make_prompt(args.prefix_chars, nonce + "-warmup")),
+        ("warmup", warm_text),
         ("cold", prefix),
         ("repeat", prefix),
         ("repeat2", prefix),
         ("shared_suffix", prefix + suffix),
         ("shared_suffix2", prefix + suffix2),
-        ("warmup_half", make_prompt(args.prefix_chars // 2, nonce + "-warmhalf")),
+        ("warmup_half", warm_half),
         ("shared_half", half + "\n请用一句话回答：上述材料的核心观点是什么？"),
-        ("miss_same_len", make_prompt(args.prefix_chars, nonce + "-other")),
+        ("miss_same_len", miss_text),
     ]
     results = []
     base = args.url.rstrip("/")
@@ -179,6 +198,8 @@ async def main_async(args):
     out = {
         "url": url, "model": args.model, "nonce": nonce,
         "prefix_chars": args.prefix_chars, "max_tokens": args.max_tokens,
+        "prompt_file": args.prompt_file, "warm_file": args.warm_file,
+        "miss_file": args.miss_file,
         "results": results,
     }
     if args.save:
@@ -198,6 +219,9 @@ def parse_args():
     p.add_argument("--save", default="")
     p.add_argument("--metrics", action="store_true", help="scrape /metrics deltas")
     p.add_argument("--settle", type=float, default=1.3)
+    p.add_argument("--prompt-file", default="")
+    p.add_argument("--warm-file", default="")
+    p.add_argument("--miss-file", default="")
     return p.parse_args()
 
 

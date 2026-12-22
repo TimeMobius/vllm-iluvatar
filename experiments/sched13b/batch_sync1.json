@@ -1,0 +1,113 @@
+{
+  "batch": "sync1",
+  "variants": [
+    {
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "extra_args": [
+        "--block-size",
+        "512"
+      ],
+      "benches": [
+        "std32",
+        "c1_128",
+        "targets"
+      ],
+      "target_tokens": [
+        1024,
+        2520,
+        4096,
+        8192
+      ],
+      "tag": "s512_def",
+      "desc": "post-fusion code, block512 align defaults (fused state/lora on B<=4, LN_SHIFT off)"
+    },
+    {
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "extra_args": [
+        "--block-size",
+        "512"
+      ],
+      "benches": [
+        "std32",
+        "c1_128",
+        "targets"
+      ],
+      "target_tokens": [
+        1024,
+        2520,
+        4096,
+        8192
+      ],
+      "tag": "s512_ln",
+      "desc": "block512 + RWKV7_USE_FUSED_LN_SHIFT=1",
+      "env": {
+        "RWKV7_USE_FUSED_LN_SHIFT": "1"
+      }
+    },
+    {
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "extra_args": [
+        "--block-size",
+        "512"
+      ],
+      "benches": [
+        "std32",
+        "c1_128",
+        "targets"
+      ],
+      "target_tokens": [
+        1024,
+        2520,
+        4096,
+        8192
+      ],
+      "tag": "s512_ln_big",
+      "desc": "block512 + LN_SHIFT=1 + FUSED_STATE/LORA_MAX_BATCH=16",
+      "env": {
+        "RWKV7_USE_FUSED_LN_SHIFT": "1",
+        "RWKV7_FUSED_STATE_MAX_BATCH": "16",
+        "RWKV7_FUSED_LORA_MAX_BATCH": "16"
+      }
+    },
+    {
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "extra_args": [
+        "--block-size",
+        "512"
+      ],
+      "benches": [
+        "std32",
+        "c1_128",
+        "targets"
+      ],
+      "target_tokens": [
+        1024,
+        2520,
+        4096,
+        8192
+      ],
+      "tag": "s512_big",
+      "desc": "block512 + FUSED_STATE/LORA_MAX_BATCH=16 (LN_SHIFT off)",
+      "env": {
+        "RWKV7_FUSED_STATE_MAX_BATCH": "16",
+        "RWKV7_FUSED_LORA_MAX_BATCH": "16"
+      }
+    }
+  ]
+}
