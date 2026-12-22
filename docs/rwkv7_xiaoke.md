@@ -120,8 +120,9 @@ decode 的 all-initial 检查按共享 metadata 对象缓存，每个 scheduler 
      shift-state 读取、delta 计算、mix、shift-state 写回融合成一个 kernel。
    - `rwkv7_prefill_shift_mix6` / `rwkv7_prefill_shift_mix_k`：varlen prefill
      按 token 计算 token-shift 并融合 mix；从持久化 shift cache 读取首 token
-     的初始状态（`has_initial` 为 0 时按零状态），最终 shift 写回由独立步骤
-     完成，避免同一次 kernel 内“首 token 读 cache”和“末 token 写 cache”的竞态。
+     的初始状态（`has_initial` 为 0 时按零状态）；最终 shift 由
+     `rwkv7_prefill_shift_store` 在独立步骤写回，避免同一次 kernel 内
+     “首 token 读 cache”和“末 token 写 cache”的竞态。
 3. **varlen packed prefill**：一次投影/FFN 覆盖批内所有 prefill token，
    recurrent 一次 kernel 扫描所有序列；无 per-request per-layer 同步。
 4. **decode CUDA Graph**：纯 decode 批按 batch size 捕获整模型前向；state
@@ -151,7 +152,7 @@ decode 的 all-initial 检查按共享 metadata 对象缓存，每个 scheduler 
 | --- | ---: | ---: | ---: | ---: |
 | 3B 纯 torch 基线 V1（TP1） | 1 / 8 | 0.844 / 6.284 s | 65.2 / 69.7 ms | 11.2 / 30.3 tok/s |
 | 3B 优化 V2（TP1，4096/8） | 1 / 8 | 0.071 / 0.372 s | 13.3 / 14.9 ms | 66.3 / 305.0 tok/s |
-| 3B 优化 V2（TP2，2048/4） | 1 / 4 | 0.083 / 0.220 s | 9.8 / 12.0 ms | 82.7 / 214.7 tok/s |
+| 3B 优化 V2（TP2，2048/8） | 1 / 8 | 0.067 / 0.308 s | 9.8 / 12.0 ms | 86.0 / 374.2 tok/s |
 | 13B 优化 V2（TP2，2048/4） | 1 / 4 | 0.140 / 0.477 s | 30.9 / 36.2 ms | 29.2 / 79.6 tok/s |
 | 13B 优化 V2（TP4，2048/4） | 1 / 4 | 0.128 / 0.406 s | 21.7 / 26.6 ms | 40.0 / 103.6 tok/s |
 
@@ -206,6 +207,10 @@ RWKV7_PREFIX_CACHING=0 RWKV7_TP_SIZE=1 \
   2026-09-20 新版（XML `<invoke>`、`enable_thinking`）。默认按 HF/Tokenizer
   使用内嵌旧模板；设置 `RWKV7_CHAT_TEMPLATE=/hikscale/models/XiaoKe/Xiaoke-5-13B-2608/chat_template.jinja`
   可切换新版。启用 prefix caching 时应固定模板并在客户端验证协议。
+- 实机验证（13B TP4 + 插件前端 + 新版模板）：`enable_thinking=false` 正常
+  聊天；`enable_thinking=true` 的 `<think>` 内容被 reasoning parser 拆到
+  `reasoning_content`；带 `tools` 的 `get_weather` 请求被 tool parser 解析为
+  结构化 `tool_calls`（`{"city":"北京"}`，`finish_reason=tool_calls`）。
 
 ## 6. 验证
 
@@ -223,8 +228,8 @@ PYTHONPATH=. python3 -m pytest tests/models/rwkv7/test_frontend.py -q
 
 CPU 对拍覆盖单请求 prefill/decode、packed prefill、batched decode、续 chunk、
 单 token 新请求、MambaSpec/bind_kv_cache 三状态布局与 3B/13B 权重覆盖。
-GPU 脚本覆盖 T1 direct cache、varlen prefill、kk_pre、epilogue、shift/mix 融合
-以及 graph 与 eager 的状态/输出对拍。
+GPU 脚本覆盖 T1 direct cache、varlen prefill、kk_pre、epilogue、decode/prefill
+shift/mix 融合、prefill shift store 以及 graph 与 eager 的状态/输出对拍。
 
 ## 7. 已知限制与后续
 
