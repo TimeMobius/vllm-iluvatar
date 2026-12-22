@@ -1369,6 +1369,7 @@ class RWKV7Block(nn.Module, MambaBase):
         num_prefills: int,
         output: torch.Tensor,
         v_first_out: torch.Tensor | None,
+        fixed_meta: tuple | None = None,
     ) -> None:
         """Process all prefill requests in one batch per layer.
 
@@ -1376,58 +1377,61 @@ class RWKV7Block(nn.Module, MambaBase):
         tensors.  On the fused path the token-shift/mix kernels also read the
         initial shift rows and write the final shift rows in place.
         """
-        query_start_loc = attn_metadata.query_start_loc
-        seq_lens = attn_metadata.seq_lens
-        state_indices = attn_metadata.state_indices_tensor
-        req_end = num_decodes + num_prefills
-        meta_key = (
-            id(query_start_loc),
-            _tensor_version(query_start_loc),
-            id(seq_lens),
-            _tensor_version(seq_lens),
-            id(state_indices),
-            _tensor_version(state_indices),
-            num_decodes,
-            num_prefills,
-            num_decode_tokens,
-        )
-        cached_meta = getattr(attn_metadata, "_rwkv7_prefill_meta", None)
-        if cached_meta is None or cached_meta[0] != meta_key:
-            cu = (
-                query_start_loc[num_decodes : req_end + 1] - num_decode_tokens
-            ).to(torch.int32)
-            prefill_seq_lens = seq_lens[num_decodes:req_end]
-            query_lens = cu[1:] - cu[:-1]
-            has_initial = prefill_seq_lens > query_lens
-            has_initial_i8 = has_initial.to(torch.int8)
-            slots = state_indices[num_decodes:req_end].to(torch.long)
-            total_prefill_tokens = int(attn_metadata.num_prefill_tokens)
-            seq_ids = (
-                torch.searchsorted(
-                    cu,
-                    torch.arange(
-                        total_prefill_tokens,
-                        device=cu.device,
-                        dtype=cu.dtype,
-                    ),
-                    right=True,
+        if fixed_meta is not None:
+            cu, has_initial, has_initial_i8, slots, seq_ids = fixed_meta
+        else:
+            query_start_loc = attn_metadata.query_start_loc
+            seq_lens = attn_metadata.seq_lens
+            state_indices = attn_metadata.state_indices_tensor
+            req_end = num_decodes + num_prefills
+            meta_key = (
+                id(query_start_loc),
+                _tensor_version(query_start_loc),
+                id(seq_lens),
+                _tensor_version(seq_lens),
+                id(state_indices),
+                _tensor_version(state_indices),
+                num_decodes,
+                num_prefills,
+                num_decode_tokens,
+            )
+            cached_meta = getattr(attn_metadata, "_rwkv7_prefill_meta", None)
+            if cached_meta is None or cached_meta[0] != meta_key:
+                cu = (
+                    query_start_loc[num_decodes : req_end + 1] - num_decode_tokens
                 ).to(torch.int32)
-                - 1
-            )
-            entry = (
-                meta_key,
-                cu,
-                has_initial,
-                has_initial_i8,
-                slots,
-                seq_ids,
-            )
-            try:
-                attn_metadata._rwkv7_prefill_meta = entry
-            except Exception:
-                pass
-            cached_meta = entry
-        _, cu, has_initial, has_initial_i8, slots, seq_ids = cached_meta
+                prefill_seq_lens = seq_lens[num_decodes:req_end]
+                query_lens = cu[1:] - cu[:-1]
+                has_initial = prefill_seq_lens > query_lens
+                has_initial_i8 = has_initial.to(torch.int8)
+                slots = state_indices[num_decodes:req_end].to(torch.long)
+                total_prefill_tokens = int(attn_metadata.num_prefill_tokens)
+                seq_ids = (
+                    torch.searchsorted(
+                        cu,
+                        torch.arange(
+                            total_prefill_tokens,
+                            device=cu.device,
+                            dtype=cu.dtype,
+                        ),
+                        right=True,
+                    ).to(torch.int32)
+                    - 1
+                )
+                entry = (
+                    meta_key,
+                    cu,
+                    has_initial,
+                    has_initial_i8,
+                    slots,
+                    seq_ids,
+                )
+                try:
+                    attn_metadata._rwkv7_prefill_meta = entry
+                except Exception:
+                    pass
+                cached_meta = entry
+            _, cu, has_initial, has_initial_i8, slots, seq_ids = cached_meta
 
         recurrent = self.kv_cache[1].index_select(0, slots)
         recurrent = torch.where(
@@ -1535,6 +1539,42 @@ class RWKV7Block(nn.Module, MambaBase):
         output[start:] = hidden_out
         if seq_vf_out is not None:
             v_first_out[start:] = seq_vf_out
+
+    # -- private prefill CUDA graph support ---------------------------------
+
+    def forward_prefill_graph(
+        self,
+        hidden_states: torch.Tensor,
+        v_first: torch.Tensor | None,
+        fixed_meta: tuple,
+        num_prefills: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """One pure-prefill step for the private prefill CUDA graph.
+
+        ``hidden_states`` holds embedded tokens padded to the graph bucket and
+        ``fixed_meta`` are stable device tensors refreshed before each replay.
+        """
+        output = torch.empty_like(hidden_states)
+        if v_first is None:
+            v_first_out = torch.empty(
+                (hidden_states.shape[0], self.local_value_dim),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+        else:
+            v_first_out = torch.empty_like(v_first)
+        self._forward_prefill_varlen_batch(
+            hidden_states,
+            v_first,
+            None,
+            0,
+            0,
+            num_prefills,
+            output,
+            v_first_out,
+            fixed_meta=fixed_meta,
+        )
+        return output, v_first_out
 
     # -- CUDA-graph compatible pure-decode forward --------------------------
 
@@ -2070,6 +2110,29 @@ class RWKV7Model(nn.Module):
         self._decode_graphs: dict[int, object] = {}
         self._decode_graph_disabled = not _env_flag("RWKV7_USE_DECODE_GRAPH", True)
         self._decode_graph_batch: int | None = None
+        self._prefill_graphs: dict[tuple[int, int], object] = {}
+        self._prefill_graph_failed: set[tuple[int, int]] = set()
+        self._prefill_graph_disabled = not _env_flag("RWKV7_USE_PREFILL_GRAPH", True)
+        sizes_raw = os.environ.get(
+            "RWKV7_PREFILL_GRAPH_SIZES",
+            "16,32,64",
+        )
+        self._prefill_graph_sizes: tuple[int, ...] = tuple(
+            sorted(
+                {
+                    int(part)
+                    for part in sizes_raw.replace(" ", "").split(",")
+                    if part.strip().isdigit() and int(part) > 0
+                }
+            )
+        )
+        try:
+            self._prefill_graph_max_seqs = int(
+                os.environ.get("RWKV7_PREFILL_GRAPH_MAX_SEQS", "1")
+            )
+        except ValueError:
+            self._prefill_graph_max_seqs = 1
+        self._prefill_graph_pool = None
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -2162,6 +2225,186 @@ class RWKV7Model(nn.Module):
                 kv[2].index_copy_(0, static_slots, snap[2])
             torch.cuda.synchronize()
 
+    # -- private prefill CUDA graph -----------------------------------------
+
+    @staticmethod
+    def _prefill_graph_eligible(
+        input_ids: torch.Tensor,
+        attn_metadata: object,
+        layers,
+        max_seqs: int,
+    ) -> LinearAttentionMetadata | None:
+        if not (
+            _env_flag("RWKV7_USE_VARLEN_PREFILL", True)
+            and _env_flag("RWKV7_USE_TRITON_PREFILL", True)
+            and HAS_TRITON
+        ):
+            return None
+        if not torch.cuda.is_available() or not input_ids.is_cuda:
+            return None
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        if not isinstance(attn_metadata, dict) or not attn_metadata:
+            return None
+        first = layers[0]
+        meta = attn_metadata.get(getattr(first, "prefix", None))
+        if not isinstance(meta, LinearAttentionMetadata):
+            return None
+        if meta.num_decodes or meta.num_decode_tokens:
+            return None
+        num = int(meta.num_prefills)
+        if num <= 0 or num > max_seqs:
+            return None
+        total = int(meta.num_prefill_tokens)
+        if total <= 0 or input_ids.numel() != total:
+            return None
+        return meta
+
+    @staticmethod
+    def _prefill_graph_meta(
+        meta: LinearAttentionMetadata, bucket: int, num: int
+    ) -> tuple[torch.Tensor, ...]:
+        cu = meta.query_start_loc[: num + 1].to(torch.int32)
+        seq_lens = meta.seq_lens[:num]
+        query_lens = cu[1:] - cu[:-1]
+        has_initial = seq_lens > query_lens
+        has_initial_i8 = has_initial.to(torch.int8)
+        slots = meta.state_indices_tensor[:num].to(torch.long)
+        idx = torch.arange(bucket, device=cu.device, dtype=cu.dtype)
+        # Padding rows (>= total tokens) are clamped to the last request; the
+        # scan and state stores only use cu endpoints so padding never touches
+        # the recurrent state.
+        seq_ids = torch.clamp(
+            torch.searchsorted(cu, idx, right=True).to(torch.int32) - 1,
+            0,
+            num - 1,
+        )
+        return cu, has_initial, has_initial_i8, slots, seq_ids
+
+    def _prefill_graph_body(
+        self, static_ids: torch.Tensor, fixed_meta: tuple, num_prefills: int
+    ) -> torch.Tensor:
+        hidden_states = self.embed_tokens(static_ids)
+        v_first = None
+        for layer in self.layers:
+            hidden_states, v_first = layer.forward_prefill_graph(
+                hidden_states, v_first, fixed_meta, num_prefills
+            )
+        return self.norm(hidden_states)
+
+    def _capture_prefill_graph(
+        self,
+        static_ids: torch.Tensor,
+        fixed_meta: tuple,
+        static_slots: torch.Tensor,
+        num_prefills: int,
+    ):
+        # Warmup and capture write state rows; snapshot them and restore in
+        # finally so the request that triggers capture is not corrupted.
+        snapshots = []
+        for layer in self.layers:
+            kv = layer.kv_cache
+            snapshots.append(
+                (
+                    kv[0].index_select(0, static_slots).clone(),
+                    kv[1].index_select(0, static_slots).clone(),
+                    kv[2].index_select(0, static_slots).clone(),
+                )
+            )
+        try:
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                for _ in range(2):
+                    self._prefill_graph_body(
+                        static_ids, fixed_meta, num_prefills
+                    )
+            torch.cuda.current_stream().wait_stream(side)
+            torch.cuda.synchronize()
+            if self._prefill_graph_pool is None:
+                self._prefill_graph_pool = torch.cuda.graph_pool_handle()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=self._prefill_graph_pool):
+                output = self._prefill_graph_body(
+                    static_ids, fixed_meta, num_prefills
+                )
+            torch.cuda.synchronize()
+            return graph, output
+        finally:
+            for layer, snap in zip(self.layers, snapshots):
+                kv = layer.kv_cache
+                kv[0].index_copy_(0, static_slots, snap[0])
+                kv[1].index_copy_(0, static_slots, snap[1])
+                kv[2].index_copy_(0, static_slots, snap[2])
+            torch.cuda.synchronize()
+
+    def _prefill_graph_step(
+        self, input_ids: torch.Tensor, meta: LinearAttentionMetadata
+    ) -> torch.Tensor | None:
+        total = int(meta.num_prefill_tokens)
+        num_prefills = int(meta.num_prefills)
+        bucket = None
+        for size in self._prefill_graph_sizes:
+            if size >= total:
+                bucket = size
+                break
+        if bucket is None:
+            return None
+        key = (num_prefills, bucket)
+        if key in self._prefill_graph_failed:
+            return None
+        cu, has_init, has_init_i8, slots, seq_ids = self._prefill_graph_meta(
+            meta, bucket, num_prefills
+        )
+        entry = self._prefill_graphs.get(key)
+        if entry is None:
+            static_ids = torch.zeros(
+                bucket, dtype=torch.long, device=input_ids.device
+            )
+            fixed_meta = (
+                torch.empty(
+                    num_prefills + 1, dtype=torch.int32, device=input_ids.device
+                ),
+                torch.empty(
+                    num_prefills, dtype=torch.bool, device=input_ids.device
+                ),
+                torch.empty(
+                    num_prefills, dtype=torch.int8, device=input_ids.device
+                ),
+                torch.empty(
+                    num_prefills, dtype=torch.long, device=input_ids.device
+                ),
+                torch.empty(
+                    bucket, dtype=torch.int32, device=input_ids.device
+                ),
+            )
+            static_ids[:total].copy_(input_ids.reshape(-1)[:total])
+            fixed_meta[0].copy_(cu)
+            fixed_meta[1].copy_(has_init)
+            fixed_meta[2].copy_(has_init_i8)
+            fixed_meta[3].copy_(slots)
+            fixed_meta[4].copy_(seq_ids)
+            graph, output = self._capture_prefill_graph(
+                static_ids, fixed_meta, fixed_meta[3], num_prefills
+            )
+            entry = (graph, static_ids, fixed_meta, output)
+            self._prefill_graphs[key] = entry
+        else:
+            graph, static_ids, fixed_meta, output = entry
+            static_ids[:total].copy_(input_ids.reshape(-1)[:total])
+            fixed_meta[0].copy_(cu)
+            fixed_meta[1].copy_(has_init)
+            fixed_meta[2].copy_(has_init_i8)
+            fixed_meta[3].copy_(slots)
+            fixed_meta[4].copy_(seq_ids)
+        graph.replay()
+        try:
+            return output[:total].clone()
+        except Exception:
+            # A clone failure must not trigger the eager fallback: the replay
+            # has already advanced the state cache.
+            return output[:total]
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -2210,6 +2453,40 @@ class RWKV7Model(nn.Module):
                         "falling back to eager for this model instance.",
                         num,
                     )
+
+        if (
+            not self._prefill_graph_disabled
+            and input_ids is not None
+            and inputs_embeds is None
+        ):
+            meta = self._prefill_graph_eligible(
+                input_ids, attn_metadata, self.layers, self._prefill_graph_max_seqs
+            )
+            if meta is not None:
+                out = None
+                try:
+                    out = self._prefill_graph_step(input_ids, meta)
+                except Exception:
+                    key = (
+                        int(meta.num_prefills),
+                        next(
+                            (
+                                size
+                                for size in self._prefill_graph_sizes
+                                if size >= int(meta.num_prefill_tokens)
+                            ),
+                            0,
+                        ),
+                    )
+                    self._prefill_graph_failed.add(key)
+                    logger.exception(
+                        "RWKV7: prefill CUDA graph failed for tokens=%d seqs=%d; "
+                        "falling back to eager for this shape.",
+                        int(meta.num_prefill_tokens),
+                        int(meta.num_prefills),
+                    )
+                if out is not None:
+                    return out
 
         hidden_states = (
             inputs_embeds

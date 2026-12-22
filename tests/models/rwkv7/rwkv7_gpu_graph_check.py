@@ -177,6 +177,67 @@ def _check_varlen_prefill(model, vc):
         assert out_diff < 1e-4 and state_diff < 1e-4
 
 
+
+
+def _check_prefill_graph(model, vc):
+    """Private prefill CUDA graph: single/multi request, padded buckets,
+    fresh and continuation (has_initial) prefills."""
+
+    def _clone_states():
+        return [tuple(t.clone() for t in layer.kv_cache) for layer in model.layers]
+
+    def _max_state_diff(ref):
+        return max(
+            (a - b).abs().max().item()
+            for fa, fb in zip(ref, (layer.kv_cache for layer in model.layers))
+            for a, b in zip(fa, fb)
+        )
+
+    os.environ["RWKV7_USE_VARLEN_PREFILL"] = "1"
+    cases = [
+        ("single fresh T=12", 12, _new_meta(1, [12], [2], seq_lens=None), 1),
+        ("single continuation T=5", 5, _new_meta(1, [5], [4], seq_lens=[9]), 1),
+        (
+            "packed fresh 5+7",
+            12,
+            _new_meta(2, [5, 7], [2, 5], seq_lens=None),
+            2,
+        ),
+        (
+            "packed continuation 5+7",
+            12,
+            _new_meta(2, [5, 7], [2, 5], seq_lens=[8, 12]),
+            2,
+        ),
+    ]
+    # Bind caches once: captured graphs hold pointers to these tensors, just
+    # like MambaBase.bind_kv_cache() does for the real model.
+    _bind_caches(model)
+    model._prefill_graph_max_seqs = max(2, model._prefill_graph_max_seqs)
+    for label, total, meta, num_prefills in cases:
+        ids = torch.randint(0, 256, (total,), device="cuda")
+        model._prefill_graph_disabled = True
+        _random_states(model, 31 + num_prefills)
+        out_eager = _run_prefill(model, vc, ids, meta).clone()
+        state_eager = _clone_states()
+
+        _random_states(model, 31 + num_prefills)
+        model._prefill_graph_disabled = False
+        out_graph = _run_prefill(model, vc, ids, meta).clone()
+        out_diff = (out_eager - out_graph).abs().max().item()
+        state_diff = _max_state_diff(state_eager)
+        bucket = next(
+            b for b in model._prefill_graph_sizes if b >= total
+        )
+        cached = (num_prefills, bucket) in model._prefill_graphs
+        print(
+            f"ok prefill graph ({label}): out={out_diff:.3e} "
+            f"state={state_diff:.3e} bucket={bucket} cached={cached}"
+        )
+        assert cached, f"prefill graph for {label} was not captured"
+        assert out_diff <= 1e-4 and state_diff <= 1e-4
+
+
 def _check_decode_graph(model, vc):
     # Capture graphs for batch 1 and 2, then compare against eager with the
     # same initial states and a fresh slot mapping.
@@ -215,6 +276,7 @@ def main() -> int:
     torch.set_default_dtype(torch.float32)
     model, vc, _ = _build_model()
     _check_varlen_prefill(model, vc)
+    _check_prefill_graph(model, vc)
     _check_decode_graph(model, vc)
     print("ALL GPU GRAPH/VARLEN CHECKS PASSED")
     return 0
