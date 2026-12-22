@@ -153,13 +153,17 @@ decode 的 all-initial 检查按共享 metadata 对象缓存，每个 scheduler 
 | 3B 纯 torch 基线 V1（TP1） | 1 / 8 | 0.844 / 6.284 s | 65.2 / 69.7 ms | 11.2 / 30.3 tok/s |
 | 3B 优化 V2（TP1，4096/8） | 1 / 8 | 0.071 / 0.372 s | 13.3 / 14.9 ms | 66.3 / 305.0 tok/s |
 | 3B 优化 V2（TP2，2048/8） | 1 / 8 | 0.067 / 0.308 s | 9.8 / 12.0 ms | 86.0 / 374.2 tok/s |
+| 3B 优化 V2（TP4，2048/8） | 1 / 8 | 0.069 / 0.240 s | 8.0 / 10.0 ms | 100.7 / 461.9 tok/s |
 | 13B 优化 V2（TP2，2048/4） | 1 / 4 | 0.140 / 0.477 s | 30.9 / 36.2 ms | 29.2 / 79.6 tok/s |
 | 13B 优化 V2（TP4，2048/4） | 1 / 4 | 0.128 / 0.406 s | 21.7 / 26.6 ms | 40.0 / 103.6 tok/s |
 
-- 3B 长 prompt（约 2520 tokens）TTFT：9.46s → 0.424s。
+- 3B 长 prompt：2520 tokens TTFT 9.46s → 0.424s；3359 tokens 0.568s；
+  6663 tokens 1.080s（max-model-len=8192）。
 - 3B TP1 max-num-seqs=32：C8/C16/C32 聚合 305/414/500 tok/s。
-- prefix cache（3B align，1211-token prompt）：full 0.446s → repeat 0.088s，
-  共享前缀+不同后缀 0.296s。
+- prefix cache（3B align，1211-token prompt，融合后复测）：full 0.391s →
+  repeat 0.068s，共享前缀+不同后缀 0.277s；强制 chunked prefill
+  （max-num-batched-tokens=64）下 full 1.221s / repeat 0.071s / shared 0.129s。
+  13B TP4 align：full 0.584s / repeat 0.141s / shared 0.492s。
 - 正确性：3B/13B 输出与 HF 参考一致；CUDA Graph vs eager 输出/状态误差
   ≤ 1e-7（bf16 多数为 0）。
 
