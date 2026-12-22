@@ -110,9 +110,10 @@ decode 的 all-initial 检查按共享 metadata 对象缓存，每个 scheduler 
      `sa` 归约、state 更新与输出归约融合；`t1_cache` 直接读写持久化 FP32
      cache（去掉 gather/scatter）。
    - `rwkv7_recurrent_prefill`：varlen packed scan（`cu_seqlens`），按 V 维
-     切分；默认按批自动选择（单序列 `BV=8, num_warps=2`，多序列
-     `BV=16, num_warps=1`，可用环境变量覆盖），长 prefill 相比纯 torch
-     逐 token 循环提升一个数量级。
+     切分；默认按批并行度自动选择（基准 `BV=16`；单序列且至少 128 个
+     program 时 `BV=8, warps=2`；多序列且至少 1200 个 program 时
+     `BV=16, warps=1`；13B TP4 等小网格保持 `BV=16, warps=2`，可用环境变量
+     覆盖），长 prefill 相比纯 torch 逐 token 循环提升一个数量级。
 2. **elementwise 融合**
    - `rwkv7_kk_pre`：normalize + k_a 修正；输出 FP32 k/kk。
    - `rwkv7_epilogue`：per-head GroupNorm + `r_k` correction + gating。
@@ -138,8 +139,8 @@ decode 的 all-initial 检查按共享 metadata 对象缓存，每个 scheduler 
 
 - `RWKV7_USE_DECODE_GRAPH`、`RWKV7_USE_LOGITS_GRAPH`
 - `RWKV7_USE_VARLEN_PREFILL`、`RWKV7_USE_TRITON_PREFILL`、
-  `RWKV7_PREFILL_BV`（默认按批自动：单序列 8、多序列 16）、
-  `RWKV7_PREFILL_WARPS`（默认按批自动：单序列 2、多序列 1）
+  `RWKV7_PREFILL_BV`（默认按并行度自动：基准 16，单序列大网格 8）、
+  `RWKV7_PREFILL_WARPS`（默认按并行度自动：基准 2，多序列大网格 1）
 - `RWKV7_USE_TRITON_RECURRENT_T1`、`RWKV7_USE_TRITON_T1_CACHE`
 - `RWKV7_USE_TRITON_KK_PRE`、`RWKV7_USE_TRITON_EPILOGUE`
 - `RWKV7_USE_TRITON_MIX6`、`RWKV7_USE_TRITON_SHIFT_FUSION`

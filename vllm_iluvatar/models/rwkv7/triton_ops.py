@@ -319,16 +319,21 @@ def rwkv7_recurrent_prefill(
     out = torch.empty((T, H, V), device=r.device, dtype=torch.float32)
     env_bv = os.environ.get("RWKV7_PREFILL_BV")
     env_warps = os.environ.get("RWKV7_PREFILL_WARPS")
+    # Number of programs at the baseline V tile (16).  Measured on BI-V150:
+    # - single-sequence scans with >=128 programs benefit from BV=8 (more
+    #   parallelism), e.g. 3B TP1 long prompts;
+    # - multi-sequence scans with >=1200 programs benefit from 1 warp (less
+    #   per-program overhead), e.g. 3B TP1 packed batches;
+    # - smaller/TP-sharded grids (e.g. 13B TP4: 64–256 programs) are faster
+    #   with the baseline BV=16 / 2 warps.
+    programs16 = triton.cdiv(V, 16) * num_seqs * H
     if env_bv:
         try:
             block_v = int(env_bv)
         except ValueError:
             block_v = 16
     else:
-        # Measured on BI-V150: single-sequence long prefills favor a narrower
-        # V tile with 2 warps, while packed multi-sequence batches favor a
-        # wider tile with 1 warp.
-        block_v = 8 if num_seqs == 1 else 16
+        block_v = 8 if (num_seqs == 1 and programs16 >= 128) else 16
     if block_v not in (8, 16, 32, 64):
         block_v = 16
     if env_warps:
@@ -337,7 +342,7 @@ def rwkv7_recurrent_prefill(
         except ValueError:
             prefill_warps = 2
     else:
-        prefill_warps = 2 if num_seqs == 1 else 1
+        prefill_warps = 1 if (num_seqs > 1 and programs16 >= 1200) else 2
     grid = (triton.cdiv(V, block_v), num_seqs * H)
     _rwkv7_recurrent_prefill_kernel[grid](
         r,
