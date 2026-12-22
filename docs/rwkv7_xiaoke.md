@@ -89,6 +89,11 @@ decode 的 all-initial 检查按共享 metadata 对象缓存，每个 scheduler 
 | Model Runner V1 | 支持 |
 | Model Runner V2（`VLLM_USE_V2_MODEL_RUNNER=1`） | 支持，实测显著快于 V1；建议默认 |
 | vLLM CUDA Graph（非 eager） | 支持 `mode=NONE` + `cudagraph_mode=FULL_DECODE_ONLY`（full decode graph，无 torch.compile）；prefill/mixed eager；V1/V2、TP=1/2/4、align/none 已验证 |
+| 13B TP=1 默认块大小 | 未指定 `--block-size` 时插件自动用 512（消除 194-token 等尾块整模 forward；可显式传 16 恢复细粒度短 prompt 缓存） |
+| decode 融合（默认） | LoRA A4（B<=4）、B=1 B4fast、T1+epilogue（内联 kk_pre，B<=4）、sqrelu；B>4 自动回退 vendor 路径，逐位一致 |
+| LN+shift 融合 | 已实现但默认关闭（1-ulp 差异；`RWKV7_USE_FUSED_LN_SHIFT=1` opt-in） |
+| prefill 图 / 大 T 快速 GEMM | 私有 prefill 图默认仅捕获 16/32/64 小桶（max_seqs=1）；TP1 未量化 T>=1024 默认走 torch.matmul（可 env 回退） |
+| W8A8 INT8 量化（可选） | 支持 full/attn/ffn 及 edge-aware profile；推荐 `attn_ffn_no_edge_layers`（PPL +1.5%、GSM8K 持平、1.3–1.7x）；见 §8/§9 |
 | vLLM compile / piecewise graph | 不支持（显式拒绝；`VLLM_ILUVATAR_RWKV7_ENABLE_COMPILE=1` 仅保留显式 compile 设置） |
 | 私有 decode CUDA Graph（`--enforce-eager` 时） | 支持（按 batch size 懒捕获，纯 decode 批）；与 prefix cache/align、TP 兼容 |
 | 私有 logits CUDA Graph | 支持（TP=1，decode 步） |
@@ -100,7 +105,9 @@ decode 的 all-initial 检查按共享 metadata 对象缓存，每个 scheduler 
 `RWKV7ModelConfig`（继承 `MambaModelConfig`）负责：
 
 - prefix caching 开启时默认 `mamba_cache_mode=align`、
-  `mamba_block_size=cache_config.block_size`；
+  `mamba_block_size=cache_config.block_size`；对 13B TP=1 且用户未指定
+  `--block-size`/mamba block 时，默认把 `block_size` 和 `mamba_block_size`
+  设为 512（TTFT 194 tokens 0.267→0.172s；显式 `--block-size 16` 可覆盖）。
 - 关闭时 `mamba_cache_mode=none`、`mamba_block_size=max_model_len`；
 - 未传 `--enforce-eager` 时默认 graph 模式：`mode=0`、
   `cudagraph_mode=FULL_DECODE_ONLY`（vLLM 在启动时捕获 FULL decode graph，
@@ -262,12 +269,18 @@ TP=1/2/4、align/none）、prefix cache 与 `--enforce-eager` 私有 graph 路�
   piecewise graph；支持 `mode=NONE` + `FULL_DECODE_ONLY` full-decode graph。
   融合内核限定 K=V=64（其它形状回退 torch）。
 - 非 eager 模式在启动时捕获 decode graph（3B/13B 约数秒、图内存约 0.02 GiB）；
+  prefill 小桶私有图默认捕获 16/32/64（约 +80MB，首次每桶约 0.3–0.4s）；
   eager 模式私有 graph 对每个新 batch size 首次捕获有约 0.2–0.3s 开销。
-- 非 eager 模式下 prefill/mixed 批仍走 eager。
-- 默认仍为 BF16；可选 W8A8 INT8 离线量化见 §8，量化改变输出，需按业务验收。
-- prefill 仍有许多小算子与 Python 开销；prefill 图/更激进的 chunked scan
-  需在真实业务形状上进一步验证精度与收益。
-- vLLM compile / piecewise graph 未适配（保持 mode=NONE + full-decode graph）。
+- 非 eager 模式下 prefill/mixed 批默认仍为 eager（小桶私有 prefill 图仅覆盖
+  16/32/64 token、max_seqs=1 的尾块/短 prompt）；prefill 主体仍逐 token scan。
+- 默认仍为 BF16；可选 W8A8 INT8 离线量化见 §8，量化改变输出，需按业务验收；
+  推荐 `attn_ffn_no_edge_layers`（PPL +1.5%、GSM8K 持平、1.3–1.7x）。
+- prefill 仍有许多小算子与 Python 开销；大 T 的 chunked/并行 scan 未做
+  （当前 T=8192 scan 约 1s），是后续最大空间。
+- vLLM compile / piecewise graph 未适配（保持 mode=NONE + full-decode graph）；
+  torch.compile 路线经评估为负收益/硬阻塞（见 §9）。
+- `RWKV7_USE_FUSED_LN_SHIFT=1` 可省约 0.55–0.9ms，但 LN 1-ulp 差会放大到少数
+  greedy 分叉，默认关闭。
 - 13B 模板选型与 k8s 5.0.0 监控组件升级是部署侧后续事项。
 
 ## 8. W8A8 INT8 权重量化（可选，非默认）
@@ -387,3 +400,154 @@ C16），数字应在目标部署环境复测。
 GSM8K 88%，约 1.1x）。`full`/`ffn` 仍保留但不再推荐：`full` 有可观的精度
 风险，`ffn` 的收益被 `ffn_no_edge_layers`/`attn_ffn_no_edge_layers` 取代。
 所有量化 profile 都只能 opt-in，并在业务数据上验收。
+
+最终整合树（融合 decode + block512 + prefill 低风险优化/prefill 图）复测：BF16
+C1/C4/C16 TPOT 约 44.1/50.0/59.5ms（最终镜像代表值；同树/GPU 噪声下 43–47ms），
+推荐 profile `attn_ffn_no_edge_layers` 为 29.1/34.0/41.6ms（C16 聚合约 195
+tok/s），最终树 PPL 5.2081 vs BF16 5.1346（+1.43%）。详见 §9.1。
+
+## 9. 13B TP1 V2 单卡 24 小时深度优化（2026-12-23）
+
+本节记录 13B-2608 在 BI-V150 单卡（TP=1）、Model Runner V2、vLLM 0.27.1 +
+vllm-iluvatar 上的一轮深度优化。基线为旧代码（block16 align、非 eager
+FULL_DECODE_ONLY）的冷唯一 prompt 实测：C1 TPOT 约 49.5–52.7ms（GPU/负载
+差异），194-token C1 TTFT 0.267s，2520-token TTFT 1.493s，4096-token 2.497s；
+BF16 PPL 5.128（6894 tokens，9+7 段 held-out），GSM8K-100 87%。
+
+### 9.1 最终结果
+
+默认 BF16（无质量折衷；block512 align、maxlen 32768/maxseq16/bt2048/util0.90、
+非 eager full-decode graph、融合默认开、LN+shift 关）最终镜像标准
+`vllm serve` 代表值（共享机器，32 output tokens，冷唯一 prompt）：C1 TTFT
+0.167s / TPOT 44.06ms / 20.9 tok/s；C2 0.512s / 45.84ms / 33.0；C4 0.664s /
+49.95ms / 57.7；C8 0.988s / 54.94ms / 94.9；C16 1.885s / 59.52ms / 135.7。
+同树融合 ON/OFF 受控 A/B（GPU1/GPU5 两处独立）：C1 43.79 vs 47.86ms
+（-8.5%）、C2 -7.9%、C4 -4.0%，C8/C16 中性（B>4 gate 生效）。BF16 PPL
+5.1346 vs 旧 5.128（+0.13%）；旧 baseline golden 6 条中 5 条逐字相同，
+1 条近 tie 分叉（同树 ON/OFF 15 prompts 13 相同，logprob 均值差 -0.00115
+nats，判定质量中性）。
+
+可选低延迟 profile（非默认）：W8A8 INT8 `attn_ffn_no_edge_layers`
+（attention r/k/v/o + FFN key/value 跳过 layer0/60，362/366 tensors；
+13.57GiB 权重、14.29GiB KV/state）最终镜像实测 C1 TTFT 0.130s / TPOT
+29.11ms / 31.0 tok/s；C2 0.404s/30.92ms/46.9；C4 0.485s/34.04ms/82.8；
+C8 0.704s/38.15ms/135.4；C16 1.307s/41.64ms/195.0。最终树 PPL 5.2081
+（相对最终 BF16 +1.43%，相对旧 BF16 +1.56%）；GSM8K-100 87% 与 BF16
+持平（量化的 GSM8K 在融合前树测得；PPL 已在最终树复核）。full W8A8
+（PPL +6.82%、GSM8K 79%）被该 profile 支配，仅保留 opt-in。
+
+### 9.2 Decode 优化（默认开）
+
+- **LoRA A4 / B4fast**：A4 融合 4 路一阶段 LoRA（row-dot，折入 w tanh/g
+  sigmoid），17.1us/layer vs vendor 54.9；B=1 时 B4fast 融合二阶段+bias+
+  激活/lerp，18.3us/layer vs 41.9。B<=4 启用（`RWKV7_FUSED_LORA_MAX_BATCH=4`）；
+  B>4 回退 vendor（A4 在 B=8/16 因每行重读 x 会 +4.6/+14.3ms）。
+- **T1+epilogue 融合**：kk 归一化 + recurrent T1 cache 更新 + GroupNorm/r_k
+  correction/gating 合为一个 kernel（每层 3→1，去 16KB fp32 往返），逐位
+  精确；B<=4 启用（`RWKV7_FUSED_STATE_MAX_BATCH=4`）。
+- **Sqrelu 融合**：FFN relu(x)^2 单 Triton kernel，decode T=1 10.65→5.64us，
+  prefill 4096×16384 0.974→0.475ms；逐位一致。
+- **Shift tile**：decode shift/mix6、mix_k 自适应 block=512/warps=8（至少 8
+  programs）；B=1 mix6 9.65→3.75us、mix_k 8.24→3.52us。
+- **每步 mask/slot hoist**：slot_ids(int64) 与 has_initial(int8) 每步计算一次，
+  去掉每层 3 次 bool→int8 cast + compare + to(long)；**pure decode 直接返回**
+  dec_out/dec_vf_out 去掉每层 2 次 DtoD copy；**full-graph logits CUDA graph**
+  在非 eager TP1 捕获 lm_head/logits 图。
+- **LN+shift / add+LN+shift_k**：已实现但默认关闭（`RWKV7_USE_FUSED_LN_SHIFT=1`
+  开启约省 0.55–0.9ms）；Triton LN 与 PyTorch Welford 的 1-ulp 差会放大到少数
+  greedy 分叉，默认保持 0。
+- 已否决：LN+shift 默认、B>4 LoRA/state 融合、multi-row A4、自定义 dense
+  multi-GEMV/bmm（vendor 已接近 HBM 带宽；自研 Triton 最高约 430GB/s vs
+  vendor ~640；堆叠 4×4096² 需 +5.9GB 放不下）。
+
+### 9.3 Prefill / 长上下文 / 调度
+
+- **prefill kernel**：scan auto-tune（13B TP1 programs16>=256 用 BV=16/warps=1；
+  修复 BV=8+w1 病态）、kk_pre/epilogue 行分块 BLOCK_R=4（T=4096 1.062→0.370ms、
+  1.678→0.487ms，逐 bit）、sqrelu 融合。旧 29f4bda align block16 基线下 C1
+  194/1024/2520/4096/8192 TTFT 0.261/0.556/1.652/2.424/4.798s →
+  0.223/0.526/1.428/2.167/4.264s 量级（C4 -7~15%）。
+- **block-size 512 默认（13B TP1）**：未指定 `--block-size` 时插件自动用 512
+  （serve 脚本同样默认）；消除 block16 的尾块整模 forward：194 C1 TTFT
+  0.267→0.172s、C4 0.793→0.709s、C8 1.167→1.041s、C16 2.164→2.013s、
+  C32 4.301→4.000s；2520 1.493→1.387s、4096 2.497→2.308s。block256/512/
+  1024/2048/4096 综合 512 最佳；prefix-off/mamba-none 冷 TTFT 无优势且丢缓存
+  （但 util0.90 下 state 并发 53 vs 26.5）；block256 让 194 无尾切但 2520 仍
+  3 forward；prefix-match-unit=1 在单 KV group 下被忽略。
+- **prefix caching（block512 align）**：2520 repeat/shared-suffix 命中 2048
+  tokens（TTFT 0.285/0.297 vs cold 1.351/1.358），8192 命中 6144（1.066/1.178
+  vs 4.410），4136 shared-half 命中 4096；194/1024 单 chunk 无命中。block512
+  在块粒度和缓存命中间取得较好平衡。
+- **prefill 私有 CUDA graph**：默认仅捕获 token 桶 16/32/64（max_seqs=1，
+  `RWKV7_USE_PREFILL_GRAPH=1`），用于尾块/短 prompt/prefix-hit 尾部；8 个
+  prompt（194..8192、repeat/shared）graph-vs-eager 输出/状态 0 差异；小桶
+  额外显存约 80MB、首次每桶捕获 ~0.3–0.4s；block512 下仅尾块触发（大部分
+  标准长度不触发，可 env 关闭）。
+- **大 T prefill GEMM**：13B TP1、未量化、bias-free、T>=1024 默认走
+  `torch.matmul`（env `RWKV7_USE_TORCH_PREFILL_GEMM=0` 回退）；长 prefill
+  GEMM 快约 3–12%，最终 C1 长 prompt TTFT -1.7~3.5%，PPL 不变（5.1346）。
+- **max_num_seqs / util**：maxseq16 下 util 0.88/0.95/0.97/0.98 基本一致；
+  maxseq24/32 使 C24 单波（out ~211 vs 146）、maxseq32 C32 out ~243–252 vs
+  maxseq16 ~174，但 C32 TPOT ~78–82ms vs 66–68ms；默认保持 16/0.90。需要
+  高并发吞吐时可选 `--max-num-seqs 32 --gpu-memory-utilization 0.95`（align）
+  或 `--max-num-seqs 32 --no-enable-prefix-caching --mamba-cache-mode none`
+  （util0.90 可达 32 并发，但无 prefix 命中）。`max_num_batched_tokens` 保持
+  2048（4096/8192 仅 C1 长 prompt +1–3%，C4 TTFT +4~18% 且 state cache 变小）。
+- V2 非 eager FULL_DECODE_ONLY 与 `--enforce-eager`（私有 decode+logits 图）
+  性能中性（C1 约 51ms 左右，GPU4 旧代码）；纯 eager 约 2x 慢。默认不传
+  `--enforce-eager`。V1/V2、3B TP2、13B TP4、TP1 单卡均在最终树 smoke 通过。
+- 前端/async scheduling：默认 async 开启；前端开销小；未作为瓶颈。
+
+### 9.4 量化（见 §8 与 /mnt/data/Codes/experiments/quant13b/REPORT.md）
+
+- 能力：ivcore11 + ixformer 0.7.0+corex.5.0.0.rc.3 上 W8A8 INT8 原生可用（需
+  `w8a8_shapes` import fallback）；FP8 走 torch 回退约慢 6x 不可用；W8A16
+  weight-only 仅 m=1 gemv 可用且无完整 vLLM 集成；W8A8 无 group/outlier scale；
+  W4A8/AWQ/GPTQ 未测。LoRA/embedding/lm_head/norm 保持 BF16。
+- 11 个 profile 实测（PPL 合并 6894 tokens；GSM8K-100）：`attn_ffn_no_edge_layers`
+  最优可选（PPL +1.53%、GSM8K 87% 持平、C1/C4/C16 TPOT 1.47x/1.37x/1.31x
+  于融合前 main；融合后实测见 §9.1）；`attn`/`ffn_value` 更保守（+1.05%/+0.53%，
+  ~1.1x）；`ffn_no_edge_layers` +1.14%/1.28x；`ffn` +4.36%/84%；full
+  +6.82%/79% 不推荐。跳过 layer0/60 FFN 是精度关键（FFN key 对 INT8 最敏感，
+  81% GSM8K；FFN value 仅 +0.53%）。
+- 推荐 checkpoint 已放在
+  `/hikscale/models/XiaoKe/Xiaoke-5-13B-2608-W8A8-ATTN_FFN_NOEDGE`（14G，可直接
+  用镜像标准 `vllm serve` 启动，无需 `--quantization`）；其他 profile 用
+  `scripts/quantize_xiaoke_w8a8.sh <输入> <输出> <profile>` 生成。量化改变
+  输出/精度，业务必须验收；默认仍 BF16。
+
+### 9.5 未采纳/负结果（可复现证据在各 agent REPORT/logs）
+
+- **torch.compile / vLLM compile**：Inductor 在 BI-V150 可用但小模型无收益
+  （MLP 0.91–0.94x、元素链 0.98–1.06x、decode toy 0.51x）；vLLM mode=1
+  STOCK_TORCH_COMPILE 在 ixformer 动态配置处被 Dynamo trace 失败；mode=3
+  VLLM_COMPILE 因模型无 `@support_torch_compile` 仅警告 no-op；完整接入需
+  custom op/metadata 重构，且 GEMM 占 88%、剩余非 GEMM 仅 ~2.8ms，理论上限
+  1–2%，不划算。
+- **LN+shift**：1-ulp 差导致少数 greedy 分叉，默认关（opt-in 省 0.55–0.9ms）。
+- **dense custom GEMV/multi-GEMV/bmm/multi-row A4**：均不敌 vendor 或显存不可行。
+- **prefix-match-unit=1**：单 KV group 下 hash_block_size=block_size，被忽略。
+- **W8A8 full/ffn、FP8、W8A16**：精度或性能不满足推荐标准。
+
+### 9.6 精度/复现口径与 env
+
+- 与旧 baseline 的 greedy 文本差异来自：prefill scan tiling 的归约顺序、A4/B4fast
+  与 vendor 的 fp32 累加顺序（均为 1-ulp 级）；fused state、sqrelu、行分块、
+  prefill graph/fastmm 与同树 OFF 逐位/0 logprob 差。最终 BF16 PPL +0.13%，
+  quant 推荐 profile PPL +1.43% vs 最终 BF16（GSM8K 持平）。
+- 需要逐位复现旧路径时：
+  `RWKV7_PREFILL_BV=8 RWKV7_PREFILL_WARPS=2 RWKV7_USE_FUSED_LORA=0
+  RWKV7_USE_FUSED_STATE=0 RWKV7_USE_TORCH_PREFILL_GEMM=0
+  RWKV7_USE_PREFILL_GRAPH=0`，并 `--block-size 16`。
+- 相关 env 默认：`RWKV7_USE_FUSED_LORA=1`、`RWKV7_USE_FUSED_LORA_B4=1`、
+  `RWKV7_FUSED_LORA_MAX_BATCH=4`、`RWKV7_USE_FUSED_STATE=1`、
+  `RWKV7_FUSED_STATE_MAX_BATCH=4`、`RWKV7_USE_FUSED_LN_SHIFT=0`、
+  `RWKV7_USE_PREFILL_GRAPH=1`、`RWKV7_PREFILL_GRAPH_SIZES=16,32,64`、
+  `RWKV7_PREFILL_GRAPH_MAX_SEQS=1`、`RWKV7_USE_TORCH_PREFILL_GEMM=1`、
+  `RWKV7_KKPRE_ROWS=4`、`RWKV7_EPILOGUE_ROWS=4`、`RWKV7_USE_TRITON_SQRELU=1`。
+- 测试：`/mnt/data/Codes/verify_all.sh` 覆盖 pytest（CPU reference/frontend/
+  attention backend）+ GPU kernel/graph/fusion/decode-batch-gate；另有
+  `rwkv7_cpu_reference_check.py` 3B/13B coverage。镜像最终验证日志
+  `/mnt/data/Codes/logs/image_final_bf16.log`、`image_final_quant.log`、
+  `image_final_*_bench2.json`；基准/配置原始数据在 `/mnt/data/Codes/logs/` 与
+  `/mnt/data/Codes/experiments/{sched13b,quant13b,fusion13b,prefill13b,kernels13b,compile13b}/`。
