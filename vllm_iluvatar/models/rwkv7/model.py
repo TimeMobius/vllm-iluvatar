@@ -2315,7 +2315,11 @@ class RWKV7ForCausalLM(nn.Module, HasInnerState, IsAttentionFree):
         self._cudagraph_full = bool(
             cg_mode is not None and cg_mode.has_full_cudagraphs()
         )
-        self._max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+        self._max_num_seqs = (
+            vllm_config.scheduler_config.max_num_seqs
+            if getattr(vllm_config, "scheduler_config", None) is not None
+            else 0
+        )
 
     def _capture_logits_graph(self, hidden_states: torch.Tensor):
         static_in = hidden_states.detach().clone()
