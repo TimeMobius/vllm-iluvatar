@@ -228,6 +228,14 @@ def test_prefill_shift_fusion():
         (cache.index_select(0, slot_ids) - initial_cache).abs().max().item(),
         0.0,
     )
+    # Separate store step writes each sequence's last token into the cache.
+    assert ops.rwkv7_prefill_shift_store(cache, slot_ids, x, cu)
+    last = (cu[1:] - 1).to(torch.long)
+    _ok(
+        "prefill shift store",
+        (cache.index_select(0, slot_ids) - x.index_select(0, last)).abs().max().item(),
+        0.0,
+    )
 
 
 def main() -> int:
