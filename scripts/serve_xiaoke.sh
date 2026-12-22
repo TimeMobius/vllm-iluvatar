@@ -14,17 +14,33 @@
 #   * Model Runner V2 (VLLM_USE_V2_MODEL_RUNNER=1)
 #   * 3B: TP=2 (C1 TPOT ~9.8ms), 13B: TP=4 (C1 TPOT ~21.7ms)
 #   * prefix caching with mamba_cache_mode=align
+#   * 13B TP=1 defaults to --block-size 512 (removes the block-16 194-token
+#     tail split while keeping prefix-cache state snapshots; measured TTFT
+#     0.267 -> 0.172s at 194 tokens and 1.493 -> 1.387s at 2520 tokens)
+#   * fused decode LoRA/T1-epilogue/sqrelu by default (batch-gated at <=4 so
+#     C8/C16 keep the vendor path); LN+shift is opt-in (1-ulp greedy drift)
 #   * plugin tokenizer/renderer (--tokenizer-mode rwkv), reasoning parser and
 #     tool parser ("rwkv"); no --trust-remote-code needed
 #   * vLLM full decode CUDA graphs (mode=NONE, cudagraph_mode=FULL_DECODE_ONLY)
 #     by default; prefill/mixed batches stay eager.  --enforce-eager is still
 #     available via RWKV7_ENFORCE_EAGER=1 (private decode/logits graphs remain).
 #
+# Optional W8A8 INT8 profiles (see scripts/quantize_xiaoke_w8a8.sh and
+# docs/rwkv7_xiaoke.md §8) are served by pointing the script at the quantized
+# checkpoint; the checkpoint config selects compressed-tensors automatically:
+#   RWKV7_MODEL_DIR=/hikscale/models/XiaoKe/Xiaoke-5-13B-2608-W8A8-ATTN_FFN_NOEDGE \
+#     RWKV7_TP_SIZE=1 RWKV7_SERVED_MODEL_NAME=xiaoke-5-13b-quant \
+#     scripts/serve_xiaoke.sh 13b
+#
 # Environment overrides:
 #   RWKV7_PREFIX_CACHING=0|1        (default 1, mamba_cache_mode=align)
 #   RWKV7_USE_V2=0|1                (default 1)
 #   RWKV7_ENFORCE_EAGER=0|1         (default 0; 1 disables vLLM CUDA graphs)
 #   RWKV7_TP_SIZE                   (default: 2 for 3b, 4 for 13b)
+#   RWKV7_MODEL_DIR                 override model directory (e.g. W8A8 profile)
+#   RWKV7_SERVED_MODEL_NAME         override --served-model-name
+#   RWKV7_BLOCK_SIZE                vLLM cache block size; default 512 for
+#                                   13B TP=1 with prefix caching, else vLLM default
 #   RWKV7_MAX_MODEL_LEN             (default 32768)
 #   RWKV7_MAX_NUM_SEQS              (default 16)
 #   RWKV7_MAX_NUM_BATCHED_TOKENS    (default 2048)
@@ -64,6 +80,13 @@ case "${MODEL_KIND}" in
     ;;
 esac
 
+if [[ -n "${RWKV7_MODEL_DIR:-}" ]]; then
+  MODEL_DIR="${RWKV7_MODEL_DIR}"
+fi
+if [[ -n "${RWKV7_SERVED_MODEL_NAME:-}" ]]; then
+  MODEL_NAME="${RWKV7_SERVED_MODEL_NAME}"
+fi
+
 if [[ ! -d "${MODEL_DIR}" ]]; then
   echo "ERROR: model directory not found: ${MODEL_DIR}" >&2
   exit 1
@@ -79,6 +102,10 @@ GPU_MEM_UTIL="${RWKV7_GPU_MEMORY_UTILIZATION:-0.90}"
 PORT="${RWKV7_PORT:-8000}"
 HOST="${RWKV7_HOST:-0.0.0.0}"
 USE_PLUGIN_FRONTEND="${RWKV7_USE_PLUGIN_FRONTEND:-1}"
+BLOCK_SIZE="${RWKV7_BLOCK_SIZE:-}"
+if [[ -z "${BLOCK_SIZE}" && "${MODEL_KIND,,}" == "13b" && "${TP_SIZE}" == "1" && "${PREFIX_CACHING}" == "1" ]]; then
+  BLOCK_SIZE=512
+fi
 
 if [[ "${USE_V2}" == "1" ]]; then
   export VLLM_USE_V2_MODEL_RUNNER=1
@@ -98,6 +125,9 @@ args=(
   --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS}"
   --gpu-memory-utilization "${GPU_MEM_UTIL}"
 )
+if [[ -n "${BLOCK_SIZE}" ]]; then
+  args+=(--block-size "${BLOCK_SIZE}")
+fi
 
 # Default: graph mode.  The plugin selects cudagraph_mode=FULL_DECODE_ONLY with
 # compilation mode NONE (full decode CUDA graphs without torch.compile) when
@@ -144,5 +174,5 @@ if [[ -n "${RWKV7_EXTRA_ARGS:-}" ]]; then
   args+=(${RWKV7_EXTRA_ARGS})
 fi
 
-echo "Launching vLLM for ${MODEL_NAME} (TP=${TP_SIZE}, V2=${USE_V2}, eager, prefix_caching=${PREFIX_CACHING}, frontend=${USE_PLUGIN_FRONTEND})"
+echo "Launching vLLM for ${MODEL_NAME} (TP=${TP_SIZE}, V2=${USE_V2}, eager=${RWKV7_ENFORCE_EAGER:-0}, prefix_caching=${PREFIX_CACHING}, block_size=${BLOCK_SIZE:-default}, frontend=${USE_PLUGIN_FRONTEND})"
 exec vllm "${args[@]}"
