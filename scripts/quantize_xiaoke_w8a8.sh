@@ -8,13 +8,19 @@
 # config.json and safetensors shards is written. Run inside the SDK container.
 #
 # Usage:
-#   scripts/quantize_xiaoke_w8a8.sh <input-model-dir> <output-dir> [full|attn|ffn]
+#   scripts/quantize_xiaoke_w8a8.sh <input-model-dir> <output-dir> \
+#     [full|attn|ffn|ffn_value|ffn_no_edge_layers|attn_ffn_value|attn_ffn_no_edge_layers]
 #
 # Profiles (W8A8: per-channel symmetric INT8 weights + per-token dynamic INT8
 # activations; LoRA / embedding / lm_head stay BF16):
-#   full : attn r/k/v/o + ffn key/value, 366 tensors, ~14 GiB  (max speed, largest quality cost)
-#   attn : attn r/k/v/o only,            244 tensors, ~21 GiB  (safest quality)
-#   ffn  : ffn key/value only,            122 tensors, ~18 GiB  (middle ground)
+#   full                     : attn r/k/v/o + ffn key/value, 366 tensors, ~14 GiB (max speed, quality cost)
+#   attn                     : attn r/k/v/o only,            244 tensors, ~21 GiB (safe quality)
+#   ffn                      : ffn key/value only,           122 tensors, ~18 GiB (PPL +4.4%)
+#   ffn_value                : ffn value only,                61 tensors, ~21 GiB (safest quality)
+#   ffn_no_edge_layers       : ffn key/value, skip layers 0/60, 118 tensors, ~18 GiB (PPL +1.1%)
+#   attn_ffn_value           : attn + ffn value,             305 tensors, ~18 GiB (PPL +1.4%)
+#   attn_ffn_no_edge_layers  : attn + ffn key/value, skip layers 0/60, 362 tensors, ~14 GiB
+#                              (recommended balance: PPL +1.5%, ~1.3-1.5x)
 #
 # Example:
 #   scripts/quantize_xiaoke_w8a8.sh \
@@ -29,7 +35,7 @@
 set -euo pipefail
 
 if [[ $# -lt 2 || $# -gt 3 ]]; then
-  echo "Usage: $0 <input-model-dir> <output-dir> [full|attn|ffn]" >&2
+  echo "Usage: $0 <input-model-dir> <output-dir> [full|attn|ffn|ffn_value|ffn_no_edge_layers|attn_ffn_value|attn_ffn_no_edge_layers]" >&2
   exit 2
 fi
 
@@ -41,8 +47,12 @@ case "${PROFILE}" in
   full) CONFIG_NAME=rwkv7_dense_w8a8 ;;
   attn) CONFIG_NAME=rwkv7_attn_w8a8 ;;
   ffn)  CONFIG_NAME=rwkv7_ffn_w8a8 ;;
+  ffn_value) CONFIG_NAME=rwkv7_ffn_value_w8a8 ;;
+  ffn_no_edge_layers) CONFIG_NAME=rwkv7_ffn_no_edge_layers_w8a8 ;;
+  attn_ffn_value) CONFIG_NAME=rwkv7_attn_ffn_value_w8a8 ;;
+  attn_ffn_no_edge_layers) CONFIG_NAME=rwkv7_attn_ffn_no_edge_layers_w8a8 ;;
   *)
-    echo "Unknown profile '${PROFILE}'; expected full, attn or ffn" >&2
+    echo "Unknown profile '${PROFILE}'; expected full, attn, ffn, ffn_value, ffn_no_edge_layers, attn_ffn_value or attn_ffn_no_edge_layers" >&2
     exit 2
     ;;
 esac

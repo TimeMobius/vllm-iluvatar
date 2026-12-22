@@ -273,47 +273,52 @@ TP=1/2/4、align/none）、prefix cache 与 `--enforce-eager` 私有 graph 路�
 ## 8. W8A8 INT8 权重量化（可选，非默认）
 
 本版本提供一个 opt-in 的离线 W8A8 INT8 路径；默认部署仍使用 BF16。
-量化只覆盖 dense Linear（`attn.r_proj/k_proj/v_proj/o_proj` 与
-`ffn.key/value`），LoRA、embedding、lm_head、norm 等保持 BF16。权重为
-per-channel 对称 INT8，激活为 per-token 动态对称 INT8（Compressed Tensors
-`format=iluvatar-mixed`，运行时方法 `IluCompressedTensorsW8A8Int8`）。
-当前 ixformer W8A8 kernel 只接受每输出通道一个权重 scale 与每条激活一个
-scale，没有 group scale / outlier 选项。ivcore11 上 FP8 kernel 会回退到 torch
-参考实现（实测约比 BF16 慢 6 倍），因此未采用 FP8。旧 ixformer 缺少
-`ixformer.inference.functions.w8a8_shapes` 时插件会自动回退到通用 `w8a8`
-facade（ivcore30 PERF 表不可用；ivcore11 本来就使用通用路径）。
+量化只覆盖 dense Linear（attention r/k/v/o、FFN key/value 的子集），LoRA、
+embedding、lm_head、norm 等保持 BF16。权重为 per-channel 对称 INT8，激活为
+per-token 动态对称 INT8（Compressed Tensors `format=iluvatar-mixed`，运行时
+方法 `IluCompressedTensorsW8A8Int8`）。当前 ixformer W8A8 kernel 只接受每输出
+通道一个权重 scale 与每条激活一个 scale，没有 group scale / outlier 选项。
+ivcore11 上 FP8 kernel 会回退到 torch 参考实现（实测约比 BF16 慢 6 倍），因此
+未采用 FP8。旧 ixformer 缺少 `ixformer.inference.functions.w8a8_shapes` 时插件
+会自动回退到通用 `w8a8` facade（ivcore30 PERF 表不可用；ivcore11 本来就使用
+通用路径）。
 
 ### 8.1 量化
 
 ```bash
 # 在 SDK 容器内；输入目录只读，输出目录为新 checkpoint
-scripts/quantize_xiaoke_w8a8.sh <input-model-dir> <output-dir> [full|attn|ffn]
+scripts/quantize_xiaoke_w8a8.sh <input-model-dir> <output-dir> <profile>
 
-# 13B full 示例
+# 13B 推荐 profile 示例
 scripts/quantize_xiaoke_w8a8.sh \
   /hikscale/models/XiaoKe/Xiaoke-5-13B-2608 \
-  /mnt/data/Codes/experiments/quant13b/models/Xiaoke-5-13B-2608-W8A8 full
+  /mnt/data/Codes/experiments/quant13b/models/Xiaoke-5-13B-2608-W8A8-ATTN_FFN_NOEDGE \
+  attn_ffn_no_edge_layers
 ```
 
 | profile | 量化模块 | tensor 数 | 13B 输出大小 | 13B 加载权重 | 可用 KV/state cache |
 | --- | --- | ---: | ---: | ---: | ---: |
 | BF16（基线） | 无 | 0 | — | 24.73 GiB | 3.26 GiB |
 | `attn` | attn r/k/v/o | 244 | 21 GiB | 20.94 GiB | 6.89 GiB |
-| `ffn` | ffn key/value | 122 | 18 GiB | 17.11 GiB | 10.89 GiB |
-| `full` | attn r/k/v/o + ffn key/value | 366 | 14 GiB | 13.32 GiB | 14.51 GiB |
+| `attn_ffn_value` | attn r/k/v/o + ffn value | 305 | 18 GiB | 17.13 GiB | 10.70 GiB |
+| `attn_ffn_no_edge_layers` | attn r/k/v/o + ffn key/value（跳过 layer 0/60） | 362 | 14 GiB | 13.57 GiB | 14.26 GiB |
+| `ffn` | ffn key/value（全部层） | 122 | 18 GiB | 17.11 GiB | 10.89 GiB |
+| `ffn_no_edge_layers` | ffn key/value（跳过 layer 0/60） | 118 | 18 GiB | 17.36 GiB | 10.64 GiB |
+| `ffn_value` | ffn value only | 61 | 21 GiB | 20.92 GiB | 7.08 GiB |
+| `full` | attn r/k/v/o + ffn key/value（全部层） | 366 | 14 GiB | 13.32 GiB | 14.51 GiB |
 
-13B 离线量化约 30–40 秒（`work_device=true`，在 GPU 上完成按通道量化）。
-输出 checkpoint 自带 `quantization_config`，启动时无需 `--quantization`，也
-不需要旧量化环境变量。配置与规则位于
-`examples/iluvatar-compressed-tensors/{configs,rules}/rwkv7_{dense,attn,ffn}_w8a8.json`。
-ivcore11 上主投影的 N/K 均为 64 的倍数，W8A8 scheme 在 `PERF` 模式下自动
-选择 NN 布局；config 中的 `gemm_format` 字段不会改变这一自动选择。
+13B 离线量化约 30–40 秒（`work_device=true`，在 GPU 上完成按通道量化）。输出
+checkpoint 自带 `quantization_config`，启动时无需 `--quantization`，也不需要
+旧量化环境变量。配置与规则位于
+`examples/iluvatar-compressed-tensors/{configs,rules}/rwkv7_*_w8a8.json`。
+ivcore11 上主投影的 N/K 均为 64 的倍数，W8A8 scheme 在 `PERF` 模式下自动选择
+NN 布局；config 中的 `gemm_format` 字段不会改变这一自动选择。
 
 ### 8.2 启动
 
 ```bash
 PYTHONPATH=<vllm-iluvatar 工作树> VLLM_USE_V2_MODEL_RUNNER=1 \
-vllm serve /path/to/Xiaoke-5-13B-2608-W8A8 \
+vllm serve /path/to/Xiaoke-5-13B-2608-W8A8-ATTN_FFN_NOEDGE \
   --served-model-name xiaoke-5-13b-w8a8 --host 0.0.0.0 --port 8203 \
   --dtype bfloat16 --tensor-parallel-size 1 \
   --max-model-len 32768 --max-num-seqs 16 --gpu-memory-utilization 0.90 \
@@ -322,11 +327,12 @@ vllm serve /path/to/Xiaoke-5-13B-2608-W8A8 \
 ```
 
 实测（13B TP1，GPU3，vLLM 0.27.1，main `83e808b` + 后续 lossless decode
-优化）：full 权重加载 13.32 GiB / 约 11 秒；full-decode CUDA graph
-（`FULL_DECODE_ONLY`）正常捕获 5 个 batch size（约 2 秒）；prefix cache align
-精确重复 907 token 的 TTFT 从 0.477 s 降到 0.125 s；C16 并发 16/16 成功。
-可用 KV/state cache 由 BF16 的 3.26 GiB 增加到 14.51 GiB，为更大并发或更长
-上下文留出余量（本次未测试 `max-num-seqs > 16`）。
+优化）：各量化 profile 都能启动并完成 C16（16/16）；full-decode CUDA graph
+（`FULL_DECODE_ONLY`）正常捕获（约 1–2 秒）；prefix cache align 在 full 上
+精确重复 907 token 的 TTFT 从 0.477 s 降到 0.125 s。推荐 profile
+`attn_ffn_no_edge_layers` 权重 13.57 GiB、可用 KV/state cache 14.26 GiB
+（BF16 3.26 GiB），为更大并发或更长上下文留出余量（本次未测试
+`max-num-seqs > 16`）。
 
 ### 8.3 精度与速度（实测）
 
@@ -334,16 +340,24 @@ GSM8K 为 100 题 zero-shot、`enable_thinking=false`、`temperature=0`；PPL �
 prompt_logprobs 加权结果（原 9 段 + 额外 7 段 held-out 文本，共 6894 个
 scored tokens）：
 
-| profile | PPL 原 9 段 | PPL 额外 7 段 | 合并 PPL | GSM8K (n=100) |
-| --- | ---: | ---: | ---: | ---: |
-| BF16 | 4.999 | 5.238 | 5.128 | 87% |
-| `attn` | 5.043 (+0.9%) | 5.300 (+1.2%) | 5.182 (+1.05%) | 90% |
-| `ffn` | 5.226 (+4.5%) | 5.458 (+4.2%) | 5.351 (+4.36%) | 84% |
-| `full` | 5.408 (+8.2%) | 5.536 (+5.7%) | 5.478 (+6.82%) | 79% |
+| profile | 合并 PPL | 相对 BF16 | GSM8K (n=100) | marked | truncated |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BF16 | 5.128 | — | 87% | 97/100 | 1 |
+| `attn` | 5.182 | +1.05% | 90% | 99/100 | 0 |
+| `attn_ffn_value` | 5.202 | +1.44% | 90% | 98/100 | 1 |
+| `attn_ffn_no_edge_layers` | 5.206 | +1.53% | 87% | 98/100 | 1 |
+| `ffn` | 5.351 | +4.36% | 84% | 87/100 | 7 |
+| `ffn_no_edge_layers` | 5.186 | +1.14% | 86% | 91/100 | 6 |
+| `ffn_value` | 5.155 | +0.53% | 88% | 88/100 | 6 |
+| `full` | 5.478 | +6.82% | 79% | 83/100 | 12 |
 
 GSM8K 100 题噪声较大（未配对 95% CI 约 ±9–10 个百分点）；`full` 的 8 个点
 下降同时伴随 12 次截断（BF16 为 1 次）、83 次 `####` 标记（BF16 为 97 次），
-结合 PPL +6.8% 判断为真实退化，而非纯采样噪声。
+结合 PPL +6.8% 判断为真实退化。`ffn_key`（仅 key，61 tensors）实测合并 PPL
++3.30%、GSM8K 81%，而 `ffn_value` 仅 +0.53%/88%：FFN value 投影对 INT8 更
+鲁棒；FFN 全部层 +4.36% → 跳过 layer 0/60 后仅 +1.14%，说明这两层的 FFN
+量化是 FFN 误差的主要来源。`attn_ffn_no_edge_layers` 同时量化了几乎全部权重
+（362/366）却只有 +1.53% PPL，且 GSM8K 与 BF16 持平。
 
 速度（同机同脚本，C1/C4/C16，32 output tokens，唯一 prompt tag，warmup）：
 
@@ -351,16 +365,25 @@ GSM8K 100 题噪声较大（未配对 95% CI 约 ±9–10 个百分点）；`ful
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | BF16 | 51.13 ms | 53.90 ms | 59.64 ms | 1.00x | 1.00x | 1.00x |
 | `attn` | 45.80 ms | 49.98 ms | 56.16 ms | 1.12x | 1.08x | 1.06x |
+| `attn_ffn_value` | 38.38 ms | 43.74 ms | 48.84 ms | 1.33x | 1.23x | 1.22x |
+| `attn_ffn_no_edge_layers` | 34.71 ms | 39.21 ms | 45.55 ms | 1.47x | 1.37x | 1.31x |
 | `ffn` | 39.68 ms | 43.52 ms | 49.69 ms | 1.29x | 1.24x | 1.20x |
+| `ffn_no_edge_layers` | 39.89 ms | 43.85 ms | 50.14 ms | 1.28x | 1.23x | 1.19x |
+| `ffn_value` | 45.71 ms | 49.69 ms | 56.11 ms | 1.12x | 1.08x | 1.06x |
 | `full` | 33.04 ms | 37.79 ms | 43.98 ms | 1.55x | 1.43x | 1.36x |
 
-C1 TTFT：BF16 0.266 s、`attn` 0.258 s、`ffn` 0.237 s、`full` 0.259 s。
-长 prefill（非重复中文文本，约 1.6k–2.4k tokens）下 `full` 的 TTFT 约为 BF16
-的 0.6–0.66 倍（1.5–1.7x 加速）；`attn` 约 0.83 倍、`ffn` 约 0.71 倍。
-共享机器上并发 TTFT 和吞吐波动较大（尤其 C16），数字应在目标部署环境复测。
+C1 TTFT：BF16 0.266 s、`attn` 0.258 s、`attn_ffn_value` 0.246 s、
+`attn_ffn_no_edge_layers` 0.245 s、`full` 0.259 s。长 prefill（非重复中文文本，
+约 2.36k tokens）TTFT：BF16 1.630 s；`attn` 1.356 s；`attn_ffn_value` 1.172 s；
+`attn_ffn_no_edge_layers` 0.964 s；`full` 0.976 s（`attn_ffn_no_edge_layers`
+与 full 基本持平，约 1.7x 加速）。共享机器上并发 TTFT 和吞吐波动较大（尤其
+C16），数字应在目标部署环境复测。
 
-结论：BF16 仍是默认；`attn` 最安全（PPL +1%、GSM8K 在噪声内、约 1.1x）；
-`ffn` 适合愿意接受约 4% PPL / 3 个 GSM8K 点代价、追求 1.2–1.3x 的场景；
-`full` 有 1.4–1.55x 的 decode 收益和明显的内存余量，但有可观的精度风险
-（+6.8% 合并 PPL、GSM8K -8 点），只能作为 opt-in 并在业务数据上验收。
-
+结论：BF16 仍是默认。推荐的可选 profile 是 **`attn_ffn_no_edge_layers`**
+（362 tensors，PPL +1.53%，GSM8K 87% 与 BF16 持平，C1/C4/C16 TPOT
+1.47x/1.37x/1.31x，长 prefill 约 1.7x，显存 13.57 GiB）；它比 full W8A8
+仅慢约 5%，却把 PPL 增幅从 +6.82% 降到 +1.53%。若需要更保守，可选
+`attn`（PPL +1.05%，GSM8K 90%，约 1.1x）或 `ffn_value`（PPL +0.53%，
+GSM8K 88%，约 1.1x）。`full`/`ffn` 仍保留但不再推荐：`full` 有可观的精度
+风险，`ffn` 的收益被 `ffn_no_edge_layers`/`attn_ffn_no_edge_layers` 取代。
+所有量化 profile 都只能 opt-in，并在业务数据上验收。
