@@ -490,17 +490,36 @@ C8 0.704s/38.15ms/135.4；C16 1.307s/41.64ms/195.0。最终树 PPL 5.2081
 - **大 T prefill GEMM**：13B TP1、未量化、bias-free、T>=1024 默认走
   `torch.matmul`（env `RWKV7_USE_TORCH_PREFILL_GEMM=0` 回退）；长 prefill
   GEMM 快约 3–12%，最终 C1 长 prompt TTFT -1.7~3.5%，PPL 不变（5.1346）。
-- **max_num_seqs / util**：maxseq16 下 util 0.88/0.95/0.97/0.98 基本一致；
-  maxseq24/32 使 C24 单波（out ~211 vs 146）、maxseq32 C32 out ~243–252 vs
-  maxseq16 ~174，但 C32 TPOT ~78–82ms vs 66–68ms；默认保持 16/0.90。需要
-  高并发吞吐时可选 `--max-num-seqs 32 --gpu-memory-utilization 0.95`（align）
-  或 `--max-num-seqs 32 --no-enable-prefix-caching --mamba-cache-mode none`
-  （util0.90 可达 32 并发，但无 prefix 命中）。`max_num_batched_tokens` 保持
-  2048（4096/8192 仅 C1 长 prompt +1–3%，C4 TTFT +4~18% 且 state cache 变小）。
-- V2 非 eager FULL_DECODE_ONLY 与 `--enforce-eager`（私有 decode+logits 图）
-  性能中性（C1 约 51ms 左右，GPU4 旧代码）；纯 eager 约 2x 慢。默认不传
-  `--enforce-eager`。V1/V2、3B TP2、13B TP4、TP1 单卡均在最终树 smoke 通过。
-- 前端/async scheduling：默认 async 开启；前端开销小；未作为瓶颈。
+- **max_num_seqs / util（sched13b 最终矩阵，GPU4，main d947b47）**：默认
+  maxseq16/util0.90：C1_128 TPOT 46.91ms，32-tok horizon C1/C4/C8/C16/C32
+  = 46.95/51.84/57.55/60.62/70.98ms；cold TTFT 194=0.163s、1024=0.526s、
+  2520=1.298s、4096=2.093s、8192=4.201s（prefill 图+fastmm 将 8192 从
+  4.587 降到 4.201s）；state 3.30GiB/27 seq；64-tok 聚合 C8≈110、C16≈176
+  tok/s。maxseq16 下 util 0.88/0.95/0.97/0.98 性能一致（state 2.65/4.89/
+  5.54/5.85GiB，21.5/27/40/45.5 seq）。**C24 单波**：maxseq24+util0.90
+  C24 out≈211（TPOT 71ms）、C32 171；**C32 高吞吐**：maxseq32+util0.95
+  （4.90GiB/40 seq）C32 out≈243（TPOT 81.5ms，TTFT 3.17s）、C24 209；
+  **无缓存最大并发**：prefix-off/mamba-none+maxseq32+util0.90 可达 54 seq，
+  C32 out≈252（无 prefix 命中，cold TTFT 与 block512 相同）。默认保持
+  16/0.90；按需用上述高并发 profile。W8A8 推荐 profile 在 util0.95/
+  maxseq32 下也 fit（KV 15.9GiB、4,292,608 tokens）：C16 44.6ms/187、
+  C24 62.1ms/200、C32 71.9ms/222（32/32），默认 maxseq16/u0.90 在 C16
+  仍更快（41.6ms/195），maxseq32 作为高并发可选。
+  `max_num_batched_tokens` 保持 2048（4096/8192 仅 C1 长 prompt +1–3%，
+  C4 TTFT +4~18% 且 state cache 变小）。
+- **V2 非 eager vs eager 图**：sched 实测 non-eager 与 `--enforce-eager`+
+  `compnone` 性能中性（c1_128 51.06/51.21/51.25ms，C8–C32 噪声内），非 eager
+  还少占一个 state block（3.26/26.5 vs 3.33/27.5）；纯 eager 约 2x 慢；V1
+  比 V2 慢约 2–4%。默认不传 `--enforce-eager`。V1/V2、3B TP2、13B TP4、
+  13B TP1 均 smoke 通过。
+- **capture/padding**：默认捕获尺寸即可；自定义/密集 1..24/eager exact-B
+  差异 ~1–2%（C6 57.2→56.3–56.5ms、C20 68.2→67.5–67.8ms），dense 需
+  5s 捕获+0.14GiB，不值得。
+- **前端**：插件 full tokenizer+renderer+reasoning/tools 与 tokenizer-only/
+  no-tools/checkpoint tokenizer 在 C1 TPOT（46.7–47.0ms）、TTFT 194
+  （0.163–0.165s）、8192（4.18–4.23s）上完全在噪声内；tokenizer/template
+  CPU 约 1ms/0.06ms，不是瓶颈。async scheduling 默认开启；maxlen/bt/async/
+  mixed 细扫未跑（bt2048 保守）。
 
 ### 9.4 量化（见 §8 与 /mnt/data/Codes/experiments/quant13b/REPORT.md）
 
