@@ -83,12 +83,16 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm_iluvatar.models.rwkv7.configuration_rwkv7 import RWKV7Config
 from vllm_iluvatar.models.rwkv7.triton_ops import (
     HAS_TRITON,
+    rwkv7_decode_add_ln_shift_mix_k,
     rwkv7_decode_fused_available,
+    rwkv7_decode_ln_shift_mix6,
     rwkv7_decode_shift_mix6,
+    rwkv7_decode_t1_epilogue_cache,
     rwkv7_decode_shift_mix_k,
     rwkv7_epilogue,
     rwkv7_kk_pre,
     rwkv7_lora_a4,
+    rwkv7_lora_decode,
     rwkv7_mix6,
     rwkv7_prefill_shift_mix6,
     rwkv7_prefill_shift_mix_k,
@@ -533,13 +537,13 @@ class RWKV7Attention(nn.Module):
         )
 
     def _fused_lora_a_weights(self):
-        """Cached (w_a, a_a, v_a, g_a) LoRA first-stage weights.
+        """Cached LoRA weights for the fused decode kernels.
 
-        The fused A4 kernel batches the four first-stage projections and
-        folds the tanh/sigmoid activations.  Only decode-sized bf16 batches on
-        TP=1 with the regular XiaoKe shapes take this path; everything else
-        (prefill, other dtypes, TP>1, layer 0 without v_lora) uses the vendor
-        projections unchanged.
+        Returns ``(w_a, w_b, w_bias, a_a, a_b, a_bias, v_a, v_b, v_bias,
+        g_a, g_b)`` or None when the fused path is unavailable.  Only
+        decode-sized bf16 batches on TP=1 with the regular XiaoKe shapes take
+        this path; everything else (prefill, other dtypes, TP>1, layer 0
+        without v_lora) uses the vendor projections unchanged.
         """
         cached = getattr(self, "_fused_lora_a", None)
         if cached is None:
@@ -553,20 +557,52 @@ class RWKV7Attention(nn.Module):
                 and self.hidden_size <= 8192
             ):
                 try:
-                    weights = (
+                    a_weights = (
                         self.w_lora.lora[0].weight,
                         self.a_lora.lora[0].weight,
                         self.v_lora.lora[0].weight,
                         self.g_lora.lora[0].weight,
                     )
-                    if all(
-                        w.dtype == torch.bfloat16
-                        and w.ndim == 2
-                        and w.shape[1] == self.hidden_size
-                        and w.is_contiguous()
-                        for w in weights
+                    b_weights = (
+                        self.w_lora.lora[2].weight,
+                        self.a_lora.lora[2].weight,
+                        self.v_lora.lora[2].weight,
+                        self.g_lora.lora[2].weight,
+                    )
+                    biases = (
+                        self.w_lora.lora[2].bias,
+                        self.a_lora.lora[2].bias,
+                        self.v_lora.lora[2].bias,
+                    )
+                    if (
+                        all(
+                            w.dtype == torch.bfloat16
+                            and w.ndim == 2
+                            and w.shape[1] == self.hidden_size
+                            and w.is_contiguous()
+                            for w in a_weights
+                        )
+                        and all(
+                            w.dtype == torch.bfloat16
+                            and w.ndim == 2
+                            and w.shape[0] == self.value_dim
+                            and w.is_contiguous()
+                            for w in b_weights
+                        )
+                        and all(
+                            b is not None
+                            and b.dtype == torch.bfloat16
+                            and b.shape == (self.value_dim,)
+                            and b.is_contiguous()
+                            for b in biases
+                        )
                     ):
-                        cached = weights
+                        cached = (
+                            a_weights[0], b_weights[0], biases[0],
+                            a_weights[1], b_weights[1], biases[1],
+                            a_weights[2], b_weights[2], biases[2],
+                            a_weights[3], b_weights[3],
+                        )
                 except AttributeError:
                     cached = False
             self._fused_lora_a = cached
@@ -581,6 +617,8 @@ class RWKV7Attention(nn.Module):
         xa: torch.Tensor,
         xg: torch.Tensor,
         v_first: torch.Tensor | None,
+        *,
+        with_kk: bool = True,
     ):
         """Decode projection with the fused LoRA A4 + folded-epilogue path."""
         r, _ = self.r_proj(xr)
@@ -597,25 +635,41 @@ class RWKV7Attention(nn.Module):
             and xw.ndim == 2
             and 0 < xw.shape[0] <= 16
         ):
-            phi = rwkv7_lora_a4(xw, xa, xv, xg, *weights)
-            if phi is not None:
-                wh, ah, vh, gh = phi
-                w_out, _ = self.w_lora.lora[2](wh)
-                a_out, _ = self.a_lora.lora[2](ah)
-                v_out, _ = self.v_lora.lora[2](vh)
-                g, _ = self.g_lora.lora[2](gh)
-                v_lerp = rwkv7_v_sigmoid_lerp(v_out, v, v_first)
-                if v_lerp is not None:
-                    v = v_lerp
-                    w = w_out
-                    a = a_out
-                    raw_w = True
-                    raw_a = True
-                else:
-                    v = torch.lerp(v, v_first, v_out.sigmoid())
-                    w = LOG_DECAY_SCALE * w_out.sigmoid()
-                    a = a_out.sigmoid()
-                fused_done = True
+            if xw.shape[0] == 1:
+                full = rwkv7_lora_decode(
+                    xw, xa, xv, xg,
+                    weights[0], weights[1], weights[2],
+                    weights[3], weights[4], weights[5],
+                    weights[6], weights[7], weights[8],
+                    weights[9], weights[10],
+                    v, v_first,
+                )
+                if full is not None:
+                    w, a, v, g = full
+                    fused_done = True
+            if not fused_done:
+                phi = rwkv7_lora_a4(
+                    xw, xa, xv, xg,
+                    weights[0], weights[3], weights[6], weights[9],
+                )
+                if phi is not None:
+                    wh, ah, vh, gh = phi
+                    w_out, _ = self.w_lora.lora[2](wh)
+                    a_out, _ = self.a_lora.lora[2](ah)
+                    v_out, _ = self.v_lora.lora[2](vh)
+                    g, _ = self.g_lora.lora[2](gh)
+                    v_lerp = rwkv7_v_sigmoid_lerp(v_out, v, v_first)
+                    if v_lerp is not None:
+                        v = v_lerp
+                        w = w_out
+                        a = a_out
+                        raw_w = True
+                        raw_a = True
+                    else:
+                        v = torch.lerp(v, v_first, v_out.sigmoid())
+                        w = LOG_DECAY_SCALE * w_out.sigmoid()
+                        a = a_out.sigmoid()
+                    fused_done = True
         if fused_done:
             v_first_out = v_first
         else:
@@ -640,6 +694,10 @@ class RWKV7Attention(nn.Module):
         k_a = self.k_a[self.key_start : self.key_end].view(
             self.local_num_heads, self.head_dim
         )
+        if not with_kk:
+            return (
+                r, w, k, v, None, a, g, v_first_out, raw_w, raw_a,
+            )
         fused = rwkv7_kk_pre(k, k_k, a, k_a, sigmoid_a=raw_a)
         if fused is not None:
             k, kk = fused
@@ -999,6 +1057,75 @@ class RWKV7Attention(nn.Module):
         )
         if mixed is None:
             return None
+        return self.forward_decode_cache_fused_mixed(
+            mixed, slot_ids, recurrent_cache, v_first, has_initial=has_initial
+        )
+
+    def forward_decode_cache_fused_mixed(
+        self,
+        mixed,
+        slot_ids: torch.Tensor,
+        recurrent_cache: torch.Tensor,
+        v_first: torch.Tensor | None,
+        has_initial: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Decode attention with shift/mix already produced by a fused kernel."""
+        if _env_flag("RWKV7_USE_FUSED_STATE", True):
+            (
+                r, w, k_raw, v, _kk, a, g, v_first_out, raw_w, raw_a,
+            ) = self._project_decode(*mixed, v_first, with_kk=False)
+            k_k = self.k_k[self.key_start : self.key_end].view(
+                self.local_num_heads, self.head_dim
+            )
+            k_a = self.k_a[self.key_start : self.key_end].view(
+                self.local_num_heads, self.head_dim
+            )
+            r_k, norm_weight, norm_bias = self._local_epilogue_params()
+            out = rwkv7_decode_t1_epilogue_cache(
+                recurrent_cache,
+                slot_ids,
+                w,
+                k_raw,
+                a,
+                k_k,
+                k_a,
+                v,
+                r,
+                g,
+                r_k,
+                norm_weight,
+                norm_bias,
+                self.g_norm.eps,
+                has_initial=has_initial,
+                sigmoid_w=raw_w,
+                sigmoid_a=raw_a,
+            )
+            if out is not None:
+                output, _ = self.o_proj(out)
+                return output, v_first_out
+            # Fallback: run kk_pre and the separate state/epilogue kernels
+            # from the already computed raw projection outputs.
+            fused = rwkv7_kk_pre(k_raw, k_k, a, k_a, sigmoid_a=raw_a)
+            if fused is not None:
+                k, kk = fused
+            else:
+                if raw_a:
+                    a = a.sigmoid()
+                    raw_a = False
+                k_f = k_raw.float()
+                kk = F.normalize(k_f * k_k.float(), dim=-1, p=2.0)
+                k = k_f * (1 + (a.float() - 1) * k_a.float())
+            recurrent_output = rwkv7_recurrent_t1_cache(
+                recurrent_cache, slot_ids, w, kk, a, k, v, r,
+                has_initial=has_initial,
+                sigmoid_w=raw_w, sigmoid_a=raw_a,
+            )
+            if recurrent_output is None:
+                return None
+            output = self._finalize(
+                recurrent_output, r, k, v, g, mixed[0].dtype
+            )
+            return output, v_first_out
         (
             r, w, k, v, kk, a, g, v_first_out, raw_w, raw_a,
         ) = self._project_decode(*mixed, v_first)
@@ -1010,7 +1137,7 @@ class RWKV7Attention(nn.Module):
         if recurrent_output is None:
             return None
         output = self._finalize(
-            recurrent_output, r, k, v, g, hidden_states.dtype
+            recurrent_output, r, k, v, g, mixed[0].dtype
         )
         return output, v_first_out
 
@@ -1425,24 +1552,71 @@ class RWKV7Block(nn.Module, MambaBase):
             residual = hidden_states
             if self.pre_norm is not None:
                 residual = self.pre_norm(residual)
-            attn_input = self.attn_norm(residual)
-            attn_out_vf = self.attn.forward_decode_cache_fused(
-                attn_input,
-                self.kv_cache[0],
-                slot_ids,
-                self.kv_cache[1],
-                v_first,
-                has_initial=has_initial,
-            )
-            if attn_out_vf is not None:
-                hidden_mid = residual + attn_out_vf[0]
-                ffn_input = self.ffn_norm(hidden_mid)
-                ffn_out = self.ffn.forward_decode_cache_fused(
-                    ffn_input,
-                    self.kv_cache[2],
+            attn_out_vf = None
+            use_ln_shift = _env_flag("RWKV7_USE_FUSED_LN_SHIFT", True)
+            if use_ln_shift:
+                attn_mixed = rwkv7_decode_ln_shift_mix6(
+                    residual,
+                    self.attn_norm.weight,
+                    self.attn_norm.bias,
+                    self.attn_norm.eps,
+                    self.kv_cache[0],
                     slot_ids,
+                    self.attn.x_r.squeeze(0).squeeze(0),
+                    self.attn.x_w.squeeze(0).squeeze(0),
+                    self.attn.x_k.squeeze(0).squeeze(0),
+                    self.attn.x_v.squeeze(0).squeeze(0),
+                    self.attn.x_a.squeeze(0).squeeze(0),
+                    self.attn.x_g.squeeze(0).squeeze(0),
                     has_initial=has_initial,
                 )
+                if attn_mixed is not None:
+                    attn_out_vf = self.attn.forward_decode_cache_fused_mixed(
+                        attn_mixed,
+                        slot_ids,
+                        self.kv_cache[1],
+                        v_first,
+                        has_initial=has_initial,
+                    )
+            if attn_out_vf is None:
+                attn_input = self.attn_norm(residual)
+                attn_out_vf = self.attn.forward_decode_cache_fused(
+                    attn_input,
+                    self.kv_cache[0],
+                    slot_ids,
+                    self.kv_cache[1],
+                    v_first,
+                    has_initial=has_initial,
+                )
+            if attn_out_vf is not None:
+                hidden_mid = None
+                ffn_mixed = None
+                if use_ln_shift:
+                    fused_ffn = rwkv7_decode_add_ln_shift_mix_k(
+                        residual,
+                        attn_out_vf[0],
+                        self.ffn_norm.weight,
+                        self.ffn_norm.bias,
+                        self.ffn_norm.eps,
+                        self.kv_cache[2],
+                        slot_ids,
+                        self.ffn.x_k,
+                        has_initial=has_initial,
+                    )
+                    if fused_ffn is not None:
+                        hidden_mid, ffn_mixed = fused_ffn
+                if ffn_mixed is not None:
+                    ffn_out = self.ffn._apply_ffn(ffn_mixed)
+                else:
+                    if hidden_mid is None:
+                        hidden_mid = residual + attn_out_vf[0]
+                    ffn_input = self.ffn_norm(hidden_mid)
+                    ffn_out = self.ffn.forward_decode_cache_fused(
+                        ffn_input,
+                        self.kv_cache[2],
+                        slot_ids,
+                        has_initial=has_initial,
+                    )
                 if ffn_out is not None:
                     return hidden_mid + ffn_out, attn_out_vf[1]
                 raise RuntimeError(
