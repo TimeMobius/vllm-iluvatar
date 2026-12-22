@@ -264,8 +264,103 @@ TP=1/2/4、align/none）、prefix cache 与 `--enforce-eager` 私有 graph 路�
 - 非 eager 模式在启动时捕获 decode graph（3B/13B 约数秒、图内存约 0.02 GiB）；
   eager 模式私有 graph 对每个新 batch size 首次捕获有约 0.2–0.3s 开销。
 - 非 eager 模式下 prefill/mixed 批仍走 eager。
-- 未做权重量化；当前 decode 已接近 BI-V150 bf16 权重读取带宽下限。
+- 默认仍为 BF16；可选 W8A8 INT8 离线量化见 §8，量化改变输出，需按业务验收。
 - prefill 仍有许多小算子与 Python 开销；prefill 图/更激进的 chunked scan
   需在真实业务形状上进一步验证精度与收益。
 - vLLM compile / piecewise graph 未适配（保持 mode=NONE + full-decode graph）。
 - 13B 模板选型与 k8s 5.0.0 监控组件升级是部署侧后续事项。
+
+## 8. W8A8 INT8 权重量化（可选，非默认）
+
+本版本提供一个 opt-in 的离线 W8A8 INT8 路径；默认部署仍使用 BF16。
+量化只覆盖 dense Linear（`attn.r_proj/k_proj/v_proj/o_proj` 与
+`ffn.key/value`），LoRA、embedding、lm_head、norm 等保持 BF16。权重为
+per-channel 对称 INT8，激活为 per-token 动态对称 INT8（Compressed Tensors
+`format=iluvatar-mixed`，运行时方法 `IluCompressedTensorsW8A8Int8`）。
+当前 ixformer W8A8 kernel 只接受每输出通道一个权重 scale 与每条激活一个
+scale，没有 group scale / outlier 选项。ivcore11 上 FP8 kernel 会回退到 torch
+参考实现（实测约比 BF16 慢 6 倍），因此未采用 FP8。旧 ixformer 缺少
+`ixformer.inference.functions.w8a8_shapes` 时插件会自动回退到通用 `w8a8`
+facade（ivcore30 PERF 表不可用；ivcore11 本来就使用通用路径）。
+
+### 8.1 量化
+
+```bash
+# 在 SDK 容器内；输入目录只读，输出目录为新 checkpoint
+scripts/quantize_xiaoke_w8a8.sh <input-model-dir> <output-dir> [full|attn|ffn]
+
+# 13B full 示例
+scripts/quantize_xiaoke_w8a8.sh \
+  /hikscale/models/XiaoKe/Xiaoke-5-13B-2608 \
+  /mnt/data/Codes/experiments/quant13b/models/Xiaoke-5-13B-2608-W8A8 full
+```
+
+| profile | 量化模块 | tensor 数 | 13B 输出大小 | 13B 加载权重 | 可用 KV/state cache |
+| --- | --- | ---: | ---: | ---: | ---: |
+| BF16（基线） | 无 | 0 | — | 24.73 GiB | 3.26 GiB |
+| `attn` | attn r/k/v/o | 244 | 21 GiB | 20.94 GiB | 6.89 GiB |
+| `ffn` | ffn key/value | 122 | 18 GiB | 17.11 GiB | 10.89 GiB |
+| `full` | attn r/k/v/o + ffn key/value | 366 | 14 GiB | 13.32 GiB | 14.51 GiB |
+
+13B 离线量化约 30–40 秒（`work_device=true`，在 GPU 上完成按通道量化）。
+输出 checkpoint 自带 `quantization_config`，启动时无需 `--quantization`，也
+不需要旧量化环境变量。配置与规则位于
+`examples/iluvatar-compressed-tensors/{configs,rules}/rwkv7_{dense,attn,ffn}_w8a8.json`。
+ivcore11 上主投影的 N/K 均为 64 的倍数，W8A8 scheme 在 `PERF` 模式下自动
+选择 NN 布局；config 中的 `gemm_format` 字段不会改变这一自动选择。
+
+### 8.2 启动
+
+```bash
+PYTHONPATH=<vllm-iluvatar 工作树> VLLM_USE_V2_MODEL_RUNNER=1 \
+vllm serve /path/to/Xiaoke-5-13B-2608-W8A8 \
+  --served-model-name xiaoke-5-13b-w8a8 --host 0.0.0.0 --port 8203 \
+  --dtype bfloat16 --tensor-parallel-size 1 \
+  --max-model-len 32768 --max-num-seqs 16 --gpu-memory-utilization 0.90 \
+  --tokenizer-mode rwkv --reasoning-parser rwkv --tool-call-parser rwkv \
+  --enable-auto-tool-choice --enable-prefix-caching --mamba-cache-mode align
+```
+
+实测（13B TP1，GPU3，vLLM 0.27.1，main `83e808b` + 后续 lossless decode
+优化）：full 权重加载 13.32 GiB / 约 11 秒；full-decode CUDA graph
+（`FULL_DECODE_ONLY`）正常捕获 5 个 batch size（约 2 秒）；prefix cache align
+精确重复 907 token 的 TTFT 从 0.477 s 降到 0.125 s；C16 并发 16/16 成功。
+可用 KV/state cache 由 BF16 的 3.26 GiB 增加到 14.51 GiB，为更大并发或更长
+上下文留出余量（本次未测试 `max-num-seqs > 16`）。
+
+### 8.3 精度与速度（实测）
+
+GSM8K 为 100 题 zero-shot、`enable_thinking=false`、`temperature=0`；PPL 为
+prompt_logprobs 加权结果（原 9 段 + 额外 7 段 held-out 文本，共 6894 个
+scored tokens）：
+
+| profile | PPL 原 9 段 | PPL 额外 7 段 | 合并 PPL | GSM8K (n=100) |
+| --- | ---: | ---: | ---: | ---: |
+| BF16 | 4.999 | 5.238 | 5.128 | 87% |
+| `attn` | 5.043 (+0.9%) | 5.300 (+1.2%) | 5.182 (+1.05%) | 90% |
+| `ffn` | 5.226 (+4.5%) | 5.458 (+4.2%) | 5.351 (+4.36%) | 84% |
+| `full` | 5.408 (+8.2%) | 5.536 (+5.7%) | 5.478 (+6.82%) | 79% |
+
+GSM8K 100 题噪声较大（未配对 95% CI 约 ±9–10 个百分点）；`full` 的 8 个点
+下降同时伴随 12 次截断（BF16 为 1 次）、83 次 `####` 标记（BF16 为 97 次），
+结合 PPL +6.8% 判断为真实退化，而非纯采样噪声。
+
+速度（同机同脚本，C1/C4/C16，32 output tokens，唯一 prompt tag，warmup）：
+
+| profile | C1 TPOT | C4 TPOT | C16 TPOT | C1 vs BF16 | C4 vs BF16 | C16 vs BF16 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BF16 | 51.13 ms | 53.90 ms | 59.64 ms | 1.00x | 1.00x | 1.00x |
+| `attn` | 45.80 ms | 49.98 ms | 56.16 ms | 1.12x | 1.08x | 1.06x |
+| `ffn` | 39.68 ms | 43.52 ms | 49.69 ms | 1.29x | 1.24x | 1.20x |
+| `full` | 33.04 ms | 37.79 ms | 43.98 ms | 1.55x | 1.43x | 1.36x |
+
+C1 TTFT：BF16 0.266 s、`attn` 0.258 s、`ffn` 0.237 s、`full` 0.259 s。
+长 prefill（非重复中文文本，约 1.6k–2.4k tokens）下 `full` 的 TTFT 约为 BF16
+的 0.6–0.66 倍（1.5–1.7x 加速）；`attn` 约 0.83 倍、`ffn` 约 0.71 倍。
+共享机器上并发 TTFT 和吞吐波动较大（尤其 C16），数字应在目标部署环境复测。
+
+结论：BF16 仍是默认；`attn` 最安全（PPL +1%、GSM8K 在噪声内、约 1.1x）；
+`ffn` 适合愿意接受约 4% PPL / 3 个 GSM8K 点代价、追求 1.2–1.3x 的场景；
+`full` 有 1.4–1.55x 的 decode 收益和明显的内存余量，但有可观的精度风险
+（+6.8% 合并 PPL、GSM8K -8 点），只能作为 opt-in 并在业务数据上验收。
+
