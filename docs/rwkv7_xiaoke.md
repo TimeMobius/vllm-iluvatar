@@ -487,9 +487,14 @@ C8 0.704s/38.15ms/135.4；C16 1.307s/41.64ms/195.0。最终树 PPL 5.2081
   prompt（194..8192、repeat/shared）graph-vs-eager 输出/状态 0 差异；小桶
   额外显存约 80MB、首次每桶捕获 ~0.3–0.4s；block512 下仅尾块触发（大部分
   标准长度不触发，可 env 关闭）。
-- **大 T prefill GEMM**：13B TP1、未量化、bias-free、T>=1024 默认走
-  `torch.matmul`（env `RWKV7_USE_TORCH_PREFILL_GEMM=0` 回退）；长 prefill
-  GEMM 快约 3–12%，最终 C1 长 prompt TTFT -1.7~3.5%，PPL 不变（5.1346）。
+- **大 T prefill GEMM**：13B TP1、未量化、bias-free、默认走 `torch.matmul`：
+  attention r/k/v/o 与 FFN value 从 T>=1024，**FFN key 从 T>=256**
+  （`RWKV7_TORCH_PREFILL_GEMM_FFN_KEY_MIN_TOKENS=256`；env
+  `RWKV7_USE_TORCH_PREFILL_GEMM=0` 回退）。FFN key 微基准 T=256 +88%、
+  384 +38%、512 +1.6%、640 +4.9%、768 +3.1%、1024 +3.3%；A/B C1 cold
+  TTFT（block512）：T=256 0.2145→0.1764s（-17.8%）、384 0.2633→0.2522s
+  （-4.2%）、768 0.4893→0.4706s（-3.8%），512/640/2520/4096/8192 中性；
+  ON vs OFF 14 prompts 文本全同、256 logprob maxdiff 0.0；PPL 5.134613 不变。
 - **max_num_seqs / util（sched13b 最终矩阵，GPU4，main d947b47）**：默认
   maxseq16/util0.90：C1_128 TPOT 46.91ms，32-tok horizon C1/C4/C8/C16/C32
   = 46.95/51.84/57.55/60.62/70.98ms；cold TTFT 194=0.163s、1024=0.526s、
@@ -568,6 +573,7 @@ C8 0.704s/38.15ms/135.4；C16 1.307s/41.64ms/195.0。最终树 PPL 5.2081
   `RWKV7_FUSED_STATE_MAX_BATCH=4`、`RWKV7_USE_FUSED_LN_SHIFT=0`、
   `RWKV7_USE_PREFILL_GRAPH=1`、`RWKV7_PREFILL_GRAPH_SIZES=16,32,64`、
   `RWKV7_PREFILL_GRAPH_MAX_SEQS=1`、`RWKV7_USE_TORCH_PREFILL_GEMM=1`、
+  `RWKV7_TORCH_PREFILL_GEMM_FFN_KEY_MIN_TOKENS=256`、
   `RWKV7_KKPRE_ROWS=4`、`RWKV7_EPILOGUE_ROWS=4`、`RWKV7_USE_TRITON_SQRELU=1`。
 - 测试：`/mnt/data/Codes/verify_all.sh` 覆盖 pytest（CPU reference/frontend/
   attention backend）+ GPU kernel/graph/fusion/decode-batch-gate；另有
