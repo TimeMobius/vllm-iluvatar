@@ -404,7 +404,9 @@ GSM8K 88%，约 1.1x）。`full`/`ffn` 仍保留但不再推荐：`full` 有可�
 最终整合树（融合 decode + block512 + prefill 低风险优化/prefill 图）复测：BF16
 C1/C4/C16 TPOT 约 44.1/50.0/59.5ms（最终镜像代表值；同树/GPU 噪声下 43–47ms），
 推荐 profile `attn_ffn_no_edge_layers` 为 29.1/34.0/41.6ms（C16 聚合约 195
-tok/s），最终树 PPL 5.2081 vs BF16 5.1346（+1.43%）。详见 §9.1。
+tok/s），最终树 PPL 5.2081 vs BF16 5.1346（+1.43%）。最终树 GSM8K-100：
+BF16 86%（marked 95、trunc 3），推荐量化 92%（marked 96、trunc 1），n=100
+噪声约 ±9–10pp，无退化信号。详见 §9.1。
 
 ## 9. 13B TP1 V2 单卡 24 小时深度优化（2026-12-23）
 
@@ -423,18 +425,20 @@ BF16 PPL 5.128（6894 tokens，9+7 段 held-out），GSM8K-100 87%。
 49.95ms / 57.7；C8 0.988s / 54.94ms / 94.9；C16 1.885s / 59.52ms / 135.7。
 同树融合 ON/OFF 受控 A/B（GPU1/GPU5 两处独立）：C1 43.79 vs 47.86ms
 （-8.5%）、C2 -7.9%、C4 -4.0%，C8/C16 中性（B>4 gate 生效）。BF16 PPL
-5.1346 vs 旧 5.128（+0.13%）；旧 baseline golden 6 条中 5 条逐字相同，
-1 条近 tie 分叉（同树 ON/OFF 15 prompts 13 相同，logprob 均值差 -0.00115
-nats，判定质量中性）。
+5.1346 vs 旧 5.128（+0.13%）；最终树 GSM8K-100 86%（marked 95、trunc 3）
+vs 旧 87%（1 题噪声内）；旧 baseline golden 6 条中 5 条逐字相同，1 条近
+tie 分叉（同树 ON/OFF 15 prompts 13 相同，logprob 均值差 -0.00115 nats，
+判定质量中性）。
 
 可选低延迟 profile（非默认）：W8A8 INT8 `attn_ffn_no_edge_layers`
 （attention r/k/v/o + FFN key/value 跳过 layer0/60，362/366 tensors；
 13.57GiB 权重、14.29GiB KV/state）最终镜像实测 C1 TTFT 0.130s / TPOT
 29.11ms / 31.0 tok/s；C2 0.404s/30.92ms/46.9；C4 0.485s/34.04ms/82.8；
 C8 0.704s/38.15ms/135.4；C16 1.307s/41.64ms/195.0。最终树 PPL 5.2081
-（相对最终 BF16 +1.43%，相对旧 BF16 +1.56%）；GSM8K-100 87% 与 BF16
-持平（量化的 GSM8K 在融合前树测得；PPL 已在最终树复核）。full W8A8
-（PPL +6.82%、GSM8K 79%）被该 profile 支配，仅保留 opt-in。
+（相对最终 BF16 +1.43%，相对旧 BF16 +1.56%）；最终树 GSM8K-100 92%
+（marked 96/100、trunc 1；BF16 86%、marked 95、trunc 3；n=100 噪声
+±9–10pp，无退化信号）。full W8A8（PPL +6.82%、GSM8K 79%）被该 profile
+支配，仅保留 opt-in。
 
 ### 9.2 Decode 优化（默认开）
 
@@ -505,8 +509,9 @@ C8 0.704s/38.15ms/135.4；C16 1.307s/41.64ms/195.0。最终树 PPL 5.2081
   weight-only 仅 m=1 gemv 可用且无完整 vLLM 集成；W8A8 无 group/outlier scale；
   W4A8/AWQ/GPTQ 未测。LoRA/embedding/lm_head/norm 保持 BF16。
 - 11 个 profile 实测（PPL 合并 6894 tokens；GSM8K-100）：`attn_ffn_no_edge_layers`
-  最优可选（PPL +1.53%、GSM8K 87% 持平、C1/C4/C16 TPOT 1.47x/1.37x/1.31x
-  于融合前 main；融合后实测见 §9.1）；`attn`/`ffn_value` 更保守（+1.05%/+0.53%，
+  最优可选（融合前 PPL +1.53%、GSM8K 87%；最终树 PPL +1.43%、GSM8K 92% vs
+  BF16 86%，噪声内；C1/C4/C16 TPOT 1.47x/1.37x/1.31x 于融合前 main，融合后
+  实测见 §9.1）；`attn`/`ffn_value` 更保守（+1.05%/+0.53%，
   ~1.1x）；`ffn_no_edge_layers` +1.14%/1.28x；`ffn` +4.36%/84%；full
   +6.82%/79% 不推荐。跳过 layer0/60 FFN 是精度关键（FFN key 对 INT8 最敏感，
   81% GSM8K；FFN value 仅 +0.53%）。
