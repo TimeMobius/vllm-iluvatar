@@ -146,49 +146,49 @@ def test_row_blocked_kernels_and_sqrelu():
     """
     torch.manual_seed(7)
     H, K, V = 40, 64, 64
-    for rows in (1, 4, 16):
-        os.environ["RWKV7_KKPRE_ROWS"] = str(rows)
-        os.environ["RWKV7_EPILOGUE_ROWS"] = str(rows)
-        for T in (1, 16, 194):
-            k = torch.randn(T, H, K, device=DEV, dtype=torch.bfloat16)
-            a = torch.sigmoid(
-                torch.randn(T, H, K, device=DEV, dtype=torch.bfloat16)
-            )
-            kk = torch.randn(H, K, device=DEV, dtype=torch.bfloat16)
-            ka = torch.randn(H, K, device=DEV, dtype=torch.bfloat16)
+    for T in (1, 16, 194):
+        k = torch.randn(T, H, K, device=DEV, dtype=torch.bfloat16)
+        a = torch.sigmoid(
+            torch.randn(T, H, K, device=DEV, dtype=torch.bfloat16)
+        )
+        kk = torch.randn(H, K, device=DEV, dtype=torch.bfloat16)
+        ka = torch.randn(H, K, device=DEV, dtype=torch.bfloat16)
+        x = torch.randn(T, H, V, device=DEV)
+        r = torch.randn(T, H, K, device=DEV, dtype=torch.bfloat16)
+        v = torch.randn(T, H, V, device=DEV, dtype=torch.bfloat16)
+        g = torch.randn(T, H * V, device=DEV, dtype=torch.bfloat16)
+        r_k = torch.randn(H, K, device=DEV)
+        weight = torch.randn(H * V, device=DEV)
+        bias = torch.randn(H * V, device=DEV)
+        eps = 64 * 1e-5
+        os.environ["RWKV7_KKPRE_ROWS"] = "1"
+        os.environ["RWKV7_EPILOGUE_ROWS"] = "1"
+        ref_k, ref_kk = ops.rwkv7_kk_pre(k, kk, a, ka)
+        ref_ep = ops.rwkv7_epilogue(
+            x, r, ref_k, v, r_k, weight, bias, g, eps, torch.bfloat16
+        )
+        for rows in (4, 16):
+            os.environ["RWKV7_KKPRE_ROWS"] = str(rows)
+            os.environ["RWKV7_EPILOGUE_ROWS"] = str(rows)
             got_k, got_kk = ops.rwkv7_kk_pre(k, kk, a, ka)
-            if rows == 1:
-                ref_k, ref_kk = got_k, got_kk
-            else:
-                _ok(
-                    f"kk_pre rows={rows} T={T} k",
-                    (got_k - ref_k).abs().max().item(),
-                    0.0,
-                )
-                _ok(
-                    f"kk_pre rows={rows} T={T} kk",
-                    (got_kk - ref_kk).abs().max().item(),
-                    0.0,
-                )
-            x = torch.randn(T, H, V, device=DEV)
-            r = torch.randn(T, H, K, device=DEV, dtype=torch.bfloat16)
-            v = torch.randn(T, H, V, device=DEV, dtype=torch.bfloat16)
-            g = torch.randn(T, H * V, device=DEV, dtype=torch.bfloat16)
-            r_k = torch.randn(H, K, device=DEV)
-            weight = torch.randn(H * V, device=DEV)
-            bias = torch.randn(H * V, device=DEV)
-            eps = 64 * 1e-5
+            _ok(
+                f"kk_pre rows={rows} T={T} k",
+                (got_k - ref_k).abs().max().item(),
+                0.0,
+            )
+            _ok(
+                f"kk_pre rows={rows} T={T} kk",
+                (got_kk - ref_kk).abs().max().item(),
+                0.0,
+            )
             out = ops.rwkv7_epilogue(
                 x, r, got_k, v, r_k, weight, bias, g, eps, torch.bfloat16
             )
-            if rows == 1:
-                ref_ep = out
-            else:
-                _ok(
-                    f"epilogue rows={rows} T={T}",
-                    (out.float() - ref_ep.float()).abs().max().item(),
-                    0.0,
-                )
+            _ok(
+                f"epilogue rows={rows} T={T}",
+                (out.float() - ref_ep.float()).abs().max().item(),
+                0.0,
+            )
         os.environ.pop("RWKV7_KKPRE_ROWS", None)
         os.environ.pop("RWKV7_EPILOGUE_ROWS", None)
 
