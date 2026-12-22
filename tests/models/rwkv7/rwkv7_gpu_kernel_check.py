@@ -422,6 +422,156 @@ def test_decode_initial_mask():
     )
 
 
+def test_chunked_prefill_scan():
+    """Opt-in chunked/parallel scan matches the sequential scan."""
+    K = V = 64
+    os.environ["RWKV7_USE_CHUNKED_SCAN"] = "0"
+    try:
+        # Exercise the chunked kernels for several head counts (the auto path
+        # only enables them for H=64, i.e. 13B TP1).
+        os.environ["RWKV7_CHUNKED_SCAN_ANY_HEADS"] = "1"
+        for T in (128, 129, 194, 1024):
+            for H in (64, 40, 16, 8):
+                torch.manual_seed(T + H)
+                r = torch.randn(T, H, K, device=DEV, dtype=torch.bfloat16)
+                w = -torch.rand(T, H, K, device=DEV, dtype=torch.bfloat16) * 0.6
+                k = torch.randn(T, H, K, device=DEV)
+                v = torch.randn(T, H, V, device=DEV, dtype=torch.bfloat16)
+                kk = _norm_kk(T, H, K)
+                a = torch.sigmoid(
+                    torch.randn(T, H, K, device=DEV, dtype=torch.bfloat16)
+                )
+                for init in (
+                    None,
+                    torch.randn(1, H, K, V, device=DEV) * 0.1,
+                ):
+                    ref_out, ref_state = ops.rwkv7_recurrent_prefill(
+                        r, w, k, v, kk, a, init, None
+                    )
+                    os.environ["RWKV7_USE_CHUNKED_SCAN"] = "1"
+                    out, state = ops.rwkv7_recurrent_prefill(
+                        r, w, k, v, kk, a, init, None
+                    )
+                    os.environ["RWKV7_USE_CHUNKED_SCAN"] = "0"
+                    assert out is not None and state is not None
+                    _ok(
+                        f"chunked scan T={T} H={H} out",
+                        (out - ref_out).abs().max().item(),
+                        5e-4,
+                    )
+                    _ok(
+                        f"chunked scan T={T} H={H} state",
+                        (state - ref_state).abs().max().item(),
+                        5e-5,
+                    )
+        # Correlated keys + saturated a/w (near-neutral decay) stress the
+        # intra-chunk triangular inverse; the Newton refinement in the prep
+        # kernel keeps this close to the sequential scan.
+        torch.manual_seed(11)
+        T, H = 256, 64
+        base = torch.randn(H, K, device=DEV)
+        kk = torch.stack(
+            [base * 0.9 + torch.randn(H, K, device=DEV) * 0.1 for _ in range(T)]
+        )
+        kk = torch.nn.functional.normalize(kk, dim=-1)
+        r = torch.randn(T, H, K, device=DEV)
+        w = -torch.full((T, H, K), 0.01, device=DEV)
+        k = torch.randn(T, H, K, device=DEV)
+        v = torch.randn(T, H, V, device=DEV)
+        a = torch.full((T, H, K), 0.99, device=DEV)
+        init = torch.randn(1, H, K, V, device=DEV) * 0.1
+        ref_out, ref_state = ops.rwkv7_recurrent_prefill(
+            r, w, k, v, kk, a, init, None
+        )
+        os.environ["RWKV7_USE_CHUNKED_SCAN"] = "1"
+        out, state = ops.rwkv7_recurrent_prefill(
+            r, w, k, v, kk, a, init, None
+        )
+        os.environ["RWKV7_USE_CHUNKED_SCAN"] = "0"
+        _ok(
+            "chunked scan correlated-keys out",
+            (out - ref_out).abs().max().item(),
+            2e-3,
+        )
+        _ok(
+            "chunked scan correlated-keys state",
+            (state - ref_state).abs().max().item(),
+            3e-4,
+        )
+        # Packed/varlen sequences are split at sequence boundaries by the
+        # chunk metadata kernel and still match the sequential scan.
+        for T, lens in ((100, None), (200, [70, 130]), (333, [5, 128, 200])):
+            torch.manual_seed(T + 7)
+            H = 40
+            r = torch.randn(T, H, K, device=DEV, dtype=torch.bfloat16)
+            w = -torch.rand(T, H, K, device=DEV, dtype=torch.bfloat16) * 0.6
+            k = torch.randn(T, H, K, device=DEV)
+            v = torch.randn(T, H, V, device=DEV, dtype=torch.bfloat16)
+            kk = _norm_kk(T, H, K)
+            a = torch.sigmoid(torch.randn(T, H, K, device=DEV))
+            if lens is None:
+                cu = None
+                init = None
+            else:
+                cu = torch.tensor(
+                    [0] + list(torch.tensor(lens).cumsum(0).tolist()),
+                    dtype=torch.int32,
+                    device=DEV,
+                )
+                init = torch.randn(len(lens), H, K, V, device=DEV) * 0.1
+            ref_out, ref_state = ops.rwkv7_recurrent_prefill(
+                r, w, k, v, kk, a, init, cu
+            )
+            os.environ["RWKV7_USE_CHUNKED_SCAN"] = "1"
+            out, state = ops.rwkv7_recurrent_prefill(
+                r, w, k, v, kk, a, init, cu
+            )
+            os.environ["RWKV7_USE_CHUNKED_SCAN"] = "0"
+            _ok(
+                f"chunked scan varlen lens={lens} out",
+                (out - ref_out).abs().max().item(),
+                5e-4,
+            )
+            _ok(
+                f"chunked scan varlen lens={lens} state",
+                (state - ref_state).abs().max().item(),
+                5e-5,
+            )
+        # Auto gate: TP>1 (H!=64) and 3B (H=40) fall back to the sequential
+        # scan bit-exactly unless RWKV7_CHUNKED_SCAN_ANY_HEADS=1 is set.
+        os.environ.pop("RWKV7_CHUNKED_SCAN_ANY_HEADS", None)
+        for H in (40, 32, 16):
+            torch.manual_seed(H)
+            T = 128
+            r = torch.randn(T, H, K, device=DEV, dtype=torch.bfloat16)
+            w = -torch.rand(T, H, K, device=DEV, dtype=torch.bfloat16) * 0.6
+            k = torch.randn(T, H, K, device=DEV)
+            v = torch.randn(T, H, V, device=DEV, dtype=torch.bfloat16)
+            kk = _norm_kk(T, H, K)
+            a = torch.sigmoid(torch.randn(T, H, K, device=DEV))
+            ref_out, ref_state = ops.rwkv7_recurrent_prefill(
+                r, w, k, v, kk, a, None, None
+            )
+            os.environ["RWKV7_USE_CHUNKED_SCAN"] = "1"
+            out, state = ops.rwkv7_recurrent_prefill(
+                r, w, k, v, kk, a, None, None
+            )
+            os.environ["RWKV7_USE_CHUNKED_SCAN"] = "0"
+            _ok(
+                f"chunked auto-gate H={H} fallback out",
+                (out - ref_out).abs().max().item(),
+                0.0,
+            )
+            _ok(
+                f"chunked auto-gate H={H} fallback state",
+                (state - ref_state).abs().max().item(),
+                0.0,
+            )
+    finally:
+        os.environ.pop("RWKV7_CHUNKED_SCAN_ANY_HEADS", None)
+        os.environ.pop("RWKV7_USE_CHUNKED_SCAN", None)
+
+
 def main() -> int:
     if not torch.cuda.is_available() or not ops.HAS_TRITON:
         print("SKIP: CUDA/Triton unavailable")
@@ -433,6 +583,7 @@ def main() -> int:
     test_decode_shift_fusion()
     test_decode_initial_mask()
     test_prefill_shift_fusion()
+    test_chunked_prefill_scan()
     print("ALL GPU KERNEL CHECKS PASSED")
     return 0
 

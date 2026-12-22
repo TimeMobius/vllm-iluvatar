@@ -342,6 +342,21 @@ def rwkv7_recurrent_prefill(
         or v.shape != (T, H, V)
     ):
         return None
+    if (
+        _flag("RWKV7_USE_CHUNKED_SCAN", default=False)
+        and (H == 64 or _flag("RWKV7_CHUNKED_SCAN_ANY_HEADS", default=False))
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        try:
+            min_t = int(os.environ.get("RWKV7_CHUNKED_SCAN_MIN_T", "128"))
+        except ValueError:
+            min_t = 128
+        if T >= min_t:
+            chunked = _rwkv7_chunked_prefill(
+                r, w, k, v, kk, a, initial_state, cu_seqlens
+            )
+            if chunked is not None:
+                return chunked
     if cu_seqlens is not None:
         cu = cu_seqlens.to(dtype=torch.int32, device=r.device).contiguous()
         num_seqs = cu.numel() - 1
@@ -419,6 +434,443 @@ def rwkv7_recurrent_prefill(
         USE_INITIAL=init is not None,
         IS_VARLEN=is_varlen,
         num_warps=prefill_warps,
+    )
+    return out, final_state
+
+
+# ---------------------------------------------------------------------------
+# Chunked (parallel-in-T) prefill scan (K=V=64, single or packed sequences)
+# ---------------------------------------------------------------------------
+#
+# The per-token recurrence
+#
+#   sa_t = -(kk_t . h_{t-1})
+#   h_t  = exp(w_t) * h_{t-1} + (kk_t * a_t) sa_t + k_t v_t^T
+#
+# is linear in the state.  Splitting each sequence into chunks of C=16 tokens
+# lets every chunk be converted (in parallel over chunks and heads) into an
+# affine map
+#
+#   h_out = (diag(exp(G_last)) - B_end W_b) h_in + (K_end - B_end M_k) V
+#   o     = (R - Q_b W_b) h_in + (Q_k - Q_b M_k) V
+#
+# where G is the in-chunk cumulative log decay, A = I + L_b is a unit lower
+# triangular intra-chunk matrix and the per-key decays are factored as
+# exp(G_i - G_j) = exp(G_i) exp(-G_j) (safe for C=16 because |G| <= 9.7).
+# A^{-1} is evaluated with the nilpotent product
+# (I-L_b)(I+L_b^2)(I+L_b^4)(I+L_b^8) = I - L_b^16 = A^{-1} using tl.dot with
+# FP32 accumulation, followed by one Newton refinement step X <- X(2I - A X)
+# that keeps the inverse accurate when keys are strongly correlated and a is
+# close to 1.  The only sequential part is the chunk-to-chunk state
+# recurrence, and it uses the low-rank factors (W_b, B_end) instead of
+# materializing a KxK transition matrix.  Packed (varlen) batches are split
+# along sequence boundaries by a small metadata kernel.
+#
+# Numerical error versus the sequential kernel is ~5e-5 (absolute) on random
+# activations (outputs are O(100) in magnitude, states O(10)).  The chunked
+# path is opt-in (RWKV7_USE_CHUNKED_SCAN=1), requires K=V=64, and is bypassed
+# while a CUDA graph is being captured.  Packed batches are supported.
+
+_CHUNK_SCAN_C = 16
+_CHUNKED_SCAN_WS: dict = {}
+_CHUNK_META_CACHE: dict = {}
+
+
+if HAS_TRITON:
+
+    @triton.jit(do_not_specialize=["max_chunks", "N"])
+    def _rwkv7_chunk_meta_kernel(
+        cu_ptr,
+        chunk_off_ptr,
+        t0_ptr,
+        clen_ptr,
+        max_chunks,
+        N,
+        C: tl.constexpr,
+    ):
+        gc = tl.program_id(0)
+        total = tl.load(chunk_off_ptr + N)
+        if gc >= total:
+            return
+        seq = 0
+        for i in range(0, N):
+            off_i = tl.load(chunk_off_ptr + i)
+            off_next = tl.load(chunk_off_ptr + i + 1)
+            seq = tl.where((gc >= off_i) & (gc < off_next), i, seq)
+        bos = tl.load(cu_ptr + seq)
+        eos = tl.load(cu_ptr + seq + 1)
+        local = gc - tl.load(chunk_off_ptr + seq)
+        t0 = bos + local * C
+        clen = tl.minimum(eos - t0, C)
+        tl.store(t0_ptr + gc, t0)
+        tl.store(clen_ptr + gc, clen)
+
+    @triton.jit(do_not_specialize=["T", "N"])
+    def _rwkv7_chunk_prep_kernel(
+        r_ptr,
+        w_ptr,
+        k_ptr,
+        v_ptr,
+        kk_ptr,
+        a_ptr,
+        wb_ptr,
+        bend_ptr,
+        glast_ptr,
+        uc_ptr,
+        os_ptr,
+        oc_ptr,
+        chunk_off_ptr,
+        chunk_t0_ptr,
+        chunk_len_ptr,
+        T,
+        N,
+        H: tl.constexpr,
+        K: tl.constexpr,
+        V: tl.constexpr,
+        C: tl.constexpr,
+        IS_VARLEN: tl.constexpr,
+    ):
+        i_c = tl.program_id(0)
+        i_h = tl.program_id(1)
+        if IS_VARLEN:
+            total = tl.load(chunk_off_ptr + N)
+            if i_c >= total:
+                return
+            t0 = tl.load(chunk_t0_ptr + i_c).to(tl.int64)
+            clen = tl.load(chunk_len_ptr + i_c)
+        else:
+            t0 = i_c.to(tl.int64) * C
+            if t0 >= T:
+                return
+            clen = tl.minimum(C, T - t0)
+        oc = tl.arange(0, C)
+        ok = tl.arange(0, K)
+        ov = tl.arange(0, V)
+        rows = t0 + oc
+        row_valid = oc < clen
+        m2 = row_valid[:, None] & (ok[None, :] < K)
+        mv = row_valid[:, None] & (ov[None, :] < V)
+        row_base = rows[:, None] * (H * K) + i_h * K + ok[None, :]
+        v_base = rows[:, None] * (H * V) + i_h * V + ov[None, :]
+        b_w = tl.load(w_ptr + row_base, mask=m2, other=0).to(tl.float32)
+        b_kk = tl.load(kk_ptr + row_base, mask=m2, other=0)
+        b_a = tl.load(a_ptr + row_base, mask=m2, other=0).to(tl.float32)
+        b_k = tl.load(k_ptr + row_base, mask=m2, other=0)
+        b_r = tl.load(r_ptr + row_base, mask=m2, other=0).to(tl.float32)
+        b_v = tl.load(v_ptr + v_base, mask=mv, other=0).to(tl.float32)
+        G = tl.cumsum(b_w, axis=0)
+        G_last = tl.sum(b_w, axis=0)
+        expG = tl.exp(G)
+        expGp = tl.exp(G - b_w)
+        expNegG = tl.exp(-G)
+        b_b = b_kk * b_a
+        A1 = b_kk * expGp
+        B1 = b_b * expNegG
+        K1v = b_k * expNegG
+        R = b_r * expG
+        Lb = tl.dot(A1, tl.trans(B1), input_precision="ieee")
+        Lk = tl.dot(A1, tl.trans(K1v), input_precision="ieee")
+        Qb = tl.dot(R, tl.trans(B1), input_precision="ieee")
+        Qk = tl.dot(R, tl.trans(K1v), input_precision="ieee")
+        strict = oc[:, None] > oc[None, :]
+        lower = oc[:, None] >= oc[None, :]
+        Lb = tl.where(strict, Lb, 0.0)
+        Lk = tl.where(strict, Lk, 0.0)
+        Qb = tl.where(lower, Qb, 0.0)
+        Qk = tl.where(lower, Qk, 0.0)
+        eye = tl.where(oc[:, None] == oc[None, :], 1.0, 0.0)
+        Nmat = Lb
+        Ainv = eye - Nmat
+        N2 = tl.dot(Nmat, Nmat, input_precision="ieee")
+        Ainv = tl.dot(Ainv, eye + N2, input_precision="ieee")
+        N4 = tl.dot(N2, N2, input_precision="ieee")
+        Ainv = tl.dot(Ainv, eye + N4, input_precision="ieee")
+        N8 = tl.dot(N4, N4, input_precision="ieee")
+        Ainv = tl.dot(Ainv, eye + N8, input_precision="ieee")
+        # The nilpotent product can suffer cancellation when keys are strongly
+        # correlated and a is close to 1 (L_b entries approach 1).  One Newton
+        # refinement step X <- X (2I - A X) restores full FP32 accuracy.
+        Ainv = tl.dot(
+            Ainv,
+            2.0 * eye - tl.dot(eye + Lb, Ainv, input_precision="ieee"),
+            input_precision="ieee",
+        )
+        Wb = tl.dot(Ainv, A1, input_precision="ieee")
+        Mk = tl.dot(Ainv, Lk, input_precision="ieee")
+        expGl = tl.exp(G_last)
+        B1s = B1 * expGl[None, :]
+        K1s = K1v * expGl[None, :]
+        base = i_c.to(tl.int64) * H + i_h
+        tl.store(wb_ptr + base * C * K + oc[:, None] * K + ok[None, :], Wb)
+        tl.store(
+            bend_ptr + base * K * C + ok[:, None] * C + oc[None, :],
+            tl.trans(B1s),
+        )
+        tl.store(glast_ptr + base * K + ok, expGl)
+        MV = tl.dot(Mk, b_v, input_precision="ieee")
+        Uc = tl.dot(tl.trans(K1s), b_v, input_precision="ieee") - tl.dot(
+            tl.trans(B1s), MV, input_precision="ieee"
+        )
+        tl.store(uc_ptr + base * K * V + ok[:, None] * V + ov[None, :], Uc)
+        Os = R - tl.dot(Qb, Wb, input_precision="ieee")
+        tl.store(os_ptr + base * C * K + oc[:, None] * K + ok[None, :], Os)
+        Oc = Qk - tl.dot(Qb, Mk, input_precision="ieee")
+        tl.store(
+            oc_ptr + base * C * C + oc[:, None] * C + oc[None, :], Oc
+        )
+
+    @triton.jit(do_not_specialize=["T", "NC", "N"])
+    def _rwkv7_chunk_apply_kernel(
+        wb_ptr,
+        bend_ptr,
+        glast_ptr,
+        uc_ptr,
+        os_ptr,
+        oc_ptr,
+        v_ptr,
+        o_ptr,
+        h0_ptr,
+        ht_ptr,
+        cu_ptr,
+        chunk_off_ptr,
+        T,
+        NC,
+        N,
+        H: tl.constexpr,
+        K: tl.constexpr,
+        V: tl.constexpr,
+        C: tl.constexpr,
+        BV: tl.constexpr,
+        USE_INITIAL: tl.constexpr,
+        IS_VARLEN: tl.constexpr,
+    ):
+        i_h = tl.program_id(0)
+        i_n = tl.program_id(1)
+        i_v = tl.program_id(2)
+        ok = tl.arange(0, K)
+        ov = i_v * BV + tl.arange(0, BV)
+        oc = tl.arange(0, C)
+        if IS_VARLEN:
+            seq_start = tl.load(chunk_off_ptr + i_n).to(tl.int64)
+            seq_end = tl.load(chunk_off_ptr + i_n + 1).to(tl.int64)
+            nch = seq_end - seq_start
+            tok_base = tl.load(cu_ptr + i_n).to(tl.int64)
+            eos = tl.load(cu_ptr + i_n + 1).to(tl.int64)
+        else:
+            seq_start = 0
+            nch = NC
+            tok_base = 0
+            eos = T
+        Hs = tl.zeros([K, BV], dtype=tl.float32)
+        if USE_INITIAL:
+            Hs += tl.load(
+                h0_ptr
+                + (i_n * H + i_h) * K * V
+                + ok[:, None] * V
+                + ov[None, :]
+            )
+        for c in range(0, nch):
+            gc = seq_start + c
+            base = gc * H + i_h
+            Wb = tl.load(
+                wb_ptr + base * C * K + oc[:, None] * K + ok[None, :]
+            )
+            Bend = tl.load(
+                bend_ptr + base * K * C + ok[:, None] * C + oc[None, :]
+            )
+            Gl = tl.load(glast_ptr + base * K + ok)
+            Uc = tl.load(
+                uc_ptr + base * K * V + ok[:, None] * V + ov[None, :]
+            )
+            Os = tl.load(
+                os_ptr + base * C * K + oc[:, None] * K + ok[None, :]
+            )
+            Oc = tl.load(
+                oc_ptr + base * C * C + oc[:, None] * C + oc[None, :]
+            )
+            rows = tok_base + c * C + oc
+            row_valid = rows < eos
+            maskv = row_valid[:, None] & (ov[None, :] < V)
+            v_off = rows[:, None] * (H * V) + i_h * V + ov[None, :]
+            vc = tl.load(v_ptr + v_off, mask=maskv, other=0).to(tl.float32)
+            P = tl.dot(Wb, Hs, input_precision="ieee")
+            O = tl.dot(Os, Hs, input_precision="ieee") + tl.dot(
+                Oc, vc, input_precision="ieee"
+            )
+            Z = Gl[:, None] * Hs + Uc - tl.dot(
+                Bend, P, input_precision="ieee"
+            )
+            tl.store(o_ptr + v_off, O, mask=maskv)
+            Hs = Z
+        tl.store(
+            ht_ptr
+            + (i_n * H + i_h) * K * V
+            + ok[:, None] * V
+            + ov[None, :],
+            Hs,
+        )
+
+
+def _rwkv7_chunked_workspace(NC: int, H: int, device: torch.device):
+    C = _CHUNK_SCAN_C
+    key = (device.index if device.index is not None else 0, H)
+    entry = _CHUNKED_SCAN_WS.get(key)
+    if entry is None or entry[0] < NC:
+        entry = (
+            NC,
+            torch.empty(NC, H, C, 64, device=device, dtype=torch.float32),
+            torch.empty(NC, H, 64, C, device=device, dtype=torch.float32),
+            torch.empty(NC, H, 64, device=device, dtype=torch.float32),
+            torch.empty(NC, H, 64, 64, device=device, dtype=torch.float32),
+            torch.empty(NC, H, C, 64, device=device, dtype=torch.float32),
+            torch.empty(NC, H, C, C, device=device, dtype=torch.float32),
+        )
+        _CHUNKED_SCAN_WS[key] = entry
+    return (
+        entry[1][:NC],
+        entry[2][:NC],
+        entry[3][:NC],
+        entry[4][:NC],
+        entry[5][:NC],
+        entry[6][:NC],
+    )
+
+
+def _rwkv7_chunk_meta(cu: torch.Tensor, T: int, C: int, device: torch.device):
+    N = cu.numel() - 1
+    key = (
+        device.index if device.index is not None else 0,
+        cu.data_ptr(),
+        T,
+    )
+    entry = _CHUNK_META_CACHE.get(key)
+    if entry is not None and entry[0] is cu:
+        return entry
+    lens = cu[1:] - cu[:-1]
+    nchunks = (lens + (C - 1)) // C
+    chunk_off = torch.empty(N + 1, dtype=torch.int32, device=device)
+    chunk_off[0] = 0
+    if N > 0:
+        chunk_off[1:] = torch.cumsum(nchunks, 0)
+    max_chunks = (T + C - 1) // C + N
+    t0 = torch.zeros(max_chunks, dtype=torch.int32, device=device)
+    clen = torch.zeros(max_chunks, dtype=torch.int32, device=device)
+    _rwkv7_chunk_meta_kernel[(max_chunks,)](
+        cu,
+        chunk_off,
+        t0,
+        clen,
+        max_chunks,
+        N,
+        C=C,
+        num_warps=1,
+        num_stages=1,
+    )
+    entry = (cu, chunk_off, t0, clen, max_chunks, N)
+    _CHUNK_META_CACHE.clear()
+    _CHUNK_META_CACHE[key] = entry
+    return entry
+
+
+def _rwkv7_chunked_prefill(
+    r: torch.Tensor,
+    w: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    kk: torch.Tensor,
+    a: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None = None,
+):
+    if not HAS_TRITON or r.shape[-1] != 64 or v.shape[-1] != 64:
+        return None
+    T, H, K = r.shape
+    V = v.shape[-1]
+    C = _CHUNK_SCAN_C
+    if cu_seqlens is not None:
+        cu = cu_seqlens.to(dtype=torch.int32, device=r.device).contiguous()
+        N = cu.numel() - 1
+        if N <= 0:
+            return None
+        cu, chunk_off, t0, clen, max_chunks, N = _rwkv7_chunk_meta(
+            cu, T, C, r.device
+        )
+        is_varlen = True
+        nc_cap = max_chunks
+        nc_arg = 0
+    else:
+        cu = chunk_off = t0 = clen = None
+        N = 1
+        is_varlen = False
+        nc_cap = (T + C - 1) // C
+        nc_arg = nc_cap
+    init = initial_state
+    if init is not None:
+        if init.dtype != torch.float32:
+            init = init.float()
+        if not init.is_contiguous():
+            init = init.contiguous()
+        if init.shape != (N, H, K, V):
+            return None
+    wb, bend, glast, uc, os_, oc = _rwkv7_chunked_workspace(
+        nc_cap, H, r.device
+    )
+    out = torch.empty((T, H, V), device=r.device, dtype=torch.float32)
+    final_state = torch.empty(
+        (N, H, K, V), device=r.device, dtype=torch.float32
+    )
+    dummy = final_state
+    _rwkv7_chunk_prep_kernel[(nc_cap, H)](
+        r,
+        w,
+        k,
+        v,
+        kk,
+        a,
+        wb,
+        bend,
+        glast,
+        uc,
+        os_,
+        oc,
+        chunk_off if is_varlen else dummy,
+        t0 if is_varlen else dummy,
+        clen if is_varlen else dummy,
+        T,
+        N,
+        H=H,
+        K=K,
+        V=V,
+        C=C,
+        IS_VARLEN=is_varlen,
+        num_warps=1,
+        num_stages=1,
+    )
+    _rwkv7_chunk_apply_kernel[(H, N, 1)](
+        wb,
+        bend,
+        glast,
+        uc,
+        os_,
+        oc,
+        v,
+        out,
+        init if init is not None else final_state,
+        final_state,
+        cu if is_varlen else dummy,
+        chunk_off if is_varlen else dummy,
+        T,
+        nc_arg,
+        N,
+        H=H,
+        K=K,
+        V=V,
+        C=C,
+        BV=64,
+        USE_INITIAL=init is not None,
+        IS_VARLEN=is_varlen,
+        num_warps=8,
+        num_stages=1,
     )
     return out, final_state
 

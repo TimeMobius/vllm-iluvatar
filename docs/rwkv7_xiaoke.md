@@ -487,6 +487,26 @@ C8 0.704s/38.15ms/135.4；C16 1.307s/41.64ms/195.0。最终树 PPL 5.2081
   1.678→0.487ms，逐 bit）、sqrelu 融合。旧 29f4bda align block16 基线下 C1
   194/1024/2520/4096/8192 TTFT 0.261/0.556/1.652/2.424/4.798s →
   0.223/0.526/1.428/2.167/4.264s 量级（C4 -7~15%）。
+- **chunked/并行 prefill scan（opt-in，默认关）**：
+  `RWKV7_USE_CHUNKED_SCAN=1` 开启（`RWKV7_CHUNKED_SCAN_MIN_T` 默认 128；
+  自动路径仅 H=64（13B TP1）启用，TP>1/3B 与 CUDA graph 捕获时回退旧
+  scan；`RWKV7_CHUNKED_SCAN_ANY_HEADS=1` 可放开 head 数限制）。每条序列按
+  C=16 切块：prep kernel 并行计算块内低秩转移（`W_b`/`B_end`/`G_last`、
+  局部状态 `U_c`、输出系数 `O_s,O_c`），fp32 ieee `tl.dot` + nilpotent
+  三角逆 + 1 步 Newton 精化；apply kernel 按 head 串行推进 chunk 状态并
+  输出；varlen/packed 由小 metadata kernel 按序列边界切块。微基准
+  （H=64、同进程 A/B）：T=1024 2.09→1.02ms、2048 4.14→1.99ms、4096
+  8.24→3.95ms、8192 16.37→7.84ms（约 2.0–2.1x）；194 0.364→0.228ms
+  （1.6x）。服务级 13B TP1（OFF0/ONFINAL/OFF2 同机夹测，OFF 取两次均值）：
+  C1 TTFT 194 0.173→0.166s、1024 0.547→0.508s、2520 1.387→1.244s、
+  4096 2.152→1.953s、8192 4.318→3.898s（-4~-10%）；C4 -3~-11%。
+  质量：BF16 PPL 5.1346→5.1342（n=6894，-0.008%，逐 prompt 平均 logprob
+  差 ≤0.0024 nats）；同树 OFF golden 6/6 文本一致；随机 token prompt 对拍
+  8 条中 1 条 greedy 分叉（对照：旧 scan BV=8/w2 配置在同一模型上也 1/8
+  分叉，模型对该级数值扰动敏感），其余 logprob 平均差约 0.06 nats。数值
+  非逐位，建议默认保持关闭；需要长上下文 TTFT 且可接受非逐位行为时再开。
+  额外工作区约 250MB@T=2048、1.0GB@T=8192（按 (device,H) 复用，随最大
+  chunk 数增长）。
 - **block-size 512 默认（13B TP1）**：未指定 `--block-size` 时插件自动用 512
   （serve 脚本同样默认）；消除 block16 的尾块整模 forward：194 C1 TTFT
   0.267→0.172s、C4 0.793→0.709s、C8 1.167→1.041s、C16 2.164→2.013s、
@@ -592,7 +612,9 @@ C8 0.704s/38.15ms/135.4；C16 1.307s/41.64ms/195.0。最终树 PPL 5.2081
   `RWKV7_USE_FUSED_LORA_LARGE_BATCH=1`、`RWKV7_USE_PREFILL_GRAPH=1`、`RWKV7_PREFILL_GRAPH_SIZES=16,32,64`、
   `RWKV7_PREFILL_GRAPH_MAX_SEQS=1`、`RWKV7_USE_TORCH_PREFILL_GEMM=1`、
   `RWKV7_TORCH_PREFILL_GEMM_FFN_KEY_MIN_TOKENS=256`、
-  `RWKV7_KKPRE_ROWS=4`、`RWKV7_EPILOGUE_ROWS=4`、`RWKV7_USE_TRITON_SQRELU=1`。
+  `RWKV7_KKPRE_ROWS=4`、`RWKV7_EPILOGUE_ROWS=4`、`RWKV7_USE_TRITON_SQRELU=1`、
+  `RWKV7_USE_CHUNKED_SCAN=0`、`RWKV7_CHUNKED_SCAN_MIN_T=128`、
+  `RWKV7_CHUNKED_SCAN_ANY_HEADS=0`。
 - 测试：`/mnt/data/Codes/verify_all.sh` 覆盖 pytest（CPU reference/frontend/
   attention backend）+ GPU kernel/graph/fusion/decode-batch-gate；另有
   `rwkv7_cpu_reference_check.py` 3B/13B coverage。镜像最终验证日志
