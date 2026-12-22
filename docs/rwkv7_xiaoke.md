@@ -110,8 +110,9 @@ decode 的 all-initial 检查按共享 metadata 对象缓存，每个 scheduler 
      `sa` 归约、state 更新与输出归约融合；`t1_cache` 直接读写持久化 FP32
      cache（去掉 gather/scatter）。
    - `rwkv7_recurrent_prefill`：varlen packed scan（`cu_seqlens`），按 V 维
-     切分（默认 `BV=16`，`num_warps=2`），长 prefill 相比纯 torch 逐 token
-     循环提升一个数量级。
+     切分；默认按批自动选择（单序列 `BV=8, num_warps=2`，多序列
+     `BV=16, num_warps=1`，可用环境变量覆盖），长 prefill 相比纯 torch
+     逐 token 循环提升一个数量级。
 2. **elementwise 融合**
    - `rwkv7_kk_pre`：normalize + k_a 修正；输出 FP32 k/kk。
    - `rwkv7_epilogue`：per-head GroupNorm + `r_k` correction + gating。
@@ -137,7 +138,8 @@ decode 的 all-initial 检查按共享 metadata 对象缓存，每个 scheduler 
 
 - `RWKV7_USE_DECODE_GRAPH`、`RWKV7_USE_LOGITS_GRAPH`
 - `RWKV7_USE_VARLEN_PREFILL`、`RWKV7_USE_TRITON_PREFILL`、
-  `RWKV7_PREFILL_BV`（默认 16）、`RWKV7_PREFILL_WARPS`（默认 2）
+  `RWKV7_PREFILL_BV`（默认按批自动：单序列 8、多序列 16）、
+  `RWKV7_PREFILL_WARPS`（默认按批自动：单序列 2、多序列 1）
 - `RWKV7_USE_TRITON_RECURRENT_T1`、`RWKV7_USE_TRITON_T1_CACHE`
 - `RWKV7_USE_TRITON_KK_PRE`、`RWKV7_USE_TRITON_EPILOGUE`
 - `RWKV7_USE_TRITON_MIX6`、`RWKV7_USE_TRITON_SHIFT_FUSION`
@@ -151,13 +153,13 @@ decode 的 all-initial 检查按共享 metadata 对象缓存，每个 scheduler 
 | 配置 | 并发 | TTFT | TPOT | 聚合输出 |
 | --- | ---: | ---: | ---: | ---: |
 | 3B 纯 torch 基线 V1（TP1） | 1 / 8 | 0.844 / 6.284 s | 65.2 / 69.7 ms | 11.2 / 30.3 tok/s |
-| 3B 优化 V2（TP1，4096/8） | 1 / 8 | 0.071 / 0.372 s | 13.3 / 14.9 ms | 66.3 / 305.0 tok/s |
+| 3B 优化 V2（TP1，4096/8） | 1 / 8 | 0.067 / 0.360 s | 13.3 / 14.9 ms | 66.8 / 309.7 tok/s |
 | 3B 优化 V2（TP2，2048/8） | 1 / 8 | 0.067 / 0.308 s | 9.8 / 12.0 ms | 86.0 / 374.2 tok/s |
 | 3B 优化 V2（TP4，2048/8） | 1 / 8 | 0.069 / 0.240 s | 8.0 / 10.0 ms | 100.7 / 461.9 tok/s |
 | 13B 优化 V2（TP2，2048/4） | 1 / 4 | 0.140 / 0.477 s | 30.9 / 36.2 ms | 29.2 / 79.6 tok/s |
 | 13B 优化 V2（TP4，2048/4） | 1 / 4 | 0.128 / 0.406 s | 21.7 / 26.6 ms | 40.0 / 103.6 tok/s |
 
-- 3B 长 prompt：2520 tokens TTFT 9.46s → 0.424s；3359 tokens 0.568s；
+- 3B 长 prompt：2520 tokens TTFT 9.46s → 0.423s；3359 tokens 0.568s；
   6663 tokens 1.080s（max-model-len=8192）。
 - 3B TP1 max-num-seqs=32：C8/C16/C32 聚合 305/414/500 tok/s。
 - prefix cache（3B align，1211-token prompt，融合后复测）：full 0.391s →

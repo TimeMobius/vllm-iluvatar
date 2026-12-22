@@ -317,9 +317,27 @@ def rwkv7_recurrent_prefill(
         (num_seqs, H, K, V), device=r.device, dtype=torch.float32
     )
     out = torch.empty((T, H, V), device=r.device, dtype=torch.float32)
-    block_v = int(os.getenv("RWKV7_PREFILL_BV", "16"))
+    env_bv = os.environ.get("RWKV7_PREFILL_BV")
+    env_warps = os.environ.get("RWKV7_PREFILL_WARPS")
+    if env_bv:
+        try:
+            block_v = int(env_bv)
+        except ValueError:
+            block_v = 16
+    else:
+        # Measured on BI-V150: single-sequence long prefills favor a narrower
+        # V tile with 2 warps, while packed multi-sequence batches favor a
+        # wider tile with 1 warp.
+        block_v = 8 if num_seqs == 1 else 16
     if block_v not in (8, 16, 32, 64):
-        block_v = 32
+        block_v = 16
+    if env_warps:
+        try:
+            prefill_warps = int(env_warps)
+        except ValueError:
+            prefill_warps = 2
+    else:
+        prefill_warps = 2 if num_seqs == 1 else 1
     grid = (triton.cdiv(V, block_v), num_seqs * H)
     _rwkv7_recurrent_prefill_kernel[grid](
         r,
@@ -340,7 +358,7 @@ def rwkv7_recurrent_prefill(
         BV=block_v,
         USE_INITIAL=init is not None,
         IS_VARLEN=is_varlen,
-        num_warps=int(os.getenv("RWKV7_PREFILL_WARPS", "2")),
+        num_warps=prefill_warps,
     )
     return out, final_state
 
