@@ -273,11 +273,15 @@ TP=1/2/4、align/none）、prefix cache 与 `--enforce-eager` 私有 graph 路�
   prefill 小桶私有图默认捕获 16/32/64（约 +80MB，首次每桶约 0.3–0.4s）；
   eager 模式私有 graph 对每个新 batch size 首次捕获有约 0.2–0.3s 开销。
 - 非 eager 模式下 prefill/mixed 批默认仍为 eager（小桶私有 prefill 图仅覆盖
-  16/32/64 token、max_seqs=1 的尾块/短 prompt）；prefill 主体仍逐 token scan。
+  16/32/64 token、max_seqs=1 的尾块/短 prompt）；prefill 主体默认逐 token
+  scan（`RWKV7_USE_CHUNKED_SCAN=1` 可 opt-in 13B TP1 chunked 并行 scan，
+  T=1024..8192 快约 2x、TTFT -4~-10%，PPL 中性但非逐位，默认关）。
 - 默认仍为 BF16；可选 W8A8 INT8 离线量化见 §8，量化改变输出，需按业务验收；
   推荐 `attn_ffn_no_edge_layers`（PPL +1.5%、GSM8K 持平、1.3–1.7x）。
-- prefill 仍有许多小算子与 Python 开销；大 T 的 chunked/并行 scan 未做
-  （当前 T=8192 scan 约 1s），是后续最大空间。
+- prefill 仍有许多小算子与 Python 开销；chunked/并行 scan 已实现为 opt-in
+  （`RWKV7_USE_CHUNKED_SCAN=1`，13B TP1 H=64/T>=128，kernel 2.0–2.1x、
+  C1/C4 TTFT -3~-11%，PPL 5.1346→5.1342；非逐位，默认关，需业务验收
+  greedy 行为）。W8A8 路径未开该 opt-in 复测。
 - vLLM compile / piecewise graph 未适配（保持 mode=NONE + full-decode graph）；
   torch.compile 路线经评估为负收益/硬阻塞（见 §9）。
 - LN+shift 对 H∈{1024,2048,4096}、bf16、8B 对齐已逐位复现 PyTorch Welford，
