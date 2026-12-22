@@ -659,6 +659,7 @@ __all__ = [
     "rwkv7_mix6",
     "rwkv7_recurrent_prefill",
     "rwkv7_recurrent_t1",
+    "rwkv7_prefill_shift_store",
     "rwkv7_prefill_shift_mix6",
     "rwkv7_prefill_shift_mix_k",
     "rwkv7_recurrent_t1_cache",
@@ -1229,3 +1230,76 @@ def rwkv7_prefill_shift_mix_k(
         num_warps=8,
     )
     return out
+
+
+if HAS_TRITON:
+
+    @triton.jit(do_not_specialize=["hidden_size"])
+    def _rwkv7_prefill_shift_store_kernel(
+        cache_ptr,
+        slot_ids_ptr,
+        x_ptr,
+        cu_ptr,
+        hidden_size,
+        cache_block_stride,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        seq = tl.program_id(0).to(tl.int64)
+        token = tl.load(cu_ptr + seq + 1).to(tl.int64) - 1
+        slot = tl.load(slot_ids_ptr + seq).to(tl.int64)
+        cols = tl.arange(0, BLOCK_SIZE)
+        mask = cols < hidden_size
+        values = tl.load(
+            x_ptr + token * hidden_size + cols, mask=mask, other=0
+        )
+        tl.store(
+            cache_ptr + slot * cache_block_stride + cols,
+            values,
+            mask=mask,
+        )
+
+
+def rwkv7_prefill_shift_store(
+    cache: torch.Tensor,
+    slot_ids: torch.Tensor,
+    hidden: torch.Tensor,
+    cu: torch.Tensor,
+) -> bool:
+    """Write the last token of each packed prefill sequence into shift cache."""
+    if not _flag("RWKV7_USE_TRITON_PREFILL_SHIFT", default=True):
+        return False
+    if not (
+        _triton_ready(hidden)
+        and HAS_TRITON
+        and hidden.ndim == 2
+        and hidden.is_contiguous()
+        and hidden.shape[0] > 0
+        and cache.ndim == 2
+        and cache.is_cuda
+        and cache.dtype == hidden.dtype
+        and cache.stride(-1) == 1
+        and cache.shape[1] == hidden.shape[1]
+        and slot_ids.ndim == 1
+        and slot_ids.device == hidden.device
+        and slot_ids.dtype in (torch.int32, torch.int64)
+        and slot_ids.is_contiguous()
+        and cu.ndim == 1
+        and cu.dtype == torch.int32
+        and cu.device == hidden.device
+        and cu.is_contiguous()
+        and cu.numel() == slot_ids.numel() + 1
+    ):
+        return False
+    hidden_size = hidden.shape[1]
+    block = triton.next_power_of_2(hidden_size)
+    _rwkv7_prefill_shift_store_kernel[(slot_ids.numel(),)](
+        cache,
+        slot_ids,
+        hidden,
+        cu,
+        hidden_size,
+        cache.stride(0),
+        BLOCK_SIZE=block,
+        num_warps=8,
+    )
+    return True

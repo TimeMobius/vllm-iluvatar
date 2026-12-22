@@ -91,6 +91,7 @@ from vllm_iluvatar.models.rwkv7.triton_ops import (
     rwkv7_mix6,
     rwkv7_prefill_shift_mix6,
     rwkv7_prefill_shift_mix_k,
+    rwkv7_prefill_shift_store,
     rwkv7_recurrent_prefill,
     rwkv7_recurrent_t1,
     rwkv7_recurrent_t1_cache,
@@ -1226,18 +1227,27 @@ class RWKV7Block(nn.Module, MambaBase):
             ffn_out = self.ffn.forward_prefill(ffn_input, ffn_delta)
         hidden_out = hidden_mid + ffn_out
 
-        last = (cu[1:] - 1).to(torch.long)
-        final_attn_shift = attn_input.index_select(0, last)
-        final_ffn_shift = ffn_input.index_select(0, last)
-        self.kv_cache[0].index_copy_(
-            0, slots, final_attn_shift.to(self.kv_cache[0].dtype)
+        attn_stored = rwkv7_prefill_shift_store(
+            self.kv_cache[0], slots, attn_input, cu
         )
+        ffn_stored = rwkv7_prefill_shift_store(
+            self.kv_cache[2], slots, ffn_input, cu
+        )
+        if not attn_stored or not ffn_stored:
+            last = (cu[1:] - 1).to(torch.long)
+        if not attn_stored:
+            final_attn_shift = attn_input.index_select(0, last)
+            self.kv_cache[0].index_copy_(
+                0, slots, final_attn_shift.to(self.kv_cache[0].dtype)
+            )
         self.kv_cache[1].index_copy_(
             0, slots, final_rec.to(self.kv_cache[1].dtype)
         )
-        self.kv_cache[2].index_copy_(
-            0, slots, final_ffn_shift.to(self.kv_cache[2].dtype)
-        )
+        if not ffn_stored:
+            final_ffn_shift = ffn_input.index_select(0, last)
+            self.kv_cache[2].index_copy_(
+                0, slots, final_ffn_shift.to(self.kv_cache[2].dtype)
+            )
         output[start:] = hidden_out
         if seq_vf_out is not None:
             v_first_out[start:] = seq_vf_out
