@@ -38,6 +38,32 @@ class RWKV7ModelConfig(MambaModelConfig):
         #   * mamba_block_size -> block_size / max_model_len
         #   * chunked prefill required for align
         super().verify_and_update_config(vllm_config)
+        # 13B TP=1: the default vLLM block size (16) forces an extra full-model
+        # prefill forward for the last partial block (e.g. 194 tokens ->
+        # 192+2).  A 512-token block removes that tail forward (TTFT
+        # 0.267 -> 0.172s measured) while still caching long prefixes at
+        # chunk ends.  Only apply when the operator did not choose a block or
+        # mamba block size, and only for the single-GPU 13B shape; other
+        # models/TP sizes keep their existing defaults.
+        cache_config = vllm_config.cache_config
+        model_config = getattr(vllm_config, "model_config", None)
+        parallel_config = getattr(vllm_config, "parallel_config", None)
+        hf_config = getattr(model_config, "hf_config", None)
+        if (
+            cache_config.enable_prefix_caching
+            and not getattr(cache_config, "user_specified_block_size", False)
+            and not getattr(cache_config, "user_specified_mamba_block_size", False)
+            and getattr(hf_config, "hidden_size", 0) == 4096
+            and getattr(hf_config, "num_hidden_layers", 0) == 61
+            and getattr(parallel_config, "tensor_parallel_size", 1) == 1
+        ):
+            cache_config.block_size = 512
+            cache_config.mamba_block_size = 512
+            logger.info_once(
+                "RWKV7: 13B TP=1 default cache block size set to 512 "
+                "(override with --block-size; use 16 for finer short-prompt "
+                "prefix-cache states)."
+            )
         if os.environ.get(ENV_ENABLE_COMPILE, "0").strip().lower() in {
             "1",
             "true",
