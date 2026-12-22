@@ -407,12 +407,13 @@ GSM8K 88%，约 1.1x）。`full`/`ffn` 仍保留但不再推荐：`full` 有可�
 风险，`ffn` 的收益被 `ffn_no_edge_layers`/`attn_ffn_no_edge_layers` 取代。
 所有量化 profile 都只能 opt-in，并在业务数据上验收。
 
-最终整合树（融合 decode + block512 + prefill 低风险优化/prefill 图）复测：BF16
-C1/C4/C16 TPOT 约 44.1/50.0/59.5ms（最终镜像代表值；同树/GPU 噪声下 43–47ms），
-推荐 profile `attn_ffn_no_edge_layers` 为 29.1/34.0/41.6ms（C16 聚合约 195
-tok/s），最终树 PPL 5.2081 vs BF16 5.1346（+1.43%）。最终树 GSM8K-100：
-BF16 86%（marked 95、trunc 3），推荐量化 92%（marked 96、trunc 1），n=100
-噪声约 ±9–10pp，无退化信号。详见 §9.1。
+最终整合树复测（融合 decode + LN exact/B>4 LoRA + block512 + prefill 低风险
+优化/prefill 图 + FFN key fastmm）：BF16 C1/C4/C16 TPOT 46.3/51.7/59.9ms
+（最终镜像 33b0c891928c 一次实测；共享主机噪声 ±5–10%，同树受控 A/B 见
+§9），推荐 profile `attn_ffn_no_edge_layers` 为 30.0/36.2/43.6ms（C16 聚合
+约 190 tok/s）；最终树 PPL 5.2081 vs BF16 5.1346（+1.43%）。最终树
+GSM8K-100：BF16 86%（marked 95、trunc 3），推荐量化 92%（marked 96、trunc 1），
+n=100 噪声约 ±9–10pp，无退化信号。详见 §9.1。
 
 ## 9. 13B TP1 V2 单卡 24 小时深度优化（2026-12-23）
 
@@ -425,22 +426,26 @@ BF16 PPL 5.128（6894 tokens，9+7 段 held-out），GSM8K-100 87%。
 ### 9.1 最终结果
 
 默认 BF16（无质量折衷；block512 align、maxlen 32768/maxseq16/bt2048/util0.90、
-非 eager full-decode graph、融合默认开、LN+shift 关）最终镜像标准
-`vllm serve` 代表值（共享机器，32 output tokens，冷唯一 prompt）：C1 TTFT
-0.167s / TPOT 44.06ms / 20.9 tok/s；C2 0.512s / 45.84ms / 33.0；C4 0.664s /
-49.95ms / 57.7；C8 0.988s / 54.94ms / 94.9；C16 1.885s / 59.52ms / 135.7。
-同树融合 ON/OFF 受控 A/B（GPU1/GPU5 两处独立）：C1 43.79 vs 47.86ms
-（-8.5%）、C2 -7.9%、C4 -4.0%，C8/C16 中性（B>4 gate 生效）。BF16 PPL
-5.1346 vs 旧 5.128（+0.13%）；最终树 GSM8K-100 86%（marked 95、trunc 3）
-vs 旧 87%（1 题噪声内）；旧 baseline golden 6 条中 5 条逐字相同，1 条近
-tie 分叉（同树 ON/OFF 15 prompts 13 相同，logprob 均值差 -0.00115 nats，
-判定质量中性）。
+非 eager full-decode graph、decode 融合默认开，含逐位精确 LN+shift 与 B>4
+LoRA 激活/epilogue 融合）最终镜像 33b0c891928c 一次标准 `vllm serve` 实测
+（共享主机/时钟噪声 ±5–10%；32 output tokens，冷唯一 prompt）：C1 TTFT
+0.161s / TPOT 46.31ms / 20.0 tok/s；C2 0.501s / 47.89ms / 32.1；C4 0.684s /
+51.72ms / 55.8；C8 1.018s / 56.47ms / 92.3；C16 1.929s / 59.94ms / 133.8。
+受控 A/B（同树、同机交替）：早期融合（A4/B4fast/T1-epilogue/LoRA gate）使
+C1 43.79 vs 47.86ms（-8.5%）、C2 -7.9%、C4 -4.0%，C8/C16 中性；后续
+LN+shift 逐位精确融合 + B>4 LoRA 激活/epilogue 融合使 C1 -0.2、C2/C4
+-0.6~0.7、C8 -1.84、C16 -2.01ms（TPOT p50 两轮均值）。BF16 PPL 5.1346 vs
+旧 5.128（+0.13%）；最终树 GSM8K-100 86%（marked 95、trunc 3）vs 旧 87%
+（1 题噪声内）；旧 baseline golden 6 条中 5 条逐字相同，1 条近 tie 分叉
+（同树 ON/OFF 15 prompts 13 相同，logprob 均值差 -0.00115 nats，判定质量
+中性）。
 
 可选低延迟 profile（非默认）：W8A8 INT8 `attn_ffn_no_edge_layers`
 （attention r/k/v/o + FFN key/value 跳过 layer0/60，362/366 tensors；
-13.57GiB 权重、14.29GiB KV/state）最终镜像实测 C1 TTFT 0.130s / TPOT
-29.11ms / 31.0 tok/s；C2 0.404s/30.92ms/46.9；C4 0.485s/34.04ms/82.8；
-C8 0.704s/38.15ms/135.4；C16 1.307s/41.64ms/195.0。最终树 PPL 5.2081
+13.57GiB 权重、14.29GiB KV/state）最终镜像实测 C1 TTFT 0.142s / TPOT
+29.95ms / 29.9 tok/s；C2 0.416s/32.96ms/44.4；C4 0.474s/36.18ms/79.9；
+C8 0.670s/40.32ms/133.0；C16 1.311s/43.55ms/190.3（最终镜像 33b0c891928c
+一次实测；共享主机噪声 ±5–10%）。最终树 PPL 5.2081
 （相对最终 BF16 +1.43%，相对旧 BF16 +1.56%）；最终树 GSM8K-100 92%
 （marked 96/100、trunc 1；BF16 86%、marked 95、trunc 3；n=100 噪声
 ±9–10pp，无退化信号）。full W8A8（PPL +6.82%、GSM8K 79%）被该 profile
@@ -662,7 +667,7 @@ profile `attn_ffn_no_edge_layers`（checkpoint
   要释放 C24/C32 需要 maxseq32+util0.95。
 - quant 在 ms32/u0.95 的复测值比 final image 代表值（187/200/222）高约
   3–6%，处于共享机器噪声范围；BF16 ms16/u0.90 的 C16 135.2 与 final image
-  的 135.7 一致。
+  的一次实测 133.8 同量级（共享主机噪声）。
 - 状态/显存：BF16 ms16 3.29 GiB / 884,736 tok，ms32/u0.95 4.89 GiB /
   1,310,720 tok；quant ms16 14.29 GiB / 3,866,624 tok，ms32/u0.95 15.9 GiB /
   4,292,608 tok；两种配置下 C16/C24/C32 均 16/16、24/24、32/32 成功。
