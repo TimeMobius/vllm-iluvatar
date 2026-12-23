@@ -511,8 +511,10 @@ C8 0.670s/40.32ms/133.0；C16 1.311s/43.55ms/190.3（最终镜像 5218bfc110b3
   -1.21ms、B=16 -2.99ms；B=1/prefill 完全一致（PPL 5.135 不变、
   golden6/6）。B>4 输出/state 非逐位（GEMM 累加顺序；B=8 单层 bitwise，
   B=16 仅 64/262144 元素 1-ulp；短 prompt 并发 greedy B8 5/8、B16 7/16
-  文本相同，near-tie 翻转）；W8A8 下未测；默认关，接受 near-tie 漂移后
-  可开启拿吞吐收益。TP>1/layer0/B<=4/prefill 自动回退。
+  文本相同，near-tie 翻转）；W8A8 推荐 profile 下也验证可运行：C8 38.24 vs
+  40.32ms、C16 41.71 vs 43.55ms，GSM8K-100 91% vs 默认 92%；BF16 下
+  GSM8K-100 90% vs 默认 86%（无退化信号，n=100 噪声 ±9–10pp）；默认关，
+  接受 near-tie 漂移后可开启拿吞吐收益。TP>1/layer0/B<=4/prefill 自动回退。
 - 已否决：B>4 用 A4 替代 vendor A、B>4 LoRA/state A4 融合、multi-row A4、
   自定义 dense multi-GEMV/bmm（vendor 已接近 HBM 带宽；自研 Triton 最高约
   430GB/s vs vendor ~640；堆叠 4×4096² 需 +5.9GB 放不下）。
