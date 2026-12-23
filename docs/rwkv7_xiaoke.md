@@ -409,7 +409,7 @@ GSM8K 88%，约 1.1x）。`full`/`ffn` 仍保留但不再推荐：`full` 有可�
 
 最终整合树复测（融合 decode + LN exact/B>4 LoRA + block512 + prefill 低风险
 优化/prefill 图 + FFN key fastmm）：BF16 C1/C4/C16 TPOT 46.3/51.7/59.9ms
-（最终镜像 beb466f76be0 一次实测；共享主机噪声 ±5–10%，同树受控 A/B 见
+（最终镜像 5218bfc110b3 一次实测；共享主机噪声 ±5–10%，同树受控 A/B 见
 §9），推荐 profile `attn_ffn_no_edge_layers` 为 30.0/36.2/43.6ms（C16 聚合
 约 190 tok/s）；最终树 PPL 5.2081 vs BF16 5.1346（+1.43%）。最终树
 GSM8K-100：BF16 86%（marked 95、trunc 3），推荐量化 92%（marked 96、trunc 1），
@@ -427,7 +427,7 @@ BF16 PPL 5.128（6894 tokens，9+7 段 held-out），GSM8K-100 87%。
 
 默认 BF16（无质量折衷；block512 align、maxlen 32768/maxseq16/bt2048/util0.90、
 非 eager full-decode graph、decode 融合默认开，含逐位精确 LN+shift 与 B>4
-LoRA 激活/epilogue 融合）最终镜像 beb466f76be0 一次标准 `vllm serve` 实测
+LoRA 激活/epilogue 融合）最终镜像 5218bfc110b3 一次标准 `vllm serve` 实测
 （共享主机/时钟噪声 ±5–10%；32 output tokens，冷唯一 prompt）：C1 TTFT
 0.161s / TPOT 46.31ms / 20.0 tok/s；C2 0.501s / 47.89ms / 32.1；C4 0.684s /
 51.72ms / 55.8；C8 1.018s / 56.47ms / 92.3；C16 1.929s / 59.94ms / 133.8。
@@ -444,7 +444,7 @@ LN+shift 逐位精确融合 + B>4 LoRA 激活/epilogue 融合使 C1 -0.2、C2/C4
 （attention r/k/v/o + FFN key/value 跳过 layer0/60，362/366 tensors；
 13.57GiB 权重、14.29GiB KV/state）最终镜像实测 C1 TTFT 0.142s / TPOT
 29.95ms / 29.9 tok/s；C2 0.416s/32.96ms/44.4；C4 0.474s/36.18ms/79.9；
-C8 0.670s/40.32ms/133.0；C16 1.311s/43.55ms/190.3（最终镜像 beb466f76be0
+C8 0.670s/40.32ms/133.0；C16 1.311s/43.55ms/190.3（最终镜像 5218bfc110b3
 一次实测；共享主机噪声 ±5–10%）。最终树 PPL 5.2081
 （相对最终 BF16 +1.43%，相对旧 BF16 +1.56%）；最终树 GSM8K-100 92%
 （marked 96/100、trunc 1；BF16 86%、marked 95、trunc 3；n=100 噪声
@@ -501,6 +501,18 @@ C8 0.670s/40.32ms/133.0；C16 1.311s/43.55ms/190.3（最终镜像 beb466f76be0
   -0.077/-0.063/-0.198/-0.036/-0.018ms（C1/C2/C4 两轮同向为负，C4 接近
   0.2ms，C8/C16 噪声内）。因真实收益低于 0.2ms 门槛，默认保持关闭；
   `RWKV7_USE_FUSED_RESIDUAL=1` 开启。
+- **packed B>4 LoRA-A（opt-in，默认关）**：`RWKV7_USE_PACKED_LORA_A_LARGE_BATCH=1`。
+  每层预打包 `W_cat=[W_w;W_a;W_v;W_g]`（`[896,4096]` bf16，约 440MiB，按
+  data_ptr/version 缓存、不复制整模型），B>4 时把 `X_cat=[xw;xa;xv;xg]`
+  （`[4B,4096]`，与 shift/mix 共享 view 零拷贝）做**单个 torch.matmul**
+  （丢弃 off-diagonal 块），再 gather + 融合 w tanh/g sigmoid；B 阶段仍 4 个
+  vendor GEMM + 融合 epilogue。服务 A/B（同树交替两轮）C8 50.02 vs
+  52.87ms（-5.4%）、C16 56.02 vs 58.10ms（-3.6%）；随机整模型图 B=8
+  -1.21ms、B=16 -2.99ms；B=1/prefill 完全一致（PPL 5.135 不变、
+  golden6/6）。B>4 输出/state 非逐位（GEMM 累加顺序；B=8 单层 bitwise，
+  B=16 仅 64/262144 元素 1-ulp；短 prompt 并发 greedy B8 5/8、B16 7/16
+  文本相同，near-tie 翻转）；W8A8 下未测；默认关，接受 near-tie 漂移后
+  可开启拿吞吐收益。TP>1/layer0/B<=4/prefill 自动回退。
 - 已否决：B>4 用 A4 替代 vendor A、B>4 LoRA/state A4 融合、multi-row A4、
   自定义 dense multi-GEMV/bmm（vendor 已接近 HBM 带宽；自研 Triton 最高约
   430GB/s vs vendor ~640；堆叠 4×4096² 需 +5.9GB 放不下）。
@@ -641,18 +653,20 @@ C8 0.670s/40.32ms/133.0；C16 1.311s/43.55ms/190.3（最终镜像 beb466f76be0
   `RWKV7_FUSED_STATE_MAX_BATCH=4`、`RWKV7_USE_FUSED_LN_SHIFT`（未设时
   H∈{1024,2048,4096} 精确融合默认开；`=0` 关闭，`=1` 对其它 H 显式旧近似）、
   `RWKV7_USE_FUSED_RESIDUAL`（默认 0；`=1` 开启 decode 跨层残差融合）、
-  `RWKV7_USE_FUSED_LORA_LARGE_BATCH=1`、`RWKV7_USE_PREFILL_GRAPH=1`、`RWKV7_PREFILL_GRAPH_SIZES=16,32,64`、
+  `RWKV7_USE_FUSED_LORA_LARGE_BATCH=1`、`RWKV7_USE_PACKED_LORA_A_LARGE_BATCH=0`、
+  `RWKV7_USE_PREFILL_GRAPH=1`、`RWKV7_PREFILL_GRAPH_SIZES=16,32,64`、
   `RWKV7_PREFILL_GRAPH_MAX_SEQS=1`、`RWKV7_USE_TORCH_PREFILL_GEMM=1`、
   `RWKV7_TORCH_PREFILL_GEMM_FFN_KEY_MIN_TOKENS=256`、
   `RWKV7_KKPRE_ROWS=4`、`RWKV7_EPILOGUE_ROWS=4`、`RWKV7_USE_TRITON_SQRELU=1`、
   `RWKV7_USE_CHUNKED_SCAN=0`、`RWKV7_CHUNKED_SCAN_MIN_T=128`、
   `RWKV7_CHUNKED_SCAN_ANY_HEADS=0`。
 - 测试：`/mnt/data/Codes/verify_all.sh` 覆盖 pytest（CPU reference/frontend/
-  attention backend）+ GPU kernel/graph/fusion/decode-batch-gate；另有
-  `rwkv7_cpu_reference_check.py` 3B/13B coverage。镜像最终验证日志
-  `/mnt/data/Codes/logs/image_final_bf16.log`、`image_final_quant.log`、
-  `image_final_*_bench2.json`；基准/配置原始数据在 `/mnt/data/Codes/logs/` 与
-  `/mnt/data/Codes/experiments/{sched13b,quant13b,fusion13b,prefill13b,kernels13b,compile13b}/`。
+  attention backend）+ GPU kernel/graph/fusion/decode-batch-gate/ln-exact/
+  lora-large/residual/packed-lora 检查；另有 `rwkv7_cpu_reference_check.py`
+  3B/13B coverage。最终镜像验证日志：`/mnt/data/Codes/logs/image_final2_bf16.log`、
+  `image_final2_quant.log`、`image_final2_*_bench2.json`；基准/配置原始数据在
+  `/mnt/data/Codes/logs/` 与
+  `/mnt/data/Codes/experiments/{sched13b,quant13b,fusion13b,prefill13b,kernels13b,compile13b,scan13b,ln13b,res13b,lorabig13b}/`。
 
 ### 9.7 Quant 长 prompt 与高并发复测（quant13b follow-up）
 
