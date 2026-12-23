@@ -25,6 +25,11 @@
 #     by default; prefill/mixed batches stay eager.  --enforce-eager is still
 #     available via RWKV7_ENFORCE_EAGER=1 (private decode/logits graphs remain).
 #
+# Optional long-context chunked parallel prefill scan (13B TP1, H=64, T>=128):
+#   RWKV7_USE_CHUNKED_SCAN=1 scripts/serve_xiaoke.sh 13b
+# It speeds the scan kernel ~2x (C1/C4 long-prompt TTFT -4~11%), keeps PPL
+# neutral (5.1346->5.1342) but is not bitwise (tests and docs §9.3); default 0.
+#
 # Optional W8A8 INT8 profiles (see scripts/quantize_xiaoke_w8a8.sh and
 # docs/rwkv7_xiaoke.md §8) are served by pointing the script at the quantized
 # checkpoint; the checkpoint config selects compressed-tensors automatically:
