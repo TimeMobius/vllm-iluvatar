@@ -485,6 +485,22 @@ C8 0.670s/40.32ms/133.0；C16 1.311s/43.55ms/190.3（最终镜像 33b0c891928c
   整模型 B=8/16 输出/state 0 mismatch；eager B=8 -1.74ms、B=16 -0.82ms；
   真服务 C8 -1.84ms、C16 -2.01ms（含 LN exact）。`RWKV7_USE_FUSED_LORA_LARGE_BATCH=0`
   回退。
+- **Decode 跨层残差融合（逐位一致，opt-in，默认关闭）**：把每层 FFN 后的
+  `hidden_mid + ffn_out` 折入下一层 attention 的精确 LN+shift kernel
+  （`rwkv7_decode_add_ln_shift_mix6`），末层折入最终 norm
+  （`rwkv7_decode_add_ln_exact`），pure decode 每步移除 61 个独立 bf16 add
+  launch；仅 TP=1、bf16、H∈{1024,2048,4096}、精确 LN+shift 模式、pure decode
+  （eager 与 FULL_DECODE_ONLY 全图/私有 decode 图）启用，其它 H/TP>1/fp16/
+  `RWKV7_USE_FUSED_LN_SHIFT=0`/prefill 自动回退。逐位对拍：kernel H=1024/
+  2048/4096、B=1..16、masked/unmasked；整模型 B=1/2/4/8/16 eager+CUDA graph
+  输出与全部 state 0 mismatch；真权重 BF16 golden 4 次 6/6 与旧 final golden
+  相同，W8A8 推荐 profile golden on/off 6/6 相同。收益：随机 13B eager
+  B=1 去掉 add 282.6us/step，但融合后的 LN+shift kernel 比原 `ln_shift_mix6`
+  慢 ~2.4us/层（双输入 Welford + 写回残差），净设备节省 ~0.15ms/step（B=1），
+  模型图 B=8 -0.17ms；真服务两轮 A/B（C1/C2/C4/C8/C16）TPOT 平均差
+  -0.077/-0.063/-0.198/-0.036/-0.018ms（C1/C2/C4 两轮同向为负，C4 接近
+  0.2ms，C8/C16 噪声内）。因真实收益低于 0.2ms 门槛，默认保持关闭；
+  `RWKV7_USE_FUSED_RESIDUAL=1` 开启。
 - 已否决：B>4 用 A4 替代 vendor A、B>4 LoRA/state A4 融合、multi-row A4、
   自定义 dense multi-GEMV/bmm（vendor 已接近 HBM 带宽；自研 Triton 最高约
   430GB/s vs vendor ~640；堆叠 4×4096² 需 +5.9GB 放不下）。
@@ -604,6 +620,10 @@ C8 0.670s/40.32ms/133.0；C16 1.311s/43.55ms/190.3（最终镜像 33b0c891928c
   H∈{1024,2048,4096} 的逐位精确版默认启用，其它 H 回退 PyTorch。
 - **dense custom GEMV/multi-GEMV/bmm/multi-row A4**：均不敌 vendor 或显存不可行。
 - **prefix-match-unit=1**：单 KV group 下 hash_block_size=block_size，被忽略。
+- **decode 跨层残差 add 融合**：实现逐位一致、无回退，但实测真实服务仅
+  C1/C2/C4 有 0.06–0.20ms（0.14–0.40%），C8/C16 在噪声内；未达 0.2ms 目标
+  （add kernel 4.5–6us 被融合 kernel 内 ~2.4us 双输入/写回开销抵消）。保留
+  opt-in（`RWKV7_USE_FUSED_RESIDUAL=1`），不默认开启。
 - **W8A8 full/ffn、FP8、W8A16**：精度或性能不满足推荐标准。
 
 ### 9.6 精度/复现口径与 env
@@ -620,6 +640,7 @@ C8 0.670s/40.32ms/133.0；C16 1.311s/43.55ms/190.3（最终镜像 33b0c891928c
   `RWKV7_FUSED_LORA_MAX_BATCH=4`、`RWKV7_USE_FUSED_STATE=1`、
   `RWKV7_FUSED_STATE_MAX_BATCH=4`、`RWKV7_USE_FUSED_LN_SHIFT`（未设时
   H∈{1024,2048,4096} 精确融合默认开；`=0` 关闭，`=1` 对其它 H 显式旧近似）、
+  `RWKV7_USE_FUSED_RESIDUAL`（默认 0；`=1` 开启 decode 跨层残差融合）、
   `RWKV7_USE_FUSED_LORA_LARGE_BATCH=1`、`RWKV7_USE_PREFILL_GRAPH=1`、`RWKV7_PREFILL_GRAPH_SIZES=16,32,64`、
   `RWKV7_PREFILL_GRAPH_MAX_SEQS=1`、`RWKV7_USE_TORCH_PREFILL_GEMM=1`、
   `RWKV7_TORCH_PREFILL_GEMM_FFN_KEY_MIN_TOKENS=256`、

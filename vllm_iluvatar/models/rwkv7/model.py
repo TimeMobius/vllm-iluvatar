@@ -83,9 +83,12 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm_iluvatar.models.rwkv7.configuration_rwkv7 import RWKV7Config
 from vllm_iluvatar.models.rwkv7.triton_ops import (
     HAS_TRITON,
+    rwkv7_decode_add_ln_exact,
     rwkv7_decode_add_ln_shift_mix_k,
+    rwkv7_decode_add_ln_shift_mix6,
     rwkv7_decode_fused_available,
     rwkv7_decode_ln_shift_mix6,
+    rwkv7_decode_residual_fusion_ready,
     rwkv7_decode_shift_mix6,
     rwkv7_decode_t1_epilogue_cache,
     rwkv7_decode_shift_mix_k,
@@ -1726,57 +1729,93 @@ class RWKV7Block(nn.Module, MambaBase):
 
     def forward_decode_indices(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | None,
         v_first: torch.Tensor | None,
         slot_ids: torch.Tensor,
         has_initial: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        prev_residual: tuple[torch.Tensor, torch.Tensor] | None = None,
+        return_residual: bool = False,
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor]
+        | tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]
+    ):
         """Pure decode step with state slots supplied as a device tensor.
 
         The recurrent matrix cache is read and updated in place by one Triton
         kernel; attention/FFN token-shift rows use vectorized index ops.  There
         is no Python branch on tensor contents, so the whole step is CUDA-graph
         capturable.
+
+        When ``prev_residual`` is given, it holds the previous layer's
+        ``(hidden_mid, ffn_out)`` and the residual add is fused into this
+        layer's attention LayerNorm+shift kernel.  With ``return_residual`` the
+        FFN residual add is deferred and ``((hidden_mid, ffn_out), v_first)``
+        is returned for the next layer (or the model final norm) to consume.
         """
+        probe = hidden_states if prev_residual is None else prev_residual[0]
         if (
             HAS_TRITON
             and self.kv_cache[1].shape[-2:] == (64, 64)
             and rwkv7_decode_fused_available(
-                self.kv_cache[0], slot_ids, hidden_states, self.kv_cache[1]
+                self.kv_cache[0], slot_ids, probe, self.kv_cache[1]
             )
             and rwkv7_decode_fused_available(
-                self.kv_cache[2], slot_ids, hidden_states, self.kv_cache[1]
+                self.kv_cache[2], slot_ids, probe, self.kv_cache[1]
             )
         ):
             residual = hidden_states
-            if self.pre_norm is not None:
-                residual = self.pre_norm(residual)
-            attn_out_vf = None
+            attn_mixed = None
             use_ln_shift = _env_flag("RWKV7_USE_FUSED_LN_SHIFT", True)
-            if use_ln_shift:
-                attn_mixed = rwkv7_decode_ln_shift_mix6(
-                    residual,
-                    self.attn_norm.weight,
-                    self.attn_norm.bias,
-                    self.attn_norm.eps,
-                    self.kv_cache[0],
-                    slot_ids,
-                    self.attn.x_r.squeeze(0).squeeze(0),
-                    self.attn.x_w.squeeze(0).squeeze(0),
-                    self.attn.x_k.squeeze(0).squeeze(0),
-                    self.attn.x_v.squeeze(0).squeeze(0),
-                    self.attn.x_a.squeeze(0).squeeze(0),
-                    self.attn.x_g.squeeze(0).squeeze(0),
-                    has_initial=has_initial,
-                )
-                if attn_mixed is not None:
-                    attn_out_vf = self.attn.forward_decode_cache_fused_mixed(
-                        attn_mixed,
+            if prev_residual is not None:
+                if use_ln_shift:
+                    fused_attn = rwkv7_decode_add_ln_shift_mix6(
+                        prev_residual[0],
+                        prev_residual[1],
+                        self.attn_norm.weight,
+                        self.attn_norm.bias,
+                        self.attn_norm.eps,
+                        self.kv_cache[0],
                         slot_ids,
-                        self.kv_cache[1],
-                        v_first,
+                        self.attn.x_r.squeeze(0).squeeze(0),
+                        self.attn.x_w.squeeze(0).squeeze(0),
+                        self.attn.x_k.squeeze(0).squeeze(0),
+                        self.attn.x_v.squeeze(0).squeeze(0),
+                        self.attn.x_a.squeeze(0).squeeze(0),
+                        self.attn.x_g.squeeze(0).squeeze(0),
                         has_initial=has_initial,
                     )
+                    if fused_attn is not None:
+                        residual, attn_mixed = fused_attn
+                if attn_mixed is None:
+                    residual = prev_residual[0] + prev_residual[1]
+            else:
+                if self.pre_norm is not None:
+                    residual = self.pre_norm(residual)
+                if use_ln_shift:
+                    attn_mixed = rwkv7_decode_ln_shift_mix6(
+                        residual,
+                        self.attn_norm.weight,
+                        self.attn_norm.bias,
+                        self.attn_norm.eps,
+                        self.kv_cache[0],
+                        slot_ids,
+                        self.attn.x_r.squeeze(0).squeeze(0),
+                        self.attn.x_w.squeeze(0).squeeze(0),
+                        self.attn.x_k.squeeze(0).squeeze(0),
+                        self.attn.x_v.squeeze(0).squeeze(0),
+                        self.attn.x_a.squeeze(0).squeeze(0),
+                        self.attn.x_g.squeeze(0).squeeze(0),
+                        has_initial=has_initial,
+                    )
+            attn_out_vf = None
+            if attn_mixed is not None:
+                attn_out_vf = self.attn.forward_decode_cache_fused_mixed(
+                    attn_mixed,
+                    slot_ids,
+                    self.kv_cache[1],
+                    v_first,
+                    has_initial=has_initial,
+                )
             if attn_out_vf is None:
                 attn_input = self.attn_norm(residual)
                 attn_out_vf = self.attn.forward_decode_cache_fused(
@@ -1817,6 +1856,8 @@ class RWKV7Block(nn.Module, MambaBase):
                         has_initial=has_initial,
                     )
                 if ffn_out is not None:
+                    if return_residual:
+                        return (hidden_mid, ffn_out), attn_out_vf[1]
                     return hidden_mid + ffn_out, attn_out_vf[1]
                 raise RuntimeError(
                     "RWKV7 fused FFN decode path became unavailable mid-step"
@@ -1830,6 +1871,10 @@ class RWKV7Block(nn.Module, MambaBase):
             or self.kv_cache[1].shape[-2:] != (64, 64)
             or not _env_flag("RWKV7_USE_TRITON_T1_CACHE", True)
         ):
+            if return_residual or prev_residual is not None:
+                raise RuntimeError(
+                    "RWKV7 residual chain requested without fused decode kernels"
+                )
             if has_initial is not None:
                 raise RuntimeError(
                     "RWKV7 masked fused decode requested without fused kernels"
@@ -1871,6 +1916,10 @@ class RWKV7Block(nn.Module, MambaBase):
         ffn_shift = self.kv_cache[2].index_select(0, slot_ids).to(
             hidden_states.dtype
         )
+        if prev_residual is not None:
+            raise RuntimeError(
+                "RWKV7 residual chain requested without fused decode kernels"
+            )
         residual = hidden_states
         if self.pre_norm is not None:
             residual = self.pre_norm(residual)
@@ -1891,6 +1940,8 @@ class RWKV7Block(nn.Module, MambaBase):
         self.kv_cache[2].index_copy_(
             0, slot_ids, ffn_input.to(self.kv_cache[2].dtype)
         )
+        if return_residual:
+            return (hidden_mid, ffn_out), v_first_out
         return hidden_mid + ffn_out, v_first_out
 
     # -- metadata-driven batch forward --------------------------------------
@@ -2323,10 +2374,74 @@ class RWKV7Model(nn.Module):
             all_initial = cached[1]
         return meta if all_initial else None
 
+    def _decode_residual_chain_ready(
+        self, hidden_states: torch.Tensor, slot_ids: torch.Tensor
+    ) -> bool:
+        """Whether the pure-decode cross-layer residual chain is usable."""
+        if not _env_flag("RWKV7_USE_FUSED_RESIDUAL", False):
+            return False
+        if get_tp_world_size() != 1:
+            return False
+        if not rwkv7_decode_residual_fusion_ready(hidden_states):
+            return False
+        if (
+            slot_ids.ndim != 1
+            or slot_ids.numel() != hidden_states.shape[0]
+            or slot_ids.device != hidden_states.device
+            or slot_ids.dtype not in (torch.int32, torch.int64)
+            or not slot_ids.is_contiguous()
+        ):
+            return False
+        for layer in self.layers:
+            kv = layer.kv_cache
+            if kv[1].shape[-2:] != (64, 64):
+                return False
+            if not rwkv7_decode_fused_available(
+                kv[0], slot_ids, hidden_states, kv[1]
+            ) or not rwkv7_decode_fused_available(
+                kv[2], slot_ids, hidden_states, kv[1]
+            ):
+                return False
+        return True
+
+    def _forward_decode_residual_chain(
+        self,
+        hidden_states: torch.Tensor,
+        slot_ids: torch.Tensor,
+        has_initial: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Pure decode where each layer's residual add is fused into the next
+        layer's attention LayerNorm+shift (and the last one into the model
+        LayerNorm).  Bitwise identical to the separate-add path."""
+        state = None
+        v_first = None
+        for layer in self.layers:
+            state, v_first = layer.forward_decode_indices(
+                hidden_states if state is None else None,
+                v_first,
+                slot_ids,
+                has_initial=has_initial,
+                prev_residual=state,
+                return_residual=True,
+            )
+        hidden_mid, ffn_out = state
+        out = rwkv7_decode_add_ln_exact(
+            hidden_mid,
+            ffn_out,
+            self.norm.weight,
+            self.norm.bias,
+            self.norm.eps,
+        )
+        if out is None:
+            out = self.norm(hidden_mid + ffn_out)
+        return out
+
     def _decode_graph_body(
         self, input_ids: torch.Tensor, slot_ids: torch.Tensor
     ) -> torch.Tensor:
         hidden_states = self.embed_tokens(input_ids)
+        if self._decode_residual_chain_ready(hidden_states, slot_ids):
+            return self._forward_decode_residual_chain(hidden_states, slot_ids)
         v_first = None
         for layer in self.layers:
             hidden_states, v_first = layer.forward_decode_indices(
@@ -2661,6 +2776,12 @@ class RWKV7Model(nn.Module):
                 decode_has_initial = (
                     first_meta.seq_lens[:n_dec] > 1
                 ).to(torch.int8)
+        if decode_slot_ids is not None and self._decode_residual_chain_ready(
+            hidden_states, decode_slot_ids
+        ):
+            return self._forward_decode_residual_chain(
+                hidden_states, decode_slot_ids, decode_has_initial
+            )
         v_first = None
         for layer in self.layers:
             layer_metadata = (

@@ -78,6 +78,31 @@ def _ln_shift_mode(hidden_size: int) -> tuple[bool, bool]:
     return enabled, enabled and exact
 
 
+def rwkv7_decode_residual_fusion_ready(
+    hidden: torch.Tensor,
+) -> bool:
+    """Whether the decode cross-layer residual-fusion chain can run exactly.
+
+    The chain fuses the FFN residual add into the next layer's attention
+    LayerNorm+shift kernel (and the final FFN add into the model LayerNorm).
+    It only supports the bit-exact LayerNorm emulation, so it is enabled for
+    the same hidden sizes / modes as the exact fused LN+shift path.
+    """
+    if not HAS_TRITON:
+        return False
+    if (
+        not isinstance(hidden, torch.Tensor)
+        or hidden.ndim != 2
+        or hidden.dtype != torch.bfloat16
+        or not hidden.is_contiguous()
+        or not hidden.is_cuda
+        or hidden.shape[0] <= 0
+    ):
+        return False
+    use_fused, exact = _ln_shift_mode(hidden.shape[1])
+    return bool(use_fused and exact)
+
+
 # ---------------------------------------------------------------------------
 # Decode (T=1) recurrent update and output reduction
 # ---------------------------------------------------------------------------
@@ -2669,6 +2694,175 @@ if HAS_TRITON:
             mask=mask,
         )
 
+    @triton.jit
+    def _rwkv7_decode_add_ln_shift_mix6_kernel(
+        residual_a_ptr,
+        residual_b_ptr,
+        w_ptr,
+        b_ptr,
+        cache_ptr,
+        slot_ids_ptr,
+        has_initial_ptr,
+        xr_p_ptr,
+        xw_p_ptr,
+        xk_p_ptr,
+        xv_p_ptr,
+        xa_p_ptr,
+        xg_p_ptr,
+        out_res_ptr,
+        outr_ptr,
+        outw_ptr,
+        outk_ptr,
+        outv_ptr,
+        outa_ptr,
+        outg_ptr,
+        scratch_ptr,
+        hidden_size,
+        cache_block_stride,
+        eps,
+        BLOCK: tl.constexpr,
+        USE_INITIAL_MASK: tl.constexpr,
+        J: tl.constexpr,
+        H_CONST: tl.constexpr,
+        RECIPS: tl.constexpr,
+    ):
+        # Cross-layer fusion: hidden = bf16(residual_a + residual_b) is both
+        # stored (it is the next residual) and fed to the exact LayerNorm and
+        # token-shift mix.  The bf16 rounding point of the add matches the
+        # separate PyTorch add, so the output is bitwise identical.
+        row = tl.program_id(0)
+        slot = tl.load(slot_ids_ptr + row).to(tl.int64)
+        cols = tl.arange(0, BLOCK)
+        mask = cols < hidden_size
+        base = row * hidden_size
+        p = tl.arange(0, 256)
+        t = _rwkv7_ln_leaf_lane(p)
+        mean_l = tl.zeros([256], dtype=tl.float32)
+        s2_l = tl.zeros([256], dtype=tl.float32)
+        for jj in tl.static_range(J):
+            idx = 4 * t + (jj // 4) * 1024 + (jj % 4)
+            a = tl.load(residual_a_ptr + base + idx).to(tl.float32)
+            b = tl.load(residual_b_ptr + base + idx).to(tl.float32)
+            val = (a + b).to(tl.bfloat16).to(tl.float32)
+            delta = val - mean_l
+            new_mean = tl.fma(delta, RECIPS[jj], mean_l)
+            s2_l = tl.fma(delta, val - new_mean, s2_l)
+            mean_l = new_mean
+        mean, rstd = _rwkv7_ln_exact_finalize(
+            mean_l, s2_l, scratch_ptr, row, J, H_CONST, eps
+        )
+        a = tl.load(
+            residual_a_ptr + base + cols, mask=mask, other=0.0
+        ).to(tl.float32)
+        b = tl.load(
+            residual_b_ptr + base + cols, mask=mask, other=0.0
+        ).to(tl.float32)
+        x_bf = (a + b).to(tl.bfloat16)
+        tl.store(out_res_ptr + base + cols, x_bf, mask=mask)
+        x = x_bf.to(tl.float32)
+        gamma = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        beta = tl.load(b_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        y = gamma * (rstd * (x - mean)) + beta
+        y_bf = y.to(tl.bfloat16).to(tl.float32)
+        cached = tl.load(
+            cache_ptr + slot * cache_block_stride + cols, mask=mask, other=0.0
+        ).to(tl.float32)
+        if USE_INITIAL_MASK:
+            has_init = tl.load(has_initial_ptr + row).to(tl.int32) != 0
+            cached = tl.where(has_init, cached, 0.0)
+        delta = (cached - y_bf).to(tl.bfloat16).to(tl.float32)
+        xr_p = tl.load(xr_p_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        xw_p = tl.load(xw_p_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        xk_p = tl.load(xk_p_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        xv_p = tl.load(xv_p_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        xa_p = tl.load(xa_p_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        xg_p = tl.load(xg_p_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        tl.store(
+            outr_ptr + base + cols,
+            (y_bf + delta * xr_p).to(tl.bfloat16),
+            mask=mask,
+        )
+        tl.store(
+            outw_ptr + base + cols,
+            (y_bf + delta * xw_p).to(tl.bfloat16),
+            mask=mask,
+        )
+        tl.store(
+            outk_ptr + base + cols,
+            (y_bf + delta * xk_p).to(tl.bfloat16),
+            mask=mask,
+        )
+        tl.store(
+            outv_ptr + base + cols,
+            (y_bf + delta * xv_p).to(tl.bfloat16),
+            mask=mask,
+        )
+        tl.store(
+            outa_ptr + base + cols,
+            (y_bf + delta * xa_p).to(tl.bfloat16),
+            mask=mask,
+        )
+        tl.store(
+            outg_ptr + base + cols,
+            (y_bf + delta * xg_p).to(tl.bfloat16),
+            mask=mask,
+        )
+        tl.store(
+            cache_ptr + slot * cache_block_stride + cols,
+            y_bf.to(tl.bfloat16),
+            mask=mask,
+        )
+
+    @triton.jit
+    def _rwkv7_decode_add_ln_exact_kernel(
+        residual_a_ptr,
+        residual_b_ptr,
+        w_ptr,
+        b_ptr,
+        out_ptr,
+        scratch_ptr,
+        hidden_size,
+        eps,
+        BLOCK: tl.constexpr,
+        J: tl.constexpr,
+        H_CONST: tl.constexpr,
+        RECIPS: tl.constexpr,
+    ):
+        # Final FFN residual add fused into the model LayerNorm: the added
+        # value is rounded to bf16 before the exact Welford pass, matching a
+        # separate bf16 add followed by nn.LayerNorm.
+        row = tl.program_id(0)
+        cols = tl.arange(0, BLOCK)
+        mask = cols < hidden_size
+        base = row * hidden_size
+        p = tl.arange(0, 256)
+        t = _rwkv7_ln_leaf_lane(p)
+        mean_l = tl.zeros([256], dtype=tl.float32)
+        s2_l = tl.zeros([256], dtype=tl.float32)
+        for jj in tl.static_range(J):
+            idx = 4 * t + (jj // 4) * 1024 + (jj % 4)
+            a = tl.load(residual_a_ptr + base + idx).to(tl.float32)
+            b = tl.load(residual_b_ptr + base + idx).to(tl.float32)
+            val = (a + b).to(tl.bfloat16).to(tl.float32)
+            delta = val - mean_l
+            new_mean = tl.fma(delta, RECIPS[jj], mean_l)
+            s2_l = tl.fma(delta, val - new_mean, s2_l)
+            mean_l = new_mean
+        mean, rstd = _rwkv7_ln_exact_finalize(
+            mean_l, s2_l, scratch_ptr, row, J, H_CONST, eps
+        )
+        a = tl.load(
+            residual_a_ptr + base + cols, mask=mask, other=0.0
+        ).to(tl.float32)
+        b = tl.load(
+            residual_b_ptr + base + cols, mask=mask, other=0.0
+        ).to(tl.float32)
+        x = (a + b).to(tl.bfloat16).to(tl.float32)
+        gamma = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        beta = tl.load(b_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        y = gamma * (rstd * (x - mean)) + beta
+        tl.store(out_ptr + base + cols, y.to(tl.bfloat16), mask=mask)
+
 def _fused_norm_ready(norm_weight, norm_bias, hidden: torch.Tensor) -> bool:
     return bool(
         norm_weight is not None
@@ -2912,6 +3106,180 @@ def rwkv7_decode_add_ln_shift_mix_k(
         num_warps=num_warps,
     )
     return hidden_mid, mixed
+
+
+def rwkv7_decode_add_ln_shift_mix6(
+    residual_a: torch.Tensor,
+    residual_b: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_bias: torch.Tensor,
+    eps: float,
+    cache: torch.Tensor,
+    slot_ids: torch.Tensor,
+    x_r: torch.Tensor,
+    x_w: torch.Tensor,
+    x_k: torch.Tensor,
+    x_v: torch.Tensor,
+    x_a: torch.Tensor,
+    x_g: torch.Tensor,
+    has_initial: torch.Tensor | None = None,
+):
+    """Fused residual add + attn_norm + decode shift/mix6 + cache update.
+
+    Returns ``(residual, (mix_r, mix_w, mix_k, mix_v, mix_a, mix_g))`` where
+    ``residual`` is the bf16-rounded ``residual_a + residual_b`` row tensor.
+    """
+    if not HAS_TRITON:
+        return None
+    if (
+        residual_a.ndim != 2
+        or residual_a.dtype != torch.bfloat16
+        or not residual_a.is_contiguous()
+        or not residual_a.is_cuda
+        or residual_a.shape[0] <= 0
+    ):
+        return None
+    if (
+        residual_b.shape != residual_a.shape
+        or residual_b.dtype != torch.bfloat16
+        or not residual_b.is_contiguous()
+        or residual_b.device != residual_a.device
+    ):
+        return None
+    hidden_size = residual_a.shape[1]
+    if hidden_size <= 0 or hidden_size > 4096:
+        return None
+    use_fused, exact = _ln_shift_mode(hidden_size)
+    if not (use_fused and exact):
+        return None
+    if not _shift_cache_ready(cache, slot_ids, residual_a):
+        return None
+    if not _fused_norm_ready(norm_weight, norm_bias, residual_a):
+        return None
+    if (
+        norm_weight.dtype != torch.bfloat16
+        or norm_bias.dtype != torch.bfloat16
+        or residual_a.data_ptr() % 8 != 0
+        or residual_b.data_ptr() % 8 != 0
+        or norm_weight.data_ptr() % 8 != 0
+        or norm_bias.data_ptr() % 8 != 0
+    ):
+        return None
+    params = (x_r, x_w, x_k, x_v, x_a, x_g)
+    if any(
+        p.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+        or not p.is_contiguous()
+        or p.numel() != hidden_size
+        or p.device != residual_a.device
+        for p in params
+    ):
+        return None
+    valid, initial_mask = _fused_initial_mask(
+        has_initial, residual_a.shape[0], residual_a.device
+    )
+    if not valid:
+        return None
+    block = triton.next_power_of_2(hidden_size)
+    j = hidden_size // 256
+    scratch = torch.empty(
+        (residual_a.shape[0], 32), dtype=torch.float32, device=residual_a.device
+    )
+    out_res = torch.empty_like(residual_a)
+    outs = [torch.empty_like(residual_a) for _ in range(6)]
+    _rwkv7_decode_add_ln_shift_mix6_kernel[(residual_a.shape[0],)](
+        residual_a,
+        residual_b,
+        norm_weight,
+        norm_bias,
+        cache,
+        slot_ids,
+        initial_mask if initial_mask is not None else slot_ids,
+        x_r,
+        x_w,
+        x_k,
+        x_v,
+        x_a,
+        x_g,
+        out_res,
+        *outs,
+        scratch,
+        hidden_size,
+        cache.stride(0),
+        float(eps),
+        BLOCK=block,
+        USE_INITIAL_MASK=initial_mask is not None,
+        J=j,
+        H_CONST=hidden_size,
+        RECIPS=_LN_SHIFT_RECIPS[j],
+        num_warps=8,
+    )
+    return out_res, tuple(outs)
+
+
+def rwkv7_decode_add_ln_exact(
+    residual_a: torch.Tensor,
+    residual_b: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_bias: torch.Tensor,
+    eps: float,
+):
+    """Fused bf16 residual add + exact LayerNorm (model final norm)."""
+    if not HAS_TRITON:
+        return None
+    if (
+        residual_a.ndim != 2
+        or residual_a.dtype != torch.bfloat16
+        or not residual_a.is_contiguous()
+        or not residual_a.is_cuda
+        or residual_a.shape[0] <= 0
+    ):
+        return None
+    if (
+        residual_b.shape != residual_a.shape
+        or residual_b.dtype != torch.bfloat16
+        or not residual_b.is_contiguous()
+        or residual_b.device != residual_a.device
+    ):
+        return None
+    hidden_size = residual_a.shape[1]
+    if hidden_size <= 0 or hidden_size > 4096:
+        return None
+    use_fused, exact = _ln_shift_mode(hidden_size)
+    if not (use_fused and exact):
+        return None
+    if not _fused_norm_ready(norm_weight, norm_bias, residual_a):
+        return None
+    if (
+        norm_weight.dtype != torch.bfloat16
+        or norm_bias.dtype != torch.bfloat16
+        or residual_a.data_ptr() % 8 != 0
+        or residual_b.data_ptr() % 8 != 0
+        or norm_weight.data_ptr() % 8 != 0
+        or norm_bias.data_ptr() % 8 != 0
+    ):
+        return None
+    block = triton.next_power_of_2(hidden_size)
+    j = hidden_size // 256
+    scratch = torch.empty(
+        (residual_a.shape[0], 32), dtype=torch.float32, device=residual_a.device
+    )
+    out = torch.empty_like(residual_a)
+    _rwkv7_decode_add_ln_exact_kernel[(residual_a.shape[0],)](
+        residual_a,
+        residual_b,
+        norm_weight,
+        norm_bias,
+        out,
+        scratch,
+        hidden_size,
+        float(eps),
+        BLOCK=block,
+        J=j,
+        H_CONST=hidden_size,
+        RECIPS=_LN_SHIFT_RECIPS[j],
+        num_warps=8,
+    )
+    return out
 
 
 # ---------------------------------------------------------------------------
