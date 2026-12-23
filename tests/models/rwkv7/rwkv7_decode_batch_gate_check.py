@@ -45,6 +45,7 @@ _GATE_ENVS = (
     "RWKV7_USE_FUSED_LN_SHIFT",
     "RWKV7_FUSED_LORA_MAX_BATCH",
     "RWKV7_FUSED_STATE_MAX_BATCH",
+    "RWKV7_USE_PACKED_LORA_A_LARGE_BATCH",
 )
 
 
@@ -56,6 +57,9 @@ def _clear_env() -> None:
 def _default_flags() -> None:
     _clear_env()
     os.environ["RWKV7_USE_FUSED_LN_SHIFT"] = "0"
+    # Keep this check on the original B>4 vendor-A fallback; the packed
+    # LoRA-A path has a separate check (rwkv7_gpu_lora_packed_check.py).
+    os.environ["RWKV7_USE_PACKED_LORA_A_LARGE_BATCH"] = "0"
 
 
 def _off_flags() -> None:
@@ -64,6 +68,7 @@ def _off_flags() -> None:
     os.environ["RWKV7_USE_FUSED_LORA_B4"] = "0"
     os.environ["RWKV7_USE_FUSED_STATE"] = "0"
     os.environ["RWKV7_USE_FUSED_LN_SHIFT"] = "0"
+    os.environ["RWKV7_USE_PACKED_LORA_A_LARGE_BATCH"] = "0"
 
 
 def _maxdiff(a: torch.Tensor, b: torch.Tensor) -> float:

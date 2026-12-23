@@ -95,6 +95,7 @@ from vllm_iluvatar.models.rwkv7.triton_ops import (
     rwkv7_epilogue,
     rwkv7_kk_pre,
     rwkv7_lora_a4,
+    rwkv7_lora_a_packed_gather_act,
     rwkv7_lora_act_wg,
     rwkv7_lora_decode,
     rwkv7_lora_epilogue_wav,
@@ -480,6 +481,53 @@ def _dispatch_linear(
     return out[0] if isinstance(out, tuple) else out
 
 
+def _packed_lora_x_cat(
+    xw: torch.Tensor,
+    xa: torch.Tensor,
+    xv: torch.Tensor,
+    xg: torch.Tensor,
+) -> torch.Tensor:
+    """Return ``[xw; xa; xv; xg]`` as a ``[4*B, H]`` matrix.
+
+    The fused decode mix kernels allocate the four LoRA inputs as contiguous
+    views of one ``(w, a, v, g)`` buffer; in that case a zero-copy strided
+    view is returned.  Other callers fall back to ``torch.cat``.
+    """
+    bsz, hidden = xw.shape
+    if (
+        xw.dtype == torch.bfloat16
+        and xw.is_cuda
+        and xw.is_contiguous()
+        and xa.shape == xw.shape
+        and xv.shape == xw.shape
+        and xg.shape == xw.shape
+        and xa.is_contiguous()
+        and xv.is_contiguous()
+        and xg.is_contiguous()
+    ):
+        stride = xw.numel() * xw.element_size()
+        ptr = xw.data_ptr()
+        asptr = xw.untyped_storage().data_ptr()
+        if (
+            xa.data_ptr() == ptr + stride
+            and xv.data_ptr() == ptr + 2 * stride
+            and xg.data_ptr() == ptr + 3 * stride
+            and xa.untyped_storage().data_ptr() == asptr
+            and xv.untyped_storage().data_ptr() == asptr
+            and xg.untyped_storage().data_ptr() == asptr
+        ):
+            try:
+                return torch.as_strided(
+                    xw,
+                    (4 * bsz, hidden),
+                    (hidden, 1),
+                    xw.storage_offset(),
+                )
+            except RuntimeError:
+                pass
+    return torch.cat((xw, xa, xv, xg), dim=0)
+
+
 class RWKV7Attention(nn.Module):
     def __init__(
         self,
@@ -694,6 +742,72 @@ class RWKV7Attention(nn.Module):
             self._fused_lora_a = cached
         return cached if cached else None
 
+    def _packed_lora_a_weights(self):
+        """Cached packed LoRA-A weight for the B > 4 single-GEMM path.
+
+        Returns ``(W_cat, W_cat.t(), ranks)`` or None.  ``W_cat`` concatenates
+        the four first-stage LoRA weights along the output dimension in
+        ``(w, a, v, g)`` order; the matching inputs are stacked row-wise as
+        ``[xw; xa; xv; xg]`` so one GEMM produces all four rank projections.
+        Opt-in via ``RWKV7_USE_PACKED_LORA_A_LARGE_BATCH=1`` (default off:
+        the packed GEMM changes the accumulation order vs four separate
+        vendor GEMMs and can flip near-tie greedy tokens at B>4).  The weight
+        copy is made once per layer (896x4096 bf16 = 7.3 MiB for the 13B
+        shapes, ~440 MiB for layers 1..60) and is keyed on the weight
+        pointers/versions.  It is never built during CUDA graph capture; the
+        caller falls back for that step and the pre-capture warmup populates
+        the cache.
+        """
+        if not _env_flag("RWKV7_USE_PACKED_LORA_A_LARGE_BATCH", False):
+            return None
+        if (
+            self.tp_size != 1
+            or self.layer_idx == 0
+            or not hasattr(self, "v_lora")
+            or self.hidden_size <= 0
+        ):
+            return None
+        try:
+            layers = (
+                self.w_lora.lora[0],
+                self.a_lora.lora[0],
+                self.v_lora.lora[0],
+                self.g_lora.lora[0],
+            )
+            if any(layer.bias is not None for layer in layers):
+                return None
+            weights = tuple(layer.weight for layer in layers)
+            if not all(
+                w.dtype == torch.bfloat16
+                and w.ndim == 2
+                and w.shape[0] > 0
+                and w.shape[1] == self.hidden_size
+                and w.is_contiguous()
+                and w.is_cuda
+                for w in weights
+            ):
+                return None
+            key = tuple(
+                (w.data_ptr(), _tensor_version(w)) for w in weights
+            )
+            cached = getattr(self, "_packed_lora_a", None)
+            if cached is not None and cached[0] == key:
+                return cached[1]
+            capturing = False
+            try:
+                capturing = torch.cuda.is_current_stream_capturing()
+            except (AttributeError, RuntimeError):
+                capturing = False
+            if capturing:
+                return None
+            packed = torch.cat(weights, dim=0).contiguous()
+            ranks = tuple(int(w.shape[0]) for w in weights)
+            entry = (packed, packed.t(), ranks)
+            self._packed_lora_a = (key, entry)
+            return entry
+        except AttributeError:
+            return None
+
     def _project_decode_lora_large_batch(
         self,
         xw: torch.Tensor,
@@ -703,29 +817,63 @@ class RWKV7Attention(nn.Module):
         v_proj: torch.Tensor,
         v_first: torch.Tensor,
     ):
-        """Vendor LoRA GEMMs with fused Triton activation/epilogue (B > 4).
+        """LoRA chain with fused activation/epilogue for decode B > 4.
 
-        Keeps the four first-stage and four second-stage vendor GEMMs, but
-        replaces the seven PyTorch elementwise launches around them with two
-        Triton launches (tanh/sigmoid before the second GEMM, sigmoid/scale/
-        lerp after it).  Bitwise identical to the eager PyTorch chain.
+        When ``RWKV7_USE_PACKED_LORA_A_LARGE_BATCH=1`` (opt-in, default off),
+        the four first-stage projections are batched into one
+        ``X_cat @ W_cat.T`` GEMM over packed LoRA-A weights (``xw/xa/xv/xg``
+        stacked on rows, discarding the off-diagonal blocks), then a single
+        gather kernel extracts the four rank outputs and applies the w
+        tanh / g sigmoid activations.  The fused decode mix kernels already
+        lay the four inputs out contiguously as ``(w, a, v, g)``, so the stack
+        is usually a zero-copy view.  The second-stage vendor GEMMs and the
+        folded epilogue are unchanged.  With the default (env unset/0) the
+        four per-branch vendor first-stage GEMMs plus ``rwkv7_lora_act_wg``
+        run, preserving the previous bitwise path.  The fused epilogue remains
+        bitwise identical to eager; the packed first-stage GEMM may differ
+        from four separate vendor GEMMs by an occasional 1-ulp accumulation
+        order difference and can flip near-tie greedy tokens at B>4.
         """
-        wh, bias = self.w_lora.lora[0](xw)
-        if bias is not None:
-            wh = wh + bias
-        ah, bias = self.a_lora.lora[0](xa)
-        if bias is not None:
-            ah = ah + bias
-        vh, bias = self.v_lora.lora[0](xv)
-        if bias is not None:
-            vh = vh + bias
-        gh, bias = self.g_lora.lora[0](xg)
-        if bias is not None:
-            gh = gh + bias
-        act = rwkv7_lora_act_wg(wh, gh)
-        if act is None:
-            return None
-        wh, gh = act
+        wh = ah = vh = gh = None
+        packed = self._packed_lora_a_weights()
+        if (
+            packed is not None
+            and xw.dtype == torch.bfloat16
+            and xw.ndim == 2
+            and 0 < xw.shape[0] <= 16
+            and xw.is_contiguous()
+            and xw.is_cuda
+            and all(
+                t.dtype == torch.bfloat16
+                and t.shape == xw.shape
+                and t.is_contiguous()
+                and t.is_cuda
+                for t in (xa, xv, xg)
+            )
+        ):
+            _, w_cat_t, ranks = packed
+            x_cat = _packed_lora_x_cat(xw, xa, xv, xg)
+            y = torch.matmul(x_cat, w_cat_t)
+            gathered = rwkv7_lora_a_packed_gather_act(y, ranks)
+            if gathered is not None:
+                wh, ah, vh, gh = gathered
+        if wh is None:
+            wh, bias = self.w_lora.lora[0](xw)
+            if bias is not None:
+                wh = wh + bias
+            ah, bias = self.a_lora.lora[0](xa)
+            if bias is not None:
+                ah = ah + bias
+            vh, bias = self.v_lora.lora[0](xv)
+            if bias is not None:
+                vh = vh + bias
+            gh, bias = self.g_lora.lora[0](xg)
+            if bias is not None:
+                gh = gh + bias
+            act = rwkv7_lora_act_wg(wh, gh)
+            if act is None:
+                return None
+            wh, gh = act
         w_out, bias = self.w_lora.lora[2](wh)
         if bias is not None:
             w_out = w_out + bias

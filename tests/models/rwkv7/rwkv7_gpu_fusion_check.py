@@ -42,6 +42,7 @@ FUSED_ENV = (
     "RWKV7_USE_FUSED_LORA",
     "RWKV7_USE_FUSED_LN_SHIFT",
     "RWKV7_USE_FUSED_STATE",
+    "RWKV7_USE_PACKED_LORA_A_LARGE_BATCH",
 )
 
 
@@ -51,6 +52,10 @@ def _ok(name: str, diff: float, tol: float) -> None:
 
 
 def _set_fused(enabled: bool, ln: bool = False) -> None:
+    # The B>4 packed LoRA-A path has its own GPU check; keep the legacy
+    # fusion checks on the per-branch vendor path so their tolerances and
+    # bitwise expectations remain well defined.
+    os.environ["RWKV7_USE_PACKED_LORA_A_LARGE_BATCH"] = "0"
     for key in ("RWKV7_USE_FUSED_LORA", "RWKV7_USE_FUSED_STATE"):
         if enabled:
             os.environ.pop(key, None)
@@ -409,10 +414,11 @@ def _restore(model, snap):
 
 def _clear_lora_cache(model):
     for layer in model.layers:
-        try:
-            del layer.attn._fused_lora_a
-        except AttributeError:
-            pass
+        for name in ("_fused_lora_a", "_packed_lora_a"):
+            try:
+                delattr(layer.attn, name)
+            except AttributeError:
+                pass
 
 
 def test_decode_paths() -> None:

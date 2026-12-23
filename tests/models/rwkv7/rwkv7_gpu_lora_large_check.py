@@ -3,6 +3,8 @@
 Verifies the two fused elementwise kernels against the eager PyTorch ops and
 checks a random 13B decode step at B=8 is bitwise identical with
 ``RWKV7_USE_FUSED_LORA_LARGE_BATCH`` unset (default on) and set to 0.
+The packed LoRA-A GEMM path is disabled here so this remains a check of the
+bitwise activation/epilogue fusion; see ``rwkv7_gpu_lora_packed_check.py``.
 """
 from __future__ import annotations
 
@@ -52,6 +54,7 @@ def _check_model() -> None:
     cfg = RWKV7Config.from_pretrained(MODEL)
     torch.set_default_device(DEV)
     torch.set_default_dtype(torch.bfloat16)
+    os.environ["RWKV7_USE_PACKED_LORA_A_LARGE_BATCH"] = "0"
     with set_current_vllm_config(VllmConfig()):
         init_distributed_environment(
             world_size=1, rank=0, local_rank=0,

@@ -1321,6 +1321,23 @@ if HAS_TRITON:
         tl.store(xg + offsets, x_vals + delta_vals * x_g_vals, mask=mask)
 
 
+def _mix6_outputs(hidden: torch.Tensor):
+    """Allocate the six mix outputs with the four LoRA inputs packed.
+
+    The returned tuple keeps the historical order ``(xr, xw, xk, xv, xa,
+    xg)``.  ``xw/xa/xv/xg`` are contiguous views into one ``[4, *hidden]``
+    buffer laid out as ``(w, a, v, g)`` so the B>4 packed LoRA-A path can
+    feed the GEMM without an extra ``torch.cat`` copy.  Callers that only read
+    the projections are unaffected by the shared storage.
+    """
+    xr = torch.empty_like(hidden)
+    xk = torch.empty_like(hidden)
+    lora = torch.empty(
+        (4, *hidden.shape), dtype=hidden.dtype, device=hidden.device
+    )
+    return [xr, lora[0], xk, lora[2], lora[1], lora[3]]
+
+
 def rwkv7_mix6(
     hidden_states: torch.Tensor,
     delta: torch.Tensor,
@@ -1345,10 +1362,7 @@ def rwkv7_mix6(
         return None
     numel = hidden_states.numel()
     hidden_size = hidden_states.shape[-1]
-    out = [
-        torch.empty_like(hidden_states)
-        for _ in range(6)
-    ]
+    out = _mix6_outputs(hidden_states)
     block_size = min(2048, triton.next_power_of_2(hidden_size))
     num_warps = 4 if block_size <= 1024 else 8
     _rwkv7_mix6_kernel[(triton.cdiv(numel, block_size),)](
@@ -1736,7 +1750,7 @@ def rwkv7_decode_shift_mix6(
         )
     numel = hidden.numel()
     hidden_size = hidden.shape[-1]
-    outs = [torch.empty_like(hidden) for _ in range(6)]
+    outs = _mix6_outputs(hidden)
     block, num_warps = _decode_shift_block(hidden)
     _rwkv7_decode_shift_mix6_kernel[(triton.cdiv(numel, block),)](
         cache,
@@ -2978,7 +2992,7 @@ def rwkv7_decode_ln_shift_mix6(
         recips = ()
         scratch = hidden
         num_warps = 8 if block >= 2048 else 4
-    outs = [torch.empty_like(hidden) for _ in range(6)]
+    outs = _mix6_outputs(hidden)
     _rwkv7_decode_ln_shift_mix6_kernel[(hidden.shape[0],)](
         hidden,
         norm_weight,
@@ -3797,10 +3811,142 @@ def rwkv7_lora_epilogue_wav(
     return w_out, a_out, v_out
 
 
+# ---------------------------------------------------------------------------
+# Packed first-stage LoRA projection for large decode batches
+# ---------------------------------------------------------------------------
+#
+# The four LoRA-A projections read four token-shifted inputs xw/xa/xv/xg but
+# share the hidden dimension.  Calling them separately issues four small
+# split-K GEMVs/GEMs per layer (plus their partial merges in the torch GEMM
+# path).  For B > 4 the caller packs the four weights as
+# ``W_cat = cat([W_w, W_a, W_v, W_g], dim=0)`` once and stacks the inputs row
+# wise as ``X_cat = cat([xw, xa, xv, xg], dim=0)``; one
+# ``X_cat @ W_cat.T`` GEMM then produces all four rank outputs (with discarded
+# cross blocks).  The bf16 GEMM output is [4*B, sum(ranks)]; this kernel
+# extracts the four diagonal blocks into contiguous [B, rank] tensors and
+# folds the w tanh / g sigmoid activations of the large-batch path.  Its
+# bf16 rounding points are identical to ``rwkv7_lora_act_wg`` (fp32 tanh /
+# sigmoid on the bf16 GEMM outputs, stored as bf16); a/v are copied unchanged.
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _rwkv7_lora_a_packed_gather_kernel(
+        y_ptr,
+        w_out_ptr,
+        a_out_ptr,
+        v_out_ptr,
+        g_out_ptr,
+        B,
+        RW: tl.constexpr,
+        RA: tl.constexpr,
+        RV: tl.constexpr,
+        RG: tl.constexpr,
+        TOTAL: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        branch = tl.program_id(0)
+        row = tl.program_id(1)
+        offs = tl.arange(0, BLOCK)
+        if branch == 0:
+            mask = offs < RW
+            w_val = tl.load(
+                y_ptr + row * TOTAL + offs, mask=mask, other=0.0
+            ).to(tl.float32)
+            tl.store(
+                w_out_ptr + row * RW + offs,
+                libdevice.tanh(w_val).to(tl.bfloat16),
+                mask=mask,
+            )
+        elif branch == 1:
+            mask = offs < RA
+            a_val = tl.load(
+                y_ptr + (B + row) * TOTAL + RW + offs,
+                mask=mask,
+                other=0.0,
+            )
+            tl.store(a_out_ptr + row * RA + offs, a_val, mask=mask)
+        elif branch == 2:
+            mask = offs < RV
+            v_val = tl.load(
+                y_ptr + (2 * B + row) * TOTAL + RW + RA + offs,
+                mask=mask,
+                other=0.0,
+            )
+            tl.store(v_out_ptr + row * RV + offs, v_val, mask=mask)
+        else:
+            mask = offs < RG
+            g_val = tl.load(
+                y_ptr + (3 * B + row) * TOTAL + RW + RA + RV + offs,
+                mask=mask,
+                other=0.0,
+            ).to(tl.float32)
+            sig = tl.div_rn(1.0, 1.0 + libdevice.exp(-g_val))
+            tl.store(
+                g_out_ptr + row * RG + offs,
+                sig.to(tl.bfloat16),
+                mask=mask,
+            )
+
+
+def rwkv7_lora_a_packed_gather_act(
+    y: torch.Tensor,
+    ranks: tuple[int, int, int, int],
+    *,
+    num_warps: int = 4,
+):
+    """Gather+activate packed LoRA-A GEMM output ``[4*B, sum(ranks)]``.
+
+    Returns ``(tanh(w), a, v, sigmoid(g))`` as contiguous ``[B, rank]``
+    bf16 tensors, or ``None`` when the layout/kernel is unsupported.
+    """
+    if not _flag("RWKV7_USE_FUSED_LORA", default=True) or not HAS_TRITON:
+        return None
+    if (
+        not _triton_ready(y)
+        or y.ndim != 2
+        or y.dtype != torch.bfloat16
+        or not y.is_contiguous()
+        or not y.is_cuda
+    ):
+        return None
+    try:
+        rw, ra, rv, rg = (int(r) for r in ranks)
+    except (TypeError, ValueError):
+        return None
+    if min(rw, ra, rv, rg) <= 0:
+        return None
+    total = rw + ra + rv + rg
+    if y.shape[0] <= 0 or y.shape[0] % 4 != 0 or y.shape[1] != total:
+        return None
+    bsz = y.shape[0] // 4
+    block = triton.next_power_of_2(max(rw, ra, rv, rg))
+    if block < 16 or block > 1024:
+        return None
+    outs = [
+        torch.empty((bsz, r), dtype=torch.bfloat16, device=y.device)
+        for r in (rw, ra, rv, rg)
+    ]
+    _rwkv7_lora_a_packed_gather_kernel[(4, bsz)](
+        y,
+        *outs,
+        bsz,
+        RW=rw,
+        RA=ra,
+        RV=rv,
+        RG=rg,
+        TOTAL=total,
+        BLOCK=block,
+        num_warps=num_warps,
+    )
+    return tuple(outs)
+
+
 __all__ = [
     "rwkv7_lora_a4",
     "rwkv7_lora_b4",
     "rwkv7_lora_decode",
+    "rwkv7_lora_a_packed_gather_act",
     "rwkv7_lora_act_wg",
     "rwkv7_lora_epilogue_wav",
 ]
