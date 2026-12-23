@@ -409,7 +409,7 @@ GSM8K 88%，约 1.1x）。`full`/`ffn` 仍保留但不再推荐：`full` 有可�
 
 最终整合树复测（融合 decode + LN exact/B>4 LoRA + block512 + prefill 低风险
 优化/prefill 图 + FFN key fastmm）：BF16 C1/C4/C16 TPOT 46.3/51.7/59.9ms
-（最终镜像 33b0c891928c 一次实测；共享主机噪声 ±5–10%，同树受控 A/B 见
+（最终镜像 beb466f76be0 一次实测；共享主机噪声 ±5–10%，同树受控 A/B 见
 §9），推荐 profile `attn_ffn_no_edge_layers` 为 30.0/36.2/43.6ms（C16 聚合
 约 190 tok/s）；最终树 PPL 5.2081 vs BF16 5.1346（+1.43%）。最终树
 GSM8K-100：BF16 86%（marked 95、trunc 3），推荐量化 92%（marked 96、trunc 1），
@@ -427,7 +427,7 @@ BF16 PPL 5.128（6894 tokens，9+7 段 held-out），GSM8K-100 87%。
 
 默认 BF16（无质量折衷；block512 align、maxlen 32768/maxseq16/bt2048/util0.90、
 非 eager full-decode graph、decode 融合默认开，含逐位精确 LN+shift 与 B>4
-LoRA 激活/epilogue 融合）最终镜像 33b0c891928c 一次标准 `vllm serve` 实测
+LoRA 激活/epilogue 融合）最终镜像 beb466f76be0 一次标准 `vllm serve` 实测
 （共享主机/时钟噪声 ±5–10%；32 output tokens，冷唯一 prompt）：C1 TTFT
 0.161s / TPOT 46.31ms / 20.0 tok/s；C2 0.501s / 47.89ms / 32.1；C4 0.684s /
 51.72ms / 55.8；C8 1.018s / 56.47ms / 92.3；C16 1.929s / 59.94ms / 133.8。
@@ -444,7 +444,7 @@ LN+shift 逐位精确融合 + B>4 LoRA 激活/epilogue 融合使 C1 -0.2、C2/C4
 （attention r/k/v/o + FFN key/value 跳过 layer0/60，362/366 tensors；
 13.57GiB 权重、14.29GiB KV/state）最终镜像实测 C1 TTFT 0.142s / TPOT
 29.95ms / 29.9 tok/s；C2 0.416s/32.96ms/44.4；C4 0.474s/36.18ms/79.9；
-C8 0.670s/40.32ms/133.0；C16 1.311s/43.55ms/190.3（最终镜像 33b0c891928c
+C8 0.670s/40.32ms/133.0；C16 1.311s/43.55ms/190.3（最终镜像 beb466f76be0
 一次实测；共享主机噪声 ±5–10%）。最终树 PPL 5.2081
 （相对最终 BF16 +1.43%，相对旧 BF16 +1.56%）；最终树 GSM8K-100 92%
 （marked 96/100、trunc 1；BF16 86%、marked 95、trunc 3；n=100 噪声

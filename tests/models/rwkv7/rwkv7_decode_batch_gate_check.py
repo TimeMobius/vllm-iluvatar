@@ -79,6 +79,8 @@ def _state_maxdiff(sa, sb) -> float:
 
 
 def test_model_gate_and_state_parity() -> None:
+    torch.manual_seed(0)
+    torch.cuda.manual_seed_all(0)
     model, vc, _ = fg._build_bf16_model()
     model._decode_graph_disabled = True
 
