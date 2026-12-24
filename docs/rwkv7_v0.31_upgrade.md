@@ -29,8 +29,8 @@ vLLM 0.31 对应的版本，本次不需要再改依赖 pin；我们的移植是
 适配 RWKV7 与 vllm-iluvatar 0.31 的新内部 API。
 
 上游 `origin/main`（`ebc10da`，2026-12-21）比 `release/v0.31.0` 多 209 个
-commit，但仍声明版本 0.31.0。本次以**已发布的 `release/v0.31.0`** 作为
-可测试基线；`main` 尚未合并/验证，建议等本分支在 0.31.0 上稳定后再评估。
+commit，但仍声明版本 0.31.0。本文档的发布基线是 **`release/v0.31.0`**；
+`origin/main` 已另行合并到 `upd/main-v0.31.0` 并完成同一套测试，结果见 §3.6。
 
 ### 镜像运行方式
 
@@ -210,6 +210,24 @@ C8 ~53.41ms，C16 ~56.13ms / 137.8 tok/s。本次单次结果高并发 TPOT 约�
 5–9%，TTFT 也略慢；没有发现功能性阻塞，但若要替换旧默认栈，建议再做
 quiet 对照并在 v0.31 上重新评估 decode/fusion 调参空间。
 
+### 3.6 上游 main 合并验证
+
+`upd/main-v0.31.0` 在 6d2dbff 之上合并了 `origin/main`（`ebc10da`，209 个
+commit，合并提交 b82acc1）。唯一冲突是上游文档
+`docs/models/supported_models.md` 的末尾空行，已按 main 版本解决；插件代码
+自动合并。合并后的测试结果：
+
+- 构建：同一 v0.31.0 + CoreX 5.1.0 镜像中 `COREX_ARCH=ivcore11
+  VLLM_ILUVATAR_SKIP_BUILD_DEPS=1 bash build_vllm_iluvatar.sh` 成功。
+- 自动化测试：pytest 23 passed；10 个 GPU/CPU 脚本全部 RC=0（与 §3.1 相同）。
+- 13B TP1 BF16 服务：默认加载 24.73 GiB 权重、KV 4.8 GiB，FULL decode graph
+  捕获成功，chat 冒烟通过；没有额外缺失 ixformer 模块错误。
+- PPL：`3.69099`（1590 scored tokens），与 release 基线**逐 prompt 完全一致**。
+- 6-prompt golden：与 release 基线 **6/6 完全一致**。
+
+`main` 还包含 pixtral/glm_loop 等新模型和其它 209 个提交；本次只验证了
+RWKV7 的测试与 13B TP1 服务，未逐一验证这些新模型。
+
 ## 4. 已知问题与未覆盖范围
 
 - **镜像与公开插件版本错位**：镜像 `vllm_plugin/vllm:0.31.0...20261122`
@@ -222,12 +240,15 @@ quiet 对照并在 v0.31 上重新评估 decode/fusion 调参空间。
 - **非致命日志**：`Flash Attention 2 unavailable (_vllm_fa2_C)`、
   `cuteDSL not available`、`vllm._deepselect_C`、`FlyDSL not available` 等
   警告不影响 RWKV7；`kda_recoverssm` 仅在缺失 ixformer 时被 guard。
-- **未覆盖**：上游 `main`、TP2/TP4、3B 服务、V1 runner（v0.31 默认
+- **未覆盖**：TP2/TP4、3B 服务、V1 runner（v0.31 默认
   `VLLM_USE_V2_MODEL_RUNNER` 仍可用环境变量切换）、compile 模式、eager
-  服务、更长上下文压力、量化模型在 v0.31 的 PPL 复测、正式镜像打包。
-- **建议**：先把本分支作为 `upd/v0.31.0` 保留/评审（不覆盖旧默认分支
-  `rwkv7-xiaoke`）；确认质量/性能可接受后再决定是否切默认分支以及是否
-  把 `main` 合并进来。
+  服务、更长上下文压力、量化模型在 v0.31 的 PPL 复测、正式镜像打包；
+  上游 `main` 新增模型（pixtral/glm_loop 等）只完成了构建和 RWKV7 侧测试，
+  未逐模型验收。
+- **建议**：`upd/main-v0.31.0` 为包含上游最新 main 的验证分支，
+  `upd/v0.31.0` 为 release/v0.31.0 基线分支；两者均不覆盖旧默认分支
+  `rwkv7-xiaoke`。确认质量/性能可接受后再决定是否切 fork 默认分支或向
+  Deep-Spark 提 PR；正式替换前建议再做 quiet 性能对照和正式镜像打包。
 
 ## 5. 复现要点
 
