@@ -61,9 +61,13 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
 
-from vllm_iluvatar.envs import _ILU_CANONICAL_ONLY_ENV_VARS
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.ilu_util.arch import is_ivcore30
+from vllm_iluvatar.v1.attention.backends.mla.hisparse_helper import (
+    make_hisparse_index_group_builder,
+)
 
 from .attention import (
     _HYV4_DSA_FP8_CACHE_DTYPES,
@@ -90,32 +94,32 @@ _PP_ACT_SCALE_KEY = "hidden_states_scale"
 
 
 def _pp_act_fp8_fused() -> bool:
-    return _ILU_CANONICAL_ONLY_ENV_VARS["VLLM_ILU_HYV4_PP_ACT_FP8"]()
+    return ilu_envs.VLLM_ILU_HYV4_PP_ACT_FP8
 
 
 def _ihc_fp8_res() -> bool:
-    return _ILU_CANONICAL_ONLY_ENV_VARS["VLLM_ILU_HYV4_IHC_FP8_RES"]()
+    return ilu_envs.VLLM_ILU_HYV4_IHC_FP8_RES
 
 
 def _ihc_fuse_norm() -> bool:
-    return _ILU_CANONICAL_ONLY_ENV_VARS["VLLM_ILU_HYV4_FUSE_IHC_NORM"]()
+    return ilu_envs.VLLM_ILU_HYV4_FUSE_IHC_NORM
 
 
 def _pp_offload_first_indexer() -> bool:
-    return _ILU_CANONICAL_ONLY_ENV_VARS["VLLM_ILU_HYV4_PP_OFFLOAD_FIRST_INDEXER"]()
+    return ilu_envs.VLLM_ILU_HYV4_PP_OFFLOAD_FIRST_INDEXER
 
 
 def _pp_pack_tensors() -> bool:
-    return _ILU_CANONICAL_ONLY_ENV_VARS["VLLM_ILU_HYV4_PP_PACK_TENSORS"]()
+    return ilu_envs.VLLM_ILU_HYV4_PP_PACK_TENSORS
 
 
 def _pp_stage_timer_enabled() -> bool:
-    return _ILU_CANONICAL_ONLY_ENV_VARS["VLLM_ILU_HYV4_STAGE_TIMER"]()
+    return ilu_envs.VLLM_ILU_HYV4_STAGE_TIMER
 
 
 def _pp_stage_timer_max_steps() -> int:
     try:
-        return max(0, _ILU_CANONICAL_ONLY_ENV_VARS["VLLM_ILU_HYV4_STAGE_TIMER_STEPS"]())
+        return max(0, ilu_envs.VLLM_ILU_HYV4_STAGE_TIMER_STEPS)
     except ValueError:
         return 8
 
@@ -385,6 +389,7 @@ class HYV4DecoderLayer(nn.Module):
         prefix: str = "",
         topk_indices_buffer: torch.Tensor | None = None,
         topk_index_cache: HYV4TopkIndexCache | None = None,
+        index_group_builder: SparseMLAIndexGroupBuilder | None = None,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -411,6 +416,7 @@ class HYV4DecoderLayer(nn.Module):
             layer_idx=layer_idx,
             topk_indices_buffer=topk_indices_buffer,
             topk_index_cache=topk_index_cache,
+            index_group_builder=index_group_builder,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         if config.mlp_layer_types[layer_idx] == "dense":
@@ -995,9 +1001,16 @@ class HYV4Model(nn.Module):
             # the 57 "shared" indexer layers reuse the global-slot conversion
             # and topk_length the preceding full layer already produced.
             self.topk_index_cache = HYV4TopkIndexCache()
+            # Index groups allocate per-group GPU workspace + side stream; only
+            # needed when HiSparse is enabled (Ilu builder also handles
+            # uint8[640] packed-fp8 rows, same as GLM DSA).
+            index_group_builder = make_hisparse_index_group_builder(
+                vllm_config, self.topk_indices_buffer
+            )
         else:
             self.topk_indices_buffer = None
             self.topk_index_cache = None
+            index_group_builder = None
         self.config = config
         self.quant_config = quant_config
         self.enable_ihc = getattr(config, "enable_ihc", False)
@@ -1021,6 +1034,7 @@ class HYV4Model(nn.Module):
                 prefix=prefix,
                 topk_indices_buffer=self.topk_indices_buffer,
                 topk_index_cache=self.topk_index_cache,
+                index_group_builder=index_group_builder,
             ),
             prefix=f"{prefix}.layers",
         )

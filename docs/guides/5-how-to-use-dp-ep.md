@@ -245,7 +245,8 @@ vllm serve /path/to/model \
 
 #### `VLLM_ILU_DECODE_EP_BACKEND`
 
-- 默认值：未设置（空字符串也视为未设置）。GLM 默认使用 MoERunner。
+- 默认值：未设置（空字符串 / 空白也视为未设置；读取器返回 `None`）。
+  GLM 默认使用 MoERunner。
 - 合法覆盖值：`naive`、`deepep_low_latency`；其它非空值报错。
 - 作用：仅在所有 DP rank 都是 decode-only 时覆盖模型的执行入口；
   Prefill/混合批次继续使用模型原入口和配置的 backend。
@@ -299,6 +300,19 @@ A/B 定位。
 - 生效条件：`VLLM_ILU_DISABLE_DEEPEP=1`。
 - 作用：在 LL 路径融合 TP All Gather/All Reduce 相关处理，减少独立通信和
   中间数据搬运。
+
+#### `VLLM_ILU_V41_IXMM_LL_DECODE`
+
+- 默认值：在 `ivcore11` 上当 `VLLM_ILU_DSV41_PERF=1`、
+  `VLLM_ILU_DISABLE_DEEPEP=1` 且 `VLLM_ILU_DECODE_EP_BACKEND=deepep_low_latency`
+  时自动开启（同时自动开启 `VLLM_ILU_MALLOC_TAIL_PAD=1`）；其余场景默认 `0`。
+- 作用：在纯 Decode CUDA Graph 路径使用 IXMM 低延迟通信（Dispatch V2 / V4 FC1 /
+  Combine V1 / 融合 TP join），替代 NVSM 回退路径；设为 `0` 可显式关闭并回退。
+- 注意：该默认值在进程启动早期（CLI 参数解析前，用于尽早配置
+  `VLLM_ILU_MALLOC_TAIL_PAD` 的 `LD_PRELOAD`）求值，仅检测环境变量
+  `VLLM_ILU_DECODE_EP_BACKEND=deepep_low_latency`。若仅通过 CLI
+  `--all2all-backend deepep_low_latency` 启动而未设置
+  `VLLM_ILU_DECODE_EP_BACKEND`，需显式设置 `VLLM_ILU_V41_IXMM_LL_DECODE=1`。
 
 #### `VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP`
 
@@ -723,7 +737,7 @@ kernel 做大范围 profiling。
    round-robin 请求分配。
 7. [`core.py`](../../vllm_iluvatar/v1/engine/core.py)：实现 replacement
    request 等待和跨 DP rank 的 Prefill admission 同步。
-8. [`patch_core.py`](../../vllm_iluvatar/ilu_patch/general_patches/patch_core.py)：
+8. [`patch_core.py`](../../vllm_iluvatar/ilu_patch/general_patches/engine/patch_core.py)：
    安装 EngineCore wrapper，并校验社区方法的 fingerprint 和签名。
 9. [`ilu_moe_runner.py`](../../vllm_iluvatar/model_executor/layers/fused_moe/runner/ilu_moe_runner.py)：
    AG/RS 阶段策略、预量化输入复用、shared 调度及 PCP dispatch/combine。

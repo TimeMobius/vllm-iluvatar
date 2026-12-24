@@ -39,6 +39,53 @@ def reuse(monkeypatch):
     return obj, q, calls
 
 
+@pytest.mark.parametrize("decode_tokens", [0, 3])
+def test_prefill_maps_only_prefill_rows_and_writes_output(
+    reuse, monkeypatch, decode_tokens
+):
+    layer, _, _ = reuse
+    n = 257
+    total = n + decode_tokens
+    layer.compress_ratio = 2
+    layer.topk_indices_buffer = torch.arange(total, dtype=torch.int32)[:, None]
+    req = torch.arange(total, dtype=torch.int32)
+    valid = req % 2 == 0
+    table = torch.zeros(1, 16, dtype=torch.int32)
+    pos = torch.arange(n)
+    q = torch.empty(n, 64, 512, device="meta", dtype=torch.bfloat16)
+    output = torch.empty_like(q)
+    extra = torch.empty(1, 64, 512, device="meta")
+    swa = SimpleNamespace(
+        num_decode_tokens=decode_tokens,
+        num_prefill_tokens=n,
+        prefill_swa_indices=torch.empty(n, 1, 128, dtype=torch.int32),
+        prefill_swa_lens=torch.full((n,), 128, dtype=torch.int32),
+        token_to_req_indices=req,
+        is_valid_token=valid,
+    )
+    md = SimpleNamespace(block_table=table, block_size=128)
+    physical = torch.ones(n, 512, dtype=torch.int32)
+    lengths = torch.full((n,), 512, dtype=torch.int32)
+
+    def map_ids(ids, requests, blocks, block_size, mask, positions):
+        assert torch.equal(ids, layer.topk_indices_buffer[decode_tokens:])
+        assert torch.equal(requests, req[decode_tokens:])
+        assert torch.equal(mask, valid[decode_tokens:])
+        assert blocks is table and block_size == 64 and positions is pos
+        return physical, lengths
+
+    calls = []
+    monkeypatch.setattr(layer, "_global_indices", map_ids)
+    monkeypatch.setattr(layer, "_mla_inv_rope_kwargs", lambda positions: {})
+    monkeypatch.setattr(
+        layer, "_sparse_mla", lambda *args, **kw: calls.append((args, kw))
+    )
+    assert layer._forward_prefill_as_decode(q, pos, extra, output, md, swa) is None
+    ((args, kwargs),) = calls
+    assert args[3] is extra and args[4] is physical and args[5] is lengths
+    assert args[6] is output and kwargs["prefill"]
+
+
 @pytest.mark.parametrize("begin,end", [(0, 256), (0, 64), (37, 142), (192, 256)])
 def test_current_batch_slices(reuse, begin, end):
     obj, q, calls = reuse
@@ -67,11 +114,16 @@ def test_requantizes_when_reuse_is_invalid(reuse, monkeypatch, reason):
 
 
 @pytest.mark.parametrize(
-    ("heads", "with_rope", "expected"),
-    [(8, False, "sparse"), (8, True, "inv_rope"), (16, True, "fmhadsa")],
+    ("heads", "with_rope", "enabled", "expected"),
+    [
+        (8, False, True, "sparse"),
+        (8, True, True, "inv_rope"),
+        (16, True, True, "fmhadsa"),
+        (16, True, False, "inv_rope"),
+    ],
 )
 def test_prefill_fp8_reader_respects_fmhadsa_head_buckets(
-    reuse, monkeypatch, heads, with_rope, expected
+    reuse, monkeypatch, heads, with_rope, enabled, expected
 ):
     obj, _, calls = reuse
     q = torch.zeros(2, heads, 512, dtype=torch.bfloat16)
@@ -87,13 +139,17 @@ def test_prefill_fp8_reader_respects_fmhadsa_head_buckets(
 
         return call
 
-    monkeypatch.setattr(attention, "_v41_prefill_fmhadsa", lambda: True)
+    obj.kv_cache_dtype = "fp8_e4m3"
+    obj.compressed_kv_format = None
+    obj._prefill_inv_rope_applied = False
+    monkeypatch.setattr(obj, "_uses_prefill_fp8_o_proj", lambda rows: False)
+    monkeypatch.setattr(attention, "_v41_prefill_fmhadsa", lambda: enabled)
     monkeypatch.setattr(attention.ixfops, "fmhadsa", reader("fmhadsa"))
     monkeypatch.setattr(attention.ixfops, "sparse_mla_fp8_pt", reader("sparse"))
     monkeypatch.setattr(
         attention.ixfops, "sparse_mla_fp8_pt_inv_rope", reader("inv_rope")
     )
-    applied = obj._sparse_fp8_pt_mla(
+    obj._sparse_mla(
         q,
         None,
         None,
@@ -102,11 +158,12 @@ def test_prefill_fp8_reader_respects_fmhadsa_head_buckets(
         None,
         torch.empty_like(q),
         use_fmhadsa=True,
+        prefill=True,
         positions=torch.arange(2) if with_rope else None,
         cos_sin_cache=torch.zeros(2, 64) if with_rope else None,
     )
     assert seen == [expected]
-    assert applied is (expected == "inv_rope")
+    assert obj._prefill_inv_rope_applied is (expected == "inv_rope")
     assert [call[0] for call in calls] == ["quant"]
 
 
@@ -161,6 +218,138 @@ def test_q_quant_has_one_effective_switch(monkeypatch, canonical, legacy, expect
         monkeypatch.setenv("VLLM_ILU_V41_FUSED_Q_QUANT", canonical)
     if legacy is not None:
         monkeypatch.setenv("VLLM_V41_PREFILL_FUSED_Q", legacy)
+    # Effective switch is FUSED_Q_QUANT (ORs the legacy PREFILL OS env).
     assert ilu_envs.VLLM_ILU_V41_FUSED_Q_QUANT is expected
-    assert ilu_envs.VLLM_ILU_V41_PREFILL_FUSED_Q is expected
-    assert ilu_envs.VLLM_V41_PREFILL_FUSED_Q is expected
+
+
+@pytest.mark.parametrize(
+    "cache_only,decode_tokens,has_kv_writer,calls_expected",
+    [
+        (True, 0, True, ["kv", "index_cache", "handoff"]),
+        (True, 1, True, ["q", "qkv", "index_query", "handoff"]),
+        (True, 0, False, ["q", "qkv", "index_query", "handoff"]),
+        (False, 0, True, ["q", "qkv", "index_query", "handoff", "attention"]),
+    ],
+)
+def test_prefill_terminal_layer_handoff(
+    monkeypatch, cache_only, decode_tokens, has_kv_writer, calls_expected
+):
+    calls = []
+    meta = SimpleNamespace(
+        num_decode_tokens=decode_tokens,
+        num_prefill_tokens=4,
+        slot_mapping=torch.arange(4),
+    )
+    monkeypatch.setattr(
+        attention,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata={"swa": meta}),
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(attention, "has_kv_transfer_group", lambda: True)
+    group = SimpleNamespace(save_kv_layer=lambda *a: calls.append("handoff"))
+    monkeypatch.setattr(attention, "get_kv_transfer_group", lambda: group)
+    if has_kv_writer:
+        monkeypatch.setattr(
+            attention.ixfops,
+            "kv_rope_fp8_pt_insert",
+            lambda *a, **kw: calls.append("kv"),
+            raising=False,
+        )
+    else:
+        monkeypatch.delattr(attention.ixfops, "kv_rope_fp8_pt_insert", raising=False)
+
+    def prepare_index(*args, cache_only=False):
+        calls.append("index_cache" if cache_only else "index_query")
+        return None, None, None
+
+    q = torch.empty(4, 1, 512)
+    layer = SimpleNamespace(
+        swa_cache_layer=SimpleNamespace(prefix="swa", kv_cache=None),
+        compressor=None,
+        indexer=prepare_index,
+        indexer_rotary_emb=None,
+        cos_sin=None,
+        kv_cache=None,
+        kv_cache_dtype="fp8_e4m3",
+        kv_scale=1.0,
+        prefix="layer",
+        _padded_insert_slots=lambda slots, count: slots,
+        _wq_b_proj=lambda *a: (calls.append("q"), q)[1],
+        _fused_qnorm_rope_kv_insert=lambda *a: calls.append("qkv"),
+        _sparse_indexer_and_attn=lambda *a: calls.append("attention"),
+    )
+    terminal_swa = (
+        attention.IluDeepseekV41Attention._terminal_prefill_metadata(layer)
+        if cache_only
+        else None
+    )
+    attention.IluDeepseekV41Attention._prepare_and_attn(
+        layer,
+        None,
+        None,
+        q[:, 0],
+        None,
+        None,
+        torch.arange(4),
+        q,
+        cache_only=cache_only,
+        terminal_swa=terminal_swa,
+    )
+    assert calls == calls_expected
+
+
+@pytest.mark.parametrize("short", [True, False])
+@pytest.mark.parametrize("owns_k", [True, False])
+def test_terminal_indexer_preserves_keys_and_short_topk(monkeypatch, short, owns_k):
+    calls = []
+    meta = SimpleNamespace(
+        max_seq_len=32 if short else 16384, num_decode_tokens=0, num_prefill_tokens=3
+    )
+    monkeypatch.setattr(
+        attention,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata={"idx": meta}),
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        attention.ixfops, "fill_short_context_topk", lambda *args: calls.append("topk")
+    )
+    indexer = SimpleNamespace(
+        k_cache=SimpleNamespace(prefix="idx"),
+        compress_ratio=4,
+        topk_tokens=512,
+        owns_k=owns_k,
+        _produce_k=lambda *args: calls.append("key"),
+        topk_indices_buffer=torch.empty(4, 512),
+        topk_lens_buffer=torch.empty(4),
+    )
+    result = attention.IluDeepseekV41Indexer.forward(
+        indexer, None, None, None, torch.arange(3), None, cache_only=True
+    )
+    assert result == (None, None, None)
+    assert calls == (["key"] if owns_k else []) + (["topk"] if short else [])
+
+
+@pytest.mark.parametrize("need_weights", [True, False])
+def test_index_weights_only_run_if_consumed(need_weights):
+    seen = []
+    inputs = torch.ones(3, 2)
+
+    def weights(x):
+        seen.append(x)
+        return x, None
+
+    layer = SimpleNamespace(
+        compressor=None,
+        indexer=SimpleNamespace(weights_proj=weights),
+        fused_wqa_wkv=lambda x: (x, None),
+    )
+    raw, score, index_weights = (
+        attention.IluDeepseekV41Attention._run_parallel_input_projections(
+            layer, inputs, need_index_weights=need_weights
+        )
+    )
+    assert raw is inputs and score is None
+    assert len(seen) == int(need_weights)
+    assert index_weights is (inputs if need_weights else None)

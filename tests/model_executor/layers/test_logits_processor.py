@@ -1,16 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Numerical coverage for CQ vocabulary-parallel greedy selection."""
+"""Numerical coverage for MR/CQ vocabulary-parallel greedy selection."""
 
 from types import SimpleNamespace
 
 import pytest
 import torch
-from conftest import requires_corex30
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 
+from vllm_iluvatar.ilu_util.arch import is_ivcore11, is_ivcore30
 from vllm_iluvatar.model_executor.layers.logits_processor import IluLogitsProcessor
 
-pytestmark = requires_corex30
+pytestmark = pytest.mark.skipif(
+    not (torch.cuda.is_available() and (is_ivcore11() or is_ivcore30())),
+    reason="requires an ivcore11 or ivcore30 GPU",
+)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -73,6 +76,27 @@ def test_graph_replay(default_vllm_config, dtype, warm_metadata):
 class PrecomputedLogits(IluLogitsProcessor):
     def _apply_head(self, lm_head, hidden_states, embedding_bias):
         return hidden_states.clone()
+
+
+@pytest.mark.parametrize(
+    "processor_cls,kwargs,expected",
+    [
+        (LogitsProcessor, {}, True),
+        (PrecomputedLogits, {}, False),
+        (LogitsProcessor, {"logits_as_input": True}, False),
+        (LogitsProcessor, {"scale": 0.5}, False),
+        (LogitsProcessor, {"soft_cap": 3.0}, False),
+    ],
+)
+def test_target_vocab_logits_eligibility(
+    default_vllm_config, processor_cls, kwargs, expected
+):
+    from vllm_iluvatar.models.deepseek_v41.target_vocab import _supports_target_logits
+
+    processor = processor_cls(1024, **kwargs)
+    if processor_cls is LogitsProcessor:
+        assert type(processor) is IluLogitsProcessor
+    assert _supports_target_logits(processor) is expected
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float64])

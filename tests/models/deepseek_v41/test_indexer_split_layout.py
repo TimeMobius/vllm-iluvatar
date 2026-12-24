@@ -12,7 +12,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
-from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.opt_nixl.memory_registration import (
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.memory_registration import (
     MemoryRegistrationPlanner,
 )
 from vllm_iluvatar.models.deepseek_v41.indexer_kv import (
@@ -203,3 +203,38 @@ def test_e25_split_boundary_roundtrip_is_byte_exact_and_leaves_neighbors(row):
     restore_indexer_row(values, 2, row, host, scales)
     assert torch.equal(values, original[0])
     assert torch.equal(scales.view(torch.uint8), original[1].view(torch.uint8))
+
+
+def test_split_replanning_publishes_pp_owners_once(monkeypatch):
+    from vllm_iluvatar import envs
+    from vllm_iluvatar.v1.core import kv_cache_utils as planning
+
+    monkeypatch.setitem(envs.__dict__, "VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED", False)
+    cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=2, tensor_parallel_size=1, world_size=2
+        ),
+        model_config=SimpleNamespace(architectures=["IluDeepseekV41ForCausalLM"]),
+        kv_transfer_config=None,
+    )
+    _, spec = planned()
+    calls = []
+    publish = planning._attach_group_pp_owners
+
+    def allocate(config, specs, budgets):
+        calls.append("plan")
+        return [planned(b // (2 * 65536))[0] for b in budgets]
+
+    def record(config, configs):
+        calls.append("owners")
+        publish(config, configs)
+
+    monkeypatch.setattr(planning, "_attach_group_pp_owners", record)
+    planner = planning.make_get_kv_cache_configs(
+        allocate, plan=reserve_indexer_scale_memory
+    )
+    configs = planner(cfg, [{"key": spec}] * 2, [12 * 2 * 65536] * 2)
+    assert calls == ["plan", "plan", "owners"]
+    for config in configs:
+        assert config.num_blocks == 11
+        assert getattr(config, planning.KV_CACHE_GROUP_PP_OWNERS_ATTR)[0] == (0, 1)

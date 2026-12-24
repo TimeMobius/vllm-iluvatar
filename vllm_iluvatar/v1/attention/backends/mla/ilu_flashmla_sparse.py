@@ -22,6 +22,7 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SharedTopkIndicesBuffer,
     SparseMLACommonImpl,
     SparseMLACommonMetadataBuilder,
+    SparseMLAPrefillMetadata,
 )
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
@@ -37,10 +38,14 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.mla.compressor_utils import (
     get_compressed_slot_mapping,
 )
+from vllm.v1.attention.backends.mla.index_group import (
+    HiSparseMLAIndexGroup,
+)
 from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_convert_req_index_to_global_index,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
+from vllm.v1.hisparse.runtime import build_hisparse_prefill_staging_plan
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -152,18 +157,12 @@ class IluFlashMLASparseMetadata(AttentionMetadata):
 
     block_table: torch.Tensor
     req_id_per_token: torch.Tensor
-    # The three fields below exist only for models that reach this backend
-    # through the community ``MLAAttention`` layer instead of a self-contained
-    # plugin attention module (V3.2 / V4 / GLM DSA all do the latter). That layer
-    # reads them unconditionally in ``forward`` / ``forward_impl``:
-    #   num_decode_tokens  -> PCP prefill-cache gather (needed even with PCP off)
-    #   prefill_max_seq_len, prefill -> the MQA/MHA split for sparse MLA
-    # ``prefill`` stays None on purpose: it makes the layer take the all-MQA
-    # route, which is the only one the ixformer sparse kernels implement (see
-    # ``forward_mqa`` -- it serves both prefill and decode).
+    # Community MLAAttention also reads these. Ilu SparseMLA stays on the MQA
+    # kernel; under HiSparse ``prefill`` is upstream ``SparseMLAPrefillMetadata``
+    # with ``host_staging_plan`` filled and ``prefill_backend=None`` (no dense MHA).
     num_decode_tokens: int = 0
     prefill_max_seq_len: int = 0
-    prefill: None = None
+    prefill: SparseMLAPrefillMetadata | None = None
     block_size: int = 64
     topk_tokens: int = 2048
     # DeepSeek-V4: compress_ratio carried per-group (4 / 128). Defaults to 1 so the
@@ -188,6 +187,9 @@ class IluFlashMLASparseMetadata(AttentionMetadata):
     c128a_global_topk_indices: torch.Tensor | None = None  # [num_actual, W] int32
     c128a_topk_lens: torch.Tensor | None = None  # [num_actual] int32
     pcp_world_size: int = 1
+    dcp_world_size: int = 1
+    dcp_rank: int = 0
+    cp_kv_cache_interleave_size: int = 1
 
 
 _C128A_TOPK_ALIGNMENT = 128
@@ -211,15 +213,32 @@ class IluFlashMLASparseMetadataBuilder(
         self.model_config = vllm_config.model_config
         parallel_config = vllm_config.parallel_config
         self.pcp_world_size = parallel_config.prefill_context_parallel_size
+        self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
+        dcp_size = parallel_config.decode_context_parallel_size
+        if dcp_size > 1 and getattr(kv_cache_spec, "dcp_sharded", True):
+            try:
+                dcp_group = get_dcp_group()
+                self.dcp_world_size = dcp_group.world_size
+                self.dcp_rank = dcp_group.rank_in_group
+            except AssertionError:
+                self.dcp_world_size = 1
+                self.dcp_rank = 0
+        else:
+            self.dcp_world_size = 1
+            self.dcp_rank = 0
         self.device = device
 
         # Treat requests with query length <= 1 as decodes to match the
         # DeepGEMM indexer constraint (fp8_paged_mqa_logits only supports next_n <= 2)
-        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+        self._init_reorder_batch_threshold(
+            1,
+            supports_spec_as_decode=True,
+            supports_dcp_with_varlen=(self.cp_kv_cache_interleave_size == 1),
+        )
 
         self.num_heads = self.model_config.get_num_attention_heads(parallel_config)
         self.mla_dims = get_mla_dims(self.model_config)
-        self.topk_tokens = vllm_config.model_config.hf_config.index_topk
+        self.topk_tokens = vllm_config.model_config.hf_text_config.index_topk
         max_num_seqs = vllm_config.scheduler_config.max_num_seqs
         max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         # Shape: [max_num_seqs], all elements = topk_tokens (constant for full-CG)
@@ -268,7 +287,7 @@ class IluFlashMLASparseMetadataBuilder(
         self._req_id_per_token_slot = 0
 
         # DeepSeek-V4 detection: hf_config carries compress_ratios for V4.
-        hf_config = vllm_config.model_config.hf_config
+        hf_config = vllm_config.model_config.hf_text_config
         self.is_deepseek_v4 = (
             hasattr(hf_config, "compress_ratios")
             and len(getattr(hf_config, "compress_ratios", []) or []) > 0
@@ -314,6 +333,18 @@ class IluFlashMLASparseMetadataBuilder(
                 dtype=torch.int32,
                 device=self.device,
             )
+
+        self.supports_draft_decode_metadata_update = (
+            self.compress_ratio == 1
+            and self.dcp_world_size == 1
+            and self.pcp_world_size == 1
+            and not self.is_deepseek_v4
+        )
+
+    def update_draft_decode_metadata(
+        self, _metadata: IluFlashMLASparseMetadata
+    ) -> None:
+        pass
 
     def _build_c128a_metadata(
         self,
@@ -478,6 +509,52 @@ class IluFlashMLASparseMetadataBuilder(
                 num_prefill_tokens=num_prefill_tokens,
             )
 
+        prefill_meta: SparseMLAPrefillMetadata | None = None
+        if (
+            num_prefills > 0
+            and self.vllm_config.attention_config.hisparse_config is not None
+        ):
+            # Align with SparseMLACommonMetadataBuilder + upstream #68967:
+            # emit SparseMLAPrefillMetadata for HiSparse even without a dense
+            # prefill backend (Ilu stays on SPARSE_MQA).
+            seq_lens_cpu = cm.seq_lens_cpu_upper_bound
+            assert seq_lens_cpu is not None, (
+                "HiSparse prefill staging needs seq_lens_cpu_upper_bound"
+            )
+            block_size = self.kv_cache_spec.block_size
+            block_table = cm.block_table_tensor[num_decodes:]
+            prefill_seq_lens_cpu = seq_lens_cpu[
+                num_decodes : num_decodes + num_prefills
+            ]
+            staging_block_capacity = int(
+                ((prefill_seq_lens_cpu + block_size - 1) // block_size).sum().item()
+            )
+            staging_plan = build_hisparse_prefill_staging_plan(
+                block_table,
+                cm.seq_lens[num_decodes:],
+                block_size,
+                staging_block_capacity,
+            )
+            (
+                prefill_query_start_loc,
+                prefill_max_query_len,
+                prefill_query_lens_cpu,
+            ) = self._build_prefill_fields(cm, num_decodes, num_prefills)
+            assert prefill_query_start_loc is not None
+            prefill_meta = SparseMLAPrefillMetadata(
+                block_table=block_table,
+                query_start_loc=prefill_query_start_loc,
+                max_query_len=prefill_max_query_len,
+                query_lens_cpu=prefill_query_lens_cpu,
+                chunked_context=None,
+                q_data_type=self.model_config.dtype,
+                output_dtype=self.model_config.dtype,
+                prefill_backend=None,
+                use_dense_mha=False,
+                topk_mask_workspace=None,
+                host_staging_plan=staging_plan,
+            )
+
         metadata = IluFlashMLASparseMetadata(
             num_reqs=cm.num_reqs,
             max_query_len=cm.max_query_len,
@@ -499,6 +576,10 @@ class IluFlashMLASparseMetadataBuilder(
             topk_tokens=self.topk_tokens,
             compress_ratio=self.compress_ratio,
             pcp_world_size=self.pcp_world_size,
+            dcp_world_size=self.dcp_world_size,
+            dcp_rank=self.dcp_rank,
+            cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
+            prefill=prefill_meta,
             **c128a_fields,
         )
 
@@ -525,6 +606,7 @@ class IluFlashMLASparseImpl(
         indexer: "Indexer | None" = None,
         **mla_args,
     ) -> None:
+        index_group_builder = mla_args.pop("index_group_builder", None)
         self.num_heads = num_heads
         self.head_size = head_size
         self.scale = float(scale)
@@ -544,6 +626,15 @@ class IluFlashMLASparseImpl(
         self.init_topk_indices_buffer(indexer, topk_indices_buffer)
         self.index_group = None
         self.index_group_index = 0
+        if index_group_builder is not None:
+            self.index_group, self.index_group_index = (
+                index_group_builder.register_layer(
+                    indexer is not None,
+                    get_current_vllm_config(),
+                    head_size=self.head_size,
+                    kv_cache_dtype=self.kv_cache_dtype,
+                )
+            )
         # Prefill BF16 kernel requires 64 on Hopper, 128 on Blackwell
         self.prefill_padding = (
             128 if current_platform.is_device_capability_family(100) else 64
@@ -814,49 +905,112 @@ class IluFlashMLASparseImpl(
                 q_nope = self._k_up_proj(q_nope)
                 q_nope = q_nope.view(-1, self.num_heads, self.kv_lora_rank)
                 q = torch.cat([q_nope, q_pe], dim=-1)
-            if kv_cache.numel() > 0:
-                if self.use_int8_mla:
-                    # block_num, block_size, 2 = kv_cache_scale.shape
-                    nope_scale_cache, rope_scale_cache = kv_cache_scale.unbind(2)
-                    nope_scale_cache = nope_scale_cache.unsqueeze(-1)
-                    rope_scale_cache = rope_scale_cache.unsqueeze(-1)
-                    nope_i8, nope_scale = ixf_ops.scaled_int8_quant_for_attn(
-                        k_c_normed.unsqueeze(1), 2
-                    )
-                    rope_i8, rope_scale = ixf_ops.scaled_int8_quant_for_attn(k_pe, 2)
-                    kv_i8 = torch.cat([nope_i8, rope_i8], dim=-1).squeeze(1)
-                    kv_cache_scale = (nope_scale_cache, rope_scale_cache)
-                    ixf_ops.concat_and_cache_dsa_int8(
-                        kv_i8,
-                        nope_scale,
-                        rope_scale,
-                        kv_cache,
-                        nope_scale_cache,
-                        rope_scale_cache,
-                        attn_metadata.slot_mapping.flatten(),
-                    )
-                else:
-                    ixf_ops.concat_and_cache_mla(
-                        k_c_normed,
-                        k_pe,
-                        kv_cache,
-                        attn_metadata.slot_mapping.flatten(),
-                        kv_cache_dtype=self.kv_cache_dtype,
-                        scale=layer._k_scale,
-                    )
-            attn_out = self.forward_mqa(
-                q,
-                kv_cache,
-                attn_metadata,
-                self,
-                kv_cache_scale,
-                **({"positions": positions} if self.use_ixattn_compact_pools else {}),
-                **({"backend": backend} if backend is not None else {}),
-            )
+            if getattr(layer, "hisparse_cache", None) is not None:
+                if self.use_int8_mla or kv_cache.dtype != torch.bfloat16:
+                    raise NotImplementedError("Iluvatar HiSparse MLA requires BF16 KV")
+                layer.prepare_kv_cache_update(attn_metadata)
+                layer.update_kv_cache(
+                    k_c_normed,
+                    k_pe,
+                    kv_cache,
+                    attn_metadata.slot_mapping.flatten(),
+                    attn_metadata,
+                    self.kv_cache_dtype,
+                    layer._k_scale,
+                )
+                layer.hisparse_cache.finish_kv_update()
+                attn_out = self._forward_hisparse_bf16(
+                    q, kv_cache, attn_metadata, backend
+                )
+            else:
+                if kv_cache.numel() > 0:
+                    if self.use_int8_mla:
+                        # block_num, block_size, 2 = kv_cache_scale.shape
+                        nope_scale_cache, rope_scale_cache = kv_cache_scale.unbind(2)
+                        nope_scale_cache = nope_scale_cache.unsqueeze(-1)
+                        rope_scale_cache = rope_scale_cache.unsqueeze(-1)
+                        nope_i8, nope_scale = ixf_ops.scaled_int8_quant_for_attn(
+                            k_c_normed.unsqueeze(1), 2
+                        )
+                        rope_i8, rope_scale = ixf_ops.scaled_int8_quant_for_attn(
+                            k_pe, 2
+                        )
+                        kv_i8 = torch.cat([nope_i8, rope_i8], dim=-1).squeeze(1)
+                        kv_cache_scale = (nope_scale_cache, rope_scale_cache)
+                        ixf_ops.concat_and_cache_dsa_int8(
+                            kv_i8,
+                            nope_scale,
+                            rope_scale,
+                            kv_cache,
+                            nope_scale_cache,
+                            rope_scale_cache,
+                            attn_metadata.slot_mapping.flatten(),
+                        )
+                    else:
+                        ixf_ops.concat_and_cache_mla(
+                            k_c_normed,
+                            k_pe,
+                            kv_cache,
+                            attn_metadata.slot_mapping.flatten(),
+                            kv_cache_dtype=self.kv_cache_dtype,
+                            scale=layer._k_scale,
+                        )
+                attn_out = self.forward_mqa(
+                    q,
+                    kv_cache,
+                    attn_metadata,
+                    self,
+                    kv_cache_scale,
+                    **(
+                        {"positions": positions}
+                        if self.use_ixattn_compact_pools
+                        else {}
+                    ),
+                    **({"backend": backend} if backend is not None else {}),
+                )
             output_view = output.view(-1, self.num_heads, self.v_head_dim)
             self._v_up_proj(attn_out, out=output_view[:num_actual_toks])
 
         return output.view(output.shape[0], self.v_head_dim * self.num_heads)
+
+    def record_logical_topk_ready(self) -> None:
+        if self.index_group is not None:
+            self.index_group.set_logical_topk_ready(self.index_group_index)
+
+    def _forward_hisparse_bf16(self, q, host_cache, metadata, backend):
+        return self._forward_hisparse(
+            q, host_cache, metadata, backend, self._bf16_flash_mla_kernel
+        )
+
+    def _forward_hisparse(self, q, host_cache, metadata, backend, attend):
+        from .hisparse_helper import (
+            hisparse_decode_kv_and_topk,
+            hisparse_prefill_kv_and_topk,
+        )
+
+        group = self.index_group
+        assert isinstance(group, HiSparseMLAIndexGroup)
+        layer_index = self.index_group_index
+        logical = self.topk_indices_buffer[: q.shape[0]]
+        decode_rows = min(metadata.num_decode_tokens, q.shape[0])
+        parts = []
+        if decode_rows:
+            kv, indices, lengths = hisparse_decode_kv_and_topk(
+                group, layer_index, logical[:decode_rows], metadata
+            )
+            parts.append(attend(q[:decode_rows], kv, indices, lengths, backend=backend))
+        if decode_rows < q.shape[0]:
+            kv, indices, lengths = hisparse_prefill_kv_and_topk(
+                group,
+                layer_index,
+                logical[decode_rows:],
+                metadata,
+                host_kv=host_cache,
+                layer_cache=group.cache(layer_index),
+                num_decode_tokens=decode_rows,
+            )
+            parts.append(attend(q[decode_rows:], kv, indices, lengths, backend=backend))
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
 
     def _forward_bf16_kv(
         self,
@@ -1117,6 +1271,15 @@ class IluFlashMLASparseImpl(
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # NOTE(lucas): for the sparse FlashMLA kernels the kernels want to use
         # MQA 576/512 approach for both prefill and decode
+        if isinstance(self.index_group, HiSparseMLAIndexGroup):
+            # HYV4 owns the HiSparse read path on HYV4FlashMLASparseImpl.
+            # Hitting this base impl means host pool rows would be indexed as
+            # if they were on-device (wrong addresses / silent corruption).
+            raise NotImplementedError(
+                "IluFlashMLASparseImpl has no HiSparse read path "
+                "(swap_in / host staging). Use a HiSparse-capable sparse MLA "
+                "backend (e.g. HYV4FlashMLASparse* with learnable_sink)."
+            )
 
         # Concatenate q if it's a tuple (ql_nope, q_pe)
         if isinstance(q, tuple):

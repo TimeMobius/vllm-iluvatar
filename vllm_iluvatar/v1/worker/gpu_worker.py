@@ -3,17 +3,19 @@
 
 IluWorker — subclass of the community Worker with following overrides:
 
-1. ``determine_available_memory`` for attention quantisation support.
+1. ``determine_available_memory`` for attention quantisation, hybrid
+   decode EP profiling, and CUDAGraph peak-activation accounting.
 2. ``initialize_from_config`` for attention quantisation support.
 3. ``shutdown`` for attention quantisation support.
 4. ``compile_or_warm_up_model`` to exclude simulated requests from KV calibration.
 5. ``execute_dummy_batch`` for Iluvatar DP idle-rank optimisation.
+6. ``init_device`` for optional ``VLLM_ILU_CUDA_MEM_FRACTION`` capping.
 """
 
 from __future__ import annotations
 
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import partial
 
 import torch
@@ -24,7 +26,8 @@ from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu_worker import Worker
 
-from vllm_iluvatar.ilu_util.arch import is_ivcore11
+from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_model_config
+from vllm_iluvatar.ilu_util.arch import is_ivcore11, is_ivcore30
 from vllm_iluvatar.v1.worker.idle_dummy_state import (
     idle_dummy_batch_scope,
     was_idle_dummy_short_circuited,
@@ -88,6 +91,47 @@ def _pcp_profile_local_tokens(num_tokens: int, pcp_size: int, max_num_reqs: int)
 
 
 class IluWorker(Worker):
+    _projection_backend_scope: ExitStack | None = None
+    _cq_worker_state = None
+    _cq_replay = None
+
+    def init_device(self):
+        """Initialize device and optionally cap PyTorch's caching allocator.
+
+        Note: ``VLLM_ILU_CUDA_MEM_FRACTION`` only caps PyTorch's caching
+        allocator via ``torch.cuda.set_per_process_memory_fraction()``; it does
+        not automatically reduce vLLM's KV cache budget (determined from
+        ``gpu_memory_utilization``). Lower ``--gpu-memory-utilization`` as well
+        when a smaller automatic KV cache budget is needed.
+        """
+        from vllm_iluvatar.ilu_util.malloc_tail_pad import (
+            report_worker_malloc_tail_pad_status,
+        )
+
+        report_worker_malloc_tail_pad_status()
+        super().init_device()
+
+        # V1 only arms this event for async scheduling. Sync PP can also
+        # reuse pinned inputs while a previous H2D copy is still in flight.
+        if (
+            not self.use_v2_model_runner
+            and self.parallel_config.pipeline_parallel_size > 1
+            and self.model_runner.prepare_inputs_event is None
+        ):
+            self.model_runner.prepare_inputs_event = torch.cuda.Event(blocking=True)
+
+        import vllm.envs as envs
+
+        # None / unset leave PyTorch's default alone; 0 is rejected by the reader.
+        fraction = envs.VLLM_ILU_CUDA_MEM_FRACTION
+        if fraction is not None:
+            torch.cuda.set_per_process_memory_fraction(fraction, self.device)
+            logger.info(
+                "Applied VLLM_ILU_CUDA_MEM_FRACTION=%.4f on device %s",
+                fraction,
+                self.device,
+            )
+
     def _scoped_allocator_max_split(self, max_split_size_mb: int):
         if (
             max_split_size_mb == 20
@@ -266,7 +310,58 @@ class IluWorker(Worker):
             )
 
     def load_model(self, *args, **kwargs):
+        from vllm_iluvatar.model_executor.layers.fp8_backend_policy import (
+            worker_projection_backend_policy,
+        )
+
+        if self._projection_backend_scope is not None:
+            return self._load_model_with_ilu_config(*args, **kwargs)
+        with ExitStack() as scope:
+            scope.enter_context(worker_projection_backend_policy(self.vllm_config))
+            result = self._load_model_with_ilu_config(*args, **kwargs)
+            self._projection_backend_scope = scope.pop_all()
+            return result
+
+    def _load_model_with_ilu_config(self, *args, **kwargs):
+        import vllm.envs as envs
+
+        if (
+            getattr(envs, "VLLM_ILU_DSV41_PERF", False)
+            and is_ivcore30()
+            and is_ilu_dsv41_model_config(self.vllm_config.model_config)
+        ):
+            from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.online_eplb import (
+                CQWorkerState,
+            )
+
+            self._cq_worker_state = CQWorkerState(self.vllm_config)
         result = super().load_model(*args, **kwargs)
+        if not self.vllm_config.use_v2_model_runner:
+            from vllm_iluvatar.models.glm_moe_dsa.mtp_prefix_cache import uses_glm_mtp
+
+            if uses_glm_mtp(self.vllm_config):
+                from vllm_iluvatar.v1.spec_decode.glm_mtp import install_draft_kv_hooks
+                from vllm_iluvatar.v1.worker.streaming import (
+                    install_prompt_score_update,
+                )
+
+                install_prompt_score_update(self.model_runner)
+                install_draft_kv_hooks(self.model_runner)
+        parallel = self.vllm_config.parallel_config
+        if (
+            is_ilu_dsv41_model_config(self.vllm_config.model_config)
+            and parallel.enable_expert_parallel
+            and parallel.data_parallel_size > 1
+        ):
+            from vllm.distributed import get_ep_group, get_tp_group
+
+            from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
+                prepare_model_decode,
+            )
+
+            prepare_model_decode(
+                self.model_runner.get_model(), get_ep_group(), get_tp_group()
+            )
         configure = (
             getattr(self.model_runner.model_state, "configure_prefix_reuse", None)
             if self.vllm_config.use_v2_model_runner
@@ -275,8 +370,6 @@ class IluWorker(Worker):
         self.prefix_state = (
             configure(self.model_runner) if configure is not None else None
         )
-        import vllm.envs as envs
-
         if envs.VLLM_ILU_DP_VOCAB_GROUP_SIZE:
             if not self.vllm_config.use_v2_model_runner:
                 raise ValueError("DP vocabulary projection requires model runner V2")
@@ -288,6 +381,78 @@ class IluWorker(Worker):
                 self.model_runner, envs.VLLM_ILU_DP_VOCAB_GROUP_SIZE
             )
         return result
+
+    def wake_up(self, tags: list[str] | None = None) -> None:
+        wake_weights = tags is None or "weights" in tags
+        # The upstream wake-up clears these names after restoring the parameters.
+        preserved = tuple(self._sleep_saved_parameters) if wake_weights else ()
+        super().wake_up(tags)
+        if not preserved:
+            return
+
+        from vllm_iluvatar.model_executor.layers.utils import (
+            refresh_preserved_fp8_weights,
+        )
+
+        model = self.model_runner.model
+        restored = (model.get_parameter(name) for name in preserved)
+        if refresh_preserved_fp8_weights(restored):
+            self.synchronize_device()
+
+    def reload_weights(self, *args, **kwargs) -> None:
+        if self._cq_worker_state is not None:
+            self._cq_worker_state.check_weight_reload()
+        from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
+            refresh_model_decode_scales,
+        )
+        from vllm_iluvatar.model_executor.layers.utils import (
+            invalidate_fp8_weight_cache,
+        )
+
+        super().reload_weights(*args, **kwargs)
+        model = self.get_model()
+        if model is not None:
+            invalidate_fp8_weight_cache(model)
+            refresh_model_decode_scales(model)
+
+    def _start_weight_update(self, is_draft: bool = False) -> None:
+        if self._cq_worker_state is not None:
+            self._cq_worker_state.check_weight_reload(draft=is_draft)
+        super()._start_weight_update(is_draft=is_draft)
+
+    def finish_weight_update(self) -> None:
+        from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
+            refresh_model_decode_scales,
+        )
+        from vllm_iluvatar.model_executor.layers.utils import (
+            invalidate_fp8_weight_cache,
+        )
+
+        super().finish_weight_update()
+        model = (
+            self.get_draft_model() if self._weight_update_is_draft else self.get_model()
+        )
+        if model is not None:
+            invalidate_fp8_weight_cache(model)
+            refresh_model_decode_scales(model)
+
+        if self._weight_update_is_draft and self._cq_worker_state is not None:
+            from vllm.config import set_current_vllm_config
+            from vllm.v1.worker.workspace import use_workspace_lane
+
+            from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dspark import (
+                refresh_draft_sampling,
+            )
+
+            runner = self.model_runner
+            # Refresh can recapture the draft graph. Use the same workspace as
+            # the runner's initial capture and subsequent draft execution.
+            with (
+                set_current_vllm_config(self.vllm_config),
+                torch.inference_mode(),
+                use_workspace_lane(runner._draft_workspace_lane),
+            ):
+                refresh_draft_sampling(runner.speculator)
 
     @contextmanager
     def _pcp_memory_profile(self):
@@ -330,6 +495,87 @@ class IluWorker(Worker):
                 runner._dummy_run = original
             else:
                 del runner._dummy_run
+
+    # [ILU override] Worker.determine_available_memory — delta: run one
+    # uniform-decode dummy batch inside memory_profiling() when hybrid EP uses
+    # deepep_low_latency for decode, so persistent decode MoE workspaces and
+    # shared-expert decode buffers are accounted for in total_consumed rather
+    # than leaking into profile_cudagraph_memory().
+    @contextmanager
+    def _decode_ep_memory_profile(self):
+        import vllm.envs as envs
+
+        runner = getattr(self, "model_runner", None)
+        parallel = getattr(self, "parallel_config", None)
+        cache_cfg = getattr(self, "cache_config", None)
+        if (
+            not getattr(self, "use_v2_model_runner", False)
+            or getattr(cache_cfg, "kv_cache_memory_bytes", None) is not None
+            or runner is None
+            or parallel is None
+            or not getattr(parallel, "enable_expert_parallel", False)
+            or getattr(parallel, "data_parallel_size", 1) <= 1
+            or getattr(envs, "VLLM_ILU_DECODE_EP_BACKEND", None) != "deepep_low_latency"
+            or getattr(parallel, "all2all_backend", None) == "deepep_low_latency"
+            or not callable(getattr(runner, "profile_run", None))
+            or not callable(getattr(runner, "_dummy_run", None))
+        ):
+            yield
+            return
+
+        original = runner.profile_run
+        had_override = "profile_run" in vars(runner)
+
+        def profile_run_with_decode_ep(randomize_inputs: bool = False):
+            original(randomize_inputs=randomize_inputs)
+            q_len = max(1, int(getattr(runner, "decode_query_len", 1)))
+            max_tokens = int(getattr(runner, "max_num_tokens", 0))
+            max_reqs = int(getattr(runner, "max_num_reqs", 0))
+            decode_tokens = (min(max_tokens, max_reqs * q_len) // q_len) * q_len
+            if decode_tokens <= 0:
+                return
+            logger.info(
+                "Hybrid decode EP memory profile: running uniform decode "
+                "dummy batch (decode_tokens=%d, decode_query_len=%d).",
+                decode_tokens,
+                q_len,
+            )
+            with torch.inference_mode():
+                outputs = runner._dummy_run(
+                    decode_tokens,
+                    uniform_decode=True,
+                    skip_attn=True,
+                    is_profile=True,
+                    randomize_inputs=randomize_inputs,
+                )
+                del outputs
+
+        runner.profile_run = profile_run_with_decode_ep
+        try:
+            yield
+        finally:
+            if had_override:
+                runner.profile_run = original
+            else:
+                del runner.profile_run
+
+    # [ILU override] Worker.determine_available_memory — delta: subtract
+    # cudagraph_memory_estimate from peak_activation_memory so
+    # compile_or_warm_up_model() does not double-count CUDAGraph memory in its
+    # startup usage report and --kv-cache-memory suggestion.
+    def _fix_cudagraph_peak_activation_double_count(self) -> None:
+        import vllm.envs as envs
+
+        cache_cfg = getattr(self, "cache_config", None)
+        if getattr(cache_cfg, "kv_cache_memory_bytes", None) is not None:
+            return
+        if not getattr(envs, "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS", False):
+            return
+        cg_estimate = getattr(self, "cudagraph_memory_estimate", 0)
+        if cg_estimate > 0 and hasattr(self, "peak_activation_memory"):
+            self.peak_activation_memory = max(
+                0, self.peak_activation_memory - cg_estimate
+            )
 
     def _try_replace_model_runner_class(self) -> type[object]:
         import vllm.envs as envs
@@ -391,13 +637,34 @@ class IluWorker(Worker):
                 compressed_kv_profiling,
             )
 
-            with compressed_kv_profiling(
-                self.model_runner,
-                fmt,
-                workspace_bytes=workspace_bytes - retained_mapper_bytes,
-                prefill_producer=prefill_producer,
+            calibrate = (
+                getattr(
+                    self.model_runner.model_state,
+                    "calibrate_available_memory",
+                    None,
+                )
+                if self.vllm_config.use_v2_model_runner
+                else None
+            )
+            with (
+                compressed_kv_profiling(
+                    self.model_runner,
+                    fmt,
+                    workspace_bytes=workspace_bytes - retained_mapper_bytes,
+                    prefill_producer=prefill_producer,
+                ),
+                self._decode_ep_memory_profile(),
             ):
-                available = super().determine_available_memory()
+                if calibrate is not None:
+                    available = calibrate(
+                        self,
+                        super().determine_available_memory,
+                        fmt=fmt,
+                        prefill_producer=prefill_producer,
+                    )
+                else:
+                    available = super().determine_available_memory()
+            self._fix_cudagraph_peak_activation_double_count()
             budget = CacheBudget.create(
                 available,
                 fmt,
@@ -440,8 +707,27 @@ class IluWorker(Worker):
                     workspace_bytes=0,
                     prefill_producer=prefill_producer_for_config(self.vllm_config),
                 )
-            with profiling, self._pcp_memory_profile():
+            cq_profile = (
+                self._cq_worker_state.observe_profile_graphs(self.model_runner)
+                if self._cq_worker_state is not None
+                else nullcontext()
+            )
+            with (
+                profiling,
+                self._pcp_memory_profile(),
+                self._decode_ep_memory_profile(),
+                cq_profile,
+            ):
                 available = super().determine_available_memory()
+            self._fix_cudagraph_peak_activation_double_count()
+            if self._cq_worker_state is not None:
+                deduction = self._cq_worker_state.reserve_memory(
+                    self.model_runner, available
+                )
+                if deduction:
+                    available = max(0, available - deduction)
+                    if hasattr(self, "available_kv_cache_memory_bytes"):
+                        self.available_kv_cache_memory_bytes = available
             self._indexer_kv_available_memory = available
             return available
         finally:
@@ -636,13 +922,15 @@ class IluWorker(Worker):
 
         # v0.31 warmup can simulate requests with valid KV slots even at PCP=1.
         # Only real requests may freeze the online scale; restore on failure too.
-        calibration_states = [
-            (layer, layer._fp8_kv_scale_calibration_enabled)
-            for layer in self.model_runner.model.modules()
+        get_draft_model = getattr(self.model_runner, "get_draft_model", None)
+        draft_model = get_draft_model() if callable(get_draft_model) else None
+        calibration_states = {
+            layer: layer._fp8_kv_scale_calibration_enabled
+            for model in (self.model_runner.model, draft_model)
+            if model is not None
+            for layer in model.modules()
             if isinstance(layer, IluGlmMoeDsaSparseMLA)
-        ]
-        for layer, _ in calibration_states:
-            layer._fp8_kv_scale_calibration_enabled = False
+        }
         local_rank = getattr(self, "local_rank", 0)
         rank = getattr(self, "rank", 0)
         device = getattr(self, "device", None)
@@ -650,6 +938,8 @@ class IluWorker(Worker):
         checker = self._get_onchip_checker()
         monitor = self._get_hbm_ecc_monitor()
         try:
+            for layer in calibration_states:
+                layer._fp8_kv_scale_calibration_enabled = False
             checker.start(
                 device,
                 rank=rank,
@@ -670,13 +960,16 @@ class IluWorker(Worker):
                 controller.enable_dynamic_capacity()
             if getattr(self, "prefix_state", None) is not None:
                 self.prefix_state.start()
+            if self._cq_worker_state is not None:
+                self._cq_replay = self._cq_worker_state.install_replay_hooks(
+                    self.model_runner
+                )
             return result
         except Exception:
-            monitor.free()
-            checker.free()
+            self._free_health_monitors()
             raise
         finally:
-            for layer, enabled in calibration_states:
+            for layer, enabled in calibration_states.items():
                 layer._fp8_kv_scale_calibration_enabled = enabled
 
     def sample_tokens(self, grammar_output):
@@ -686,12 +979,16 @@ class IluWorker(Worker):
             or not controller.dynamic_capacity
             or self.model_runner.execute_model_state is None
         ):
-            return super().sample_tokens(grammar_output)
-        # Read the shared CPU agreement before the runner clears its execute
-        # state. Do not retain that state and its activation owners here.
-        dp_sync = self.model_runner.execute_model_state.dp_sync
-        with controller.pair(dp_sync):
-            return super().sample_tokens(grammar_output)
+            result = super().sample_tokens(grammar_output)
+        else:
+            # Read the shared CPU agreement before the runner clears its execute
+            # state. Do not retain that state and its activation owners here.
+            dp_sync = self.model_runner.execute_model_state.dp_sync
+            with controller.pair(dp_sync):
+                result = super().sample_tokens(grammar_output)
+        if self._cq_replay is not None:
+            self._cq_replay.finish_step()
+        return result
 
     def _run_execute_model(self, scheduler_output):
         state = getattr(self, "_compressed_kv_state", None)
@@ -702,6 +999,9 @@ class IluWorker(Worker):
         return super().execute_model(scheduler_output)
 
     def execute_model(self, scheduler_output):
+        replay = self._cq_replay
+        if replay is not None:
+            replay.clear_step()
         self._get_hbm_ecc_monitor().check()
         rows = scheduler_output.total_num_scheduled_tokens
         if rows > 0:
@@ -733,24 +1033,54 @@ class IluWorker(Worker):
                     pending=pending,
                     retain_send=defer,
                 ):
-                    return self._run_execute_model(scheduler_output)
-            if getattr(self, "_pp_deferred_sends", None):
-                drain_pp_send_wait(self)
-            return self._run_execute_model(scheduler_output)
+                    result = self._run_execute_model(scheduler_output)
+            else:
+                if getattr(self, "_pp_deferred_sends", None):
+                    drain_pp_send_wait(self)
+                result = self._run_execute_model(scheduler_output)
+            if replay is not None and result is not None:
+                replay.finish_step()
+            return result
         finally:
             if original is not None:
                 self.model_runner.execute_model = original
             if context is not None:
                 context.end_step()
 
+    def _free_health_monitors(self) -> None:
+        # Shutdown can run before warmup or after a partial startup failure.
+        for name in ("_hbm_ecc_monitor", "_onchip_checker"):
+            resource = getattr(self, name, None)
+            if resource is None:
+                continue
+            try:
+                resource.free()
+            except Exception:
+                # Keep the handle for retry without masking the original error.
+                logger.exception("Failed to release worker resource %s", name)
+            else:
+                setattr(self, name, None)
+
     def shutdown(self) -> None:
+        self._free_health_monitors()
+        if self._cq_worker_state is not None:
+            self._cq_worker_state.close()
+            self._cq_worker_state = self._cq_replay = None
         drain_pp_send_wait(self)
         if getattr(self, "prefix_state", None) is not None:
             self.prefix_state.shutdown()
         orig_cls = self._try_replace_model_runner_class()
         try:
             super().shutdown()
+            if self._projection_backend_scope is not None:
+                scope = self._projection_backend_scope
+                self._projection_backend_scope = None
+                scope.close()
         finally:
+            target_greedy = getattr(self.model_runner, "_cq_target_greedy", None)
+            if target_greedy is not None:
+                target_greedy.close()
+                del self.model_runner._cq_target_greedy
             state = getattr(self, "_compressed_kv_state", None)
             if state is not None:
                 state.release()
@@ -762,6 +1092,9 @@ class IluWorker(Worker):
             self.model_runner.__class__ = orig_cls
 
     def execute_dummy_batch(self):
+        replay = self._cq_replay
+        if replay is not None:
+            replay.clear_step()
         num_tokens = getattr(self.model_runner, "uniform_decode_query_len", 1)
         short_circuited = False
         try:
@@ -770,6 +1103,8 @@ class IluWorker(Worker):
                     num_tokens, uniform_decode=True, profile_seq_lens=1
                 )
                 short_circuited = was_idle_dummy_short_circuited()
+            if replay is not None:
+                replay.finish_step()
         finally:
             if getattr(self, "prefix_state", None) is not None:
                 self.prefix_state.end_step()

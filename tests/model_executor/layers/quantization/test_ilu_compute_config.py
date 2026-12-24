@@ -36,6 +36,8 @@ def test_linear_selection(monkeypatch, device, setting, expected):
         {"linear": {"fp8_backend": "int9"}},
         {"linear": {"backend": "fp8"}},
         {"schema_version": True},
+        {"moe": {"quant_method": "unknown"}},
+        {"moe": {"quant_method": None}},
     ],
 )
 def test_invalid_compute_config(monkeypatch, raw):
@@ -69,6 +71,7 @@ def test_explicit_fp8_rejects_ivcore11(monkeypatch):
         ("ivcore11", "ixinfer_w4a8_tn_v2", "ixinfer_w4a8_tn_v2"),
         ("ivcore30", "auto", "ixmm_fp4fp8"),
         ("ivcore30", "ixmm_fp4fp8", "ixmm_fp4fp8"),
+        ("ivcore30", "ixmm_mxfp4fp8", "ixmm_mxfp4fp8"),
         ("ivcore30", "ixmm_w4a8_nn", "ixmm_w4a8_nn"),
     ],
 )
@@ -97,6 +100,7 @@ def test_mxfp4_public_modes(monkeypatch, device, mode, expected):
     "device,mode",
     [
         ("ivcore11", "ixmm_fp4fp8"),
+        ("ivcore11", "ixmm_mxfp4fp8"),
         ("ivcore30", "ixinfer_w4a8_tn_v2"),
         ("ivcore30", "ixinfer_w4a8_nn_v2"),
         ("ivcore11", "NN"),
@@ -128,7 +132,9 @@ def test_mxfp4_explicit_mode_overrides_legacy_env(monkeypatch):
             additional_config={"ilu_compute": {"moe": {"mode": "ixinfer_w4a8_tn_v2"}}}
         ),
     )
-    monkeypatch.setattr(mod, "IluMxfp4MoEMethod", lambda config, selection: selection)
+    monkeypatch.setattr(
+        mod, "IluMxfp4MoEMethod", lambda config, selection, *, quant_method: selection
+    )
     selected = mod.make_mxfp4_method(SimpleNamespace(moe_config=None))
     assert selected.layout == "TN"
 
@@ -170,6 +176,12 @@ def test_fp8_compute_modes(device, mode, backend, layout):
     assert (selection.name, selection.layout) == (backend, layout)
 
 
+@pytest.mark.parametrize("mode", ["ixmm_mxfp4fp8"])
+def test_mxfp4_only_modes_reject_block_fp8(mode):
+    with pytest.raises(ValueError, match="Unsupported block-FP8 mode"):
+        ilu_compute.select_four_bit_expert_compute("ivcore30", mode, source="block-FP8")
+
+
 @pytest.mark.parametrize("source", ["block-FP8", "MXFP4", "MXFP8"])
 def test_bi150_ixmm_w4a8_sources(source):
     selection = ilu_compute.select_four_bit_expert_compute(
@@ -194,22 +206,101 @@ def test_bi150_converted_modes_reject_other_sources(mode, source):
         ilu_compute.select_four_bit_expert_compute("ivcore11", mode, source=source)
 
 
-def test_fp8_runtime_compute_conflict(monkeypatch):
+@pytest.mark.parametrize("source", ["fp8", "mxfp4"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"mode": "ixmm_fp4fp8"},
+        {"quant_method": "humming"},
+        {"quant_method": "mse"},
+        {"quant_method": "mse_rescaled"},
+    ],
+)
+def test_runtime_compute_conflict(monkeypatch, source, options):
     from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.fp8_moe import (
         select_fp8_method,
     )
+    from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.mxfp4_moe import (
+        select_mxfp4_method,
+    )
 
+    select = select_fp8_method if source == "fp8" else select_mxfp4_method
     original, runtime = object(), object()
-    monkeypatch.setattr(
-        ilu_compute, "compute_options", lambda section: {"mode": "ixmm_fp4fp8"}
-    )
+    monkeypatch.setattr(ilu_compute, "compute_options", lambda section: options)
     with pytest.raises(ValueError, match="cannot be combined"):
-        select_fp8_method(original, runtime)
+        select(original, runtime)
     monkeypatch.setattr(
-        ilu_compute, "compute_options", lambda section: {"mode": "auto"}
+        ilu_compute,
+        "compute_options",
+        lambda section: {"mode": "auto", "quant_method": "legacy"},
     )
-    assert select_fp8_method(original, runtime) is runtime
-    assert select_fp8_method(original, None) is original
+    assert select(original, runtime) is runtime
+    assert select(original, None) is original
+
+
+@pytest.mark.parametrize("method", ["humming", "mse", "mse_rescaled"])
+@pytest.mark.parametrize("source", ["native BF16/FP16", "NVFP4"])
+def test_quant_method_rejects_other_sources(monkeypatch, method, source):
+    from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+        MoEComputeBindingMixin,
+    )
+
+    monkeypatch.setattr(
+        ilu_compute,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(
+            additional_config={"ilu_compute": {"moe": {"quant_method": method}}}
+        ),
+    )
+    with pytest.raises(ValueError, match="is not supported"):
+        if source == "native BF16/FP16":
+            ilu_compute.native_moe_compute()
+        else:
+            MoEComputeBindingMixin._select_compute(
+                SimpleNamespace(selection=None, compute_source=source)
+            )
+
+
+@pytest.mark.parametrize("source", ["block-FP8", "MXFP8"])
+@pytest.mark.parametrize(
+    "device_arch,mode,method,allowed",
+    [
+        ("ivcore30", "ixmm_w4a8_nn", "humming", True),
+        ("ivcore30", "ixmm_w4a8_nn", "mse", True),
+        ("ivcore30", "ixmm_w4a8_nn", "mse_rescaled", False),
+        ("ivcore30", "auto", "mse", False),
+        ("ivcore11", "auto", "humming", True),
+        ("ivcore11", "auto", "mse", True),
+        ("ivcore11", "ixinfer_w4a8_tn_v2", "mse", True),
+        ("ivcore11", "ixinfer_w4a8_nn_v1", "mse", True),
+        ("ivcore11", "ixmm_w4a8_nn", "mse", True),
+        ("ivcore11", "auto", "mse_rescaled", False),
+    ],
+)
+def test_block_fp8_and_mxfp8_quant_method_matrix(
+    monkeypatch, source, device_arch, mode, method, allowed
+):
+    from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+        MoEComputeBindingMixin,
+    )
+
+    monkeypatch.setattr(arch, "cuda_arch", lambda: device_arch)
+    monkeypatch.setattr(
+        ilu_compute,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(
+            additional_config={
+                "ilu_compute": {"moe": {"mode": mode, "quant_method": method}}
+            }
+        ),
+    )
+    holder = SimpleNamespace(selection=None, compute_source=source)
+    if allowed:
+        MoEComputeBindingMixin._select_compute(holder)
+        assert holder.quant_method == method
+    else:
+        with pytest.raises(ValueError, match="quant_method"):
+            MoEComputeBindingMixin._select_compute(holder)
 
 
 @pytest.mark.parametrize(

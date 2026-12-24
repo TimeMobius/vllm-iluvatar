@@ -131,10 +131,6 @@ def _worker(rank, rendezvous, pcp):
     runner.routed_input_transform = runner.routed_output_transform = None
     runner.gate = lambda x: (x @ gate_weight.T, None)
     runner._fse_fuse_gate = False
-    # This fixture bypasses IluMoERunner.__init__. Keep the model-opted
-    # gather-before-gate path disabled so the test only exercises the
-    # phase-aware AG/RS and shared-expert schedules it is intended to cover.
-    runner._gather_before_gate_enabled = False
     runner._shared_routed_overlap_enabled = False
     runner._shared_experts = IluSharedExperts(Shared(), config, False, lambda: False)
     runner._sequence_parallel_context = nullcontext
@@ -206,13 +202,18 @@ def _worker(rank, rendezvous, pcp):
                 serial = run()
                 torch.testing.assert_close(serial, reference(), rtol=0.008, atol=0.0001)
                 runner._ag_shared_overlap_enabled = True
-                for _ in range(3):
-                    overlap = run()
+                # BLAS initializes per-stream workspace during warmup.
+                capture_stream = torch.cuda.Stream()
+                capture_stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(capture_stream):
+                    for _ in range(3):
+                        overlap = run()
+                torch.cuda.current_stream().wait_stream(capture_stream)
                 torch.testing.assert_close(overlap, serial, rtol=0, atol=0)
                 torch.cuda.synchronize()
                 dist.barrier(group=sync)
                 graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
+                with torch.cuda.graph(graph, stream=capture_stream):
                     result = run()
                 for _ in range(2):
                     x.normal_(std=0.1)

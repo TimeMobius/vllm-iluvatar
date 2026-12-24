@@ -34,6 +34,16 @@ def test_target_sp_preserves_draft_layout(monkeypatch):
     assert not model._target_sequence_parallel(_config(), is_mtp_layer=True)
 
 
+def test_target_sp_respects_env_switch(monkeypatch):
+    monkeypatch.setattr(
+        model.envs, "VLLM_ILU_DECODE_EP_BACKEND", "allgather_reducescatter"
+    )
+    monkeypatch.setattr(model.envs, "VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL", False)
+    assert not model._target_sequence_parallel(_config())
+    monkeypatch.setattr(model.envs, "VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL", True)
+    assert model._target_sequence_parallel(_config())
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -47,7 +57,7 @@ def test_target_sp_preserves_draft_layout(monkeypatch):
         {"enable_elastic_ep": True},
     ],
 )
-def test_target_sp_preserves_unsupported_layout(monkeypatch, change):
+def test_target_sp_preserves_unsupported_layout(change):
     assert not model._target_sequence_parallel(_config(**change))
 
 

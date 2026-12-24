@@ -11,12 +11,26 @@ from vllm_iluvatar.model_executor.layers.fused_moe.ilu_decode_metadata import (
     _ensure_cuda_graph_safe_dispatch,
     _is_only_decode,
 )
+from vllm_iluvatar.model_executor.layers.fused_moe.ilu_int8_packed_prefill_dispatch import (
+    expand_packed_routed_rows,
+)
 
 from .ilu_compute_backend import (
     MoEComputeBackend,
+    MoEWeights,
     MoEWeightSpec,
     MoEWorkspaceSpec,
     register_moe_backend,
+)
+from .ilu_ixmm_w4a8 import (
+    _prepare_ixmm_nn_weights,
+    _run_ixmm_fc1_act_quant,
+    _w4a8_nn_grouped_support_error,
+    eager_v4_fc1,
+    get_v4_weight_scale,
+    is_v4_weight,
+    v4_fc1,
+    v4_to_nn,
 )
 
 # SwiGLU-OAI, in the two layouts a checkpoint can declare. The activation op is
@@ -44,7 +58,7 @@ class IxInferW4A8Backend(MoEComputeBackend):
     requires_activation_limit = False
     priority = 20
     supported_layouts = {"ivcore11": ("NN", "TN"), "ivcore30": ("TN",)}
-    supported_batched_activations = ("silu", "swiglu")
+    supported_batched_activations = ("silu", "swiglu", *_SWIGLUOAI_ACTIVATIONS)
     supported_activations = ("silu", "swiglu", _SWIGLUSTEP, *_SWIGLUOAI_ACTIVATIONS)
     weight_specs = {
         layout: MoEWeightSpec(
@@ -72,6 +86,55 @@ class IxInferW4A8Backend(MoEComputeBackend):
             if selection.layout == "NN"
             else frozenset()
         )
+        self._ixmm_decode_available = False
+        if (
+            selection.arch == "ivcore11"
+            and selection.layout == "NN"
+            and self.pack_version in (1, 2)
+        ):
+            try:
+                from ixformer.inference.ixmm_backend import ixmm_available
+
+                self._ixmm_decode_available = ixmm_available() and (
+                    "ixmm"
+                    in registry.available_backends(
+                        "moe_w4a8_group_gemm_ixmm", selection.arch
+                    )
+                )
+            except (ImportError, AttributeError):
+                self._ixmm_decode_available = False
+
+    @property
+    def supports_packed_int8_prefill(self) -> bool:
+        """Accept packed Prefill on supported W4A8 projections."""
+        return (
+            self.selection.arch == "ivcore11"
+            and self.selection.layout in ("NN", "TN")
+            and self.config.w13_k == self.hidden
+            # TN GEMM needs at least two local experts on this rank.
+            and (self.selection.layout == "NN" or self.local_num_experts >= 2)
+        )
+
+    @property
+    def supports_ixmm_decode(self) -> bool:
+        """Whether NN v1/v2 EP decode on ivcore11 can run the IXMM packed path."""
+        return (
+            self.selection.arch == "ivcore11"
+            and self.selection.layout == "NN"
+            and self.pack_version in (1, 2)
+            and self._ixmm_decode_available
+            and not self._nn_perf
+            and envs.VLLM_ILU_MOE_EP_LL_MOE_ALGO != "FUSED"
+            and self.config.activation in ("silu", "swiglu")
+            and self.config.w13_k == self.hidden
+            and self.config.w2_k == self.intermediate
+            and self.config.w2_n == self.hidden
+        )
+
+    @property
+    def supports_packed_int8_decode(self) -> bool:
+        """Accept packed INT8 decode packets via the IXMM NN EP decode path."""
+        return self.supports_ixmm_decode
 
     # [ILU override] MoEComputeBackend.dimension_error -- delta: the rule the
     # W4A8 kernels actually enforce, instead of the weight spec's single 256.
@@ -147,7 +210,7 @@ class IxInferW4A8Backend(MoEComputeBackend):
         quant_args = dict(
             output_format=int(decode and self.pack_version == 2),
             dst_to_src=order,
-            check_valid=decode,
+            check_valid=bool(decode and order is not None),
         )
         if self.config.w2_k != self.intermediate:
             quant_args["output_padding"] = self.config.w2_k - self.intermediate
@@ -205,10 +268,13 @@ class IxInferW4A8Backend(MoEComputeBackend):
         dense=None,
         output=None,
     ):
+        weight = getattr(weights, prefix + "_weight")
+        if prefix == "w13" and is_v4_weight(weight):
+            weight = v4_to_nn(weight)
         args = dict(
             input=x,
             i_scales=scale,
-            weight=getattr(weights, prefix + "_weight"),
+            weight=weight,
             w_scales=getattr(weights, prefix + "_weight_scale"),
             output_dtype=dtype,
             tokens_per_experts=counts,
@@ -233,6 +299,110 @@ class IxInferW4A8Backend(MoEComputeBackend):
             return self._gemv(**args, dense_tokens_per_experts=dense)
         return ops.moe_w4a8_group_gemm(**args, version=self.pack_version)
 
+    def _run_ep_packed_ixmm_decode(
+        self,
+        x,
+        weights,
+        topk_weights,
+        topk_ids,
+        expert_map,
+        *,
+        workspace,
+        output=None,
+        residual=None,
+        quantized_input=None,
+    ):
+        """EP decode on ivcore11 NN v1/v2 via IXMM grouped GEMM (alpha=code_multiplier)."""
+        full = topk_ids.numel()
+        start, end = self.local_range(expert_map)
+        layout = workspace.get("layout")
+        inverse = workspace.get("mapping")
+        sorted_ids = torch.empty(full, dtype=torch.int32, device=x.device)
+        src, _, routing_weights, offsets, _, total = (
+            ops.moe_compute_token_index_ep_packed_for_decode(
+                topk_ids=topk_ids.to(torch.int32),
+                num_experts=self.global_num_experts,
+                start_expert_id=start,
+                end_expert_id=end,
+                topk_weights=topk_weights,
+                dst_to_src=sorted_ids,
+                graph_safe=True,
+                group_layout=layout,
+                packed_to_expert_row=inverse,
+            )
+        )
+        if quantized_input is not None:
+            source, packed_scale_offset = quantized_input
+            act, scales = expand_packed_routed_rows(
+                source, packed_scale_offset, src, full, topk_ids.shape[-1]
+            )
+        else:
+            act, scales = ops.moe_expand_input_dynamic_scaled_int8(
+                hidden_states=x,
+                dst_to_src=sorted_ids,
+                dst_tokens=full,
+                topk=topk_ids.shape[-1],
+                src_to_dst=src,
+                output_format=0,
+                check_valid=True,
+            )
+        ixmm_alpha = float(self.weight_spec.code_multiplier)
+        intermediate = workspace.get("gemm1")
+        if is_v4_weight(weights.w13_weight):
+            v4_fc1(
+                act,
+                weights.w13_weight,
+                scales.reshape(-1).contiguous(),
+                get_v4_weight_scale(weights.w13_weight),
+                layout,
+                intermediate,
+            )
+        else:
+            ops.moe_w4a8_group_gemm_ixmm(
+                act,
+                weights.w13_weight,
+                scales.reshape(-1).contiguous(),
+                weights.w13_weight_scale.reshape(self.local_num_experts, -1),
+                layout,
+                output=intermediate,
+                group_size=0,
+                alpha=ixmm_alpha,
+                backend="ixmm",
+            )
+        del act, scales
+        workspace.release("input", "input_scale")
+        act, scales = ops.activation_dynamic_scaled_int8(
+            input=intermediate,
+            act_type="swiglu",
+            output_format=0,
+            expand_tokens_gpu=total,
+            limit=self.limit,
+        )
+        del intermediate
+        workspace.release("gemm1")
+        out = workspace.get("gemm2")
+        ops.moe_w4a8_group_gemm_ixmm(
+            act,
+            weights.w2_weight,
+            scales.reshape(-1).contiguous(),
+            weights.w2_weight_scale.reshape(self.local_num_experts, -1),
+            layout,
+            output=out,
+            group_size=0,
+            alpha=ixmm_alpha,
+            backend="ixmm",
+        )
+        del act, scales
+        return ops.moe_output_reduce_sum_ep(
+            input=out,
+            token_row_offsets=offsets,
+            weights=routing_weights,
+            scaling_factor=self.output_scale,
+            output=output,
+            extra_residual=residual,
+            packed_to_expert_row=inverse,
+        )
+
     def run_standard(
         self,
         x,
@@ -245,15 +415,89 @@ class IxInferW4A8Backend(MoEComputeBackend):
         output=None,
         residual=None,
         w13_gemm_mode=None,
+        quantized_input=None,
     ):
+        if quantized_input is not None:
+            if not (
+                self.supports_packed_int8_prefill or self.supports_packed_int8_decode
+            ):
+                raise ValueError(
+                    f"{self.__class__.__name__} ({self.selection.arch}/"
+                    f"{self.selection.layout}/v{self.pack_version}) does not "
+                    "support packed INT8 prefill or decode inputs"
+                )
+            if not (isinstance(quantized_input, tuple) and len(quantized_input) == 2):
+                raise ValueError(
+                    "quantized_input must be a (packet, packed_scale_offset) tuple"
+                )
+            source, packed_scale_offset = quantized_input
+            if (
+                not isinstance(source, torch.Tensor)
+                or source.dtype != torch.int8
+                or source.ndim != 2
+                or not source.is_contiguous()
+                or type(packed_scale_offset) is not int
+                or packed_scale_offset != self.hidden
+                or source.shape[1] < self.hidden + 4
+                or source.shape[1] % 16 != 0
+            ):
+                raise ValueError("Invalid packed INT8 prefill quantized_input")
+            if x.shape[0] != source.shape[0]:
+                raise ValueError("quantized_input row count must match x")
+            if output is None:
+                raise ValueError(
+                    "Packed INT8 quantized_input requires an explicit output tensor"
+                )
+            if (
+                output.ndim != 2
+                or output.shape != (source.shape[0], self.hidden)
+                or output.device != source.device
+                or output.dtype not in (torch.bfloat16, torch.float16)
+                or not output.is_contiguous()
+            ):
+                raise ValueError(
+                    "Packed INT8 quantized_input requires a contiguous [N, hidden] "
+                    "BF16/FP16 output"
+                )
+            output_dtype = output.dtype
+        else:
+            output_dtype = x.dtype if output is None else output.dtype
+
         if x.shape[0] == 0:
             return self.empty_standard_output(x, output, residual)
         ctx = get_forward_context()
         metadata = getattr(ctx, "dp_metadata", None)
         decode = _is_only_decode(ctx.attn_metadata)
-        if metadata is not None and not torch.cuda.is_current_stream_capturing():
+        is_capturing = (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        )
+        if metadata is not None and not is_capturing:
             decode = bool(metadata.all_ranks_decode_only)
         _ensure_cuda_graph_safe_dispatch(decode, ctx.attn_metadata)
+        use_ixmm_decode = (
+            decode
+            and self.supports_ixmm_decode
+            and expert_map is not None
+            and 0 < x.shape[0] <= 512
+            and output_dtype == torch.bfloat16
+        )
+        if decode and quantized_input is not None and not use_ixmm_decode:
+            raise ValueError(
+                "Packed INT8 routed rows require eager Prefill/Mixed or "
+                "supported EP IXMM Decode"
+            )
+        if use_ixmm_decode:
+            return self._run_ep_packed_ixmm_decode(
+                x,
+                weights,
+                topk_weights,
+                topk_ids,
+                expert_map,
+                workspace=workspace,
+                output=output,
+                residual=residual,
+                quantized_input=quantized_input,
+            )
         gemv = decode and self.pack_version == 2
         start, end = self.local_range(expert_map)
         result = ops.moe_compute_token_index_ep(
@@ -270,29 +514,39 @@ class IxInferW4A8Backend(MoEComputeBackend):
             rows = topk_ids.numel()
         elif host_counts.sum() == 0:
             return self.empty_standard_output(x, output, residual)
-        padding = self.config.w13_k - x.shape[-1]
-        padding_args = {"output_padding": padding} if padding else {}
-        q, scale = ops.moe_expand_input_dynamic_scaled_int8(
-            hidden_states=x,
-            dst_to_src=order,
-            dst_tokens=rows,
-            topk=topk_ids.shape[-1],
-            src_to_dst=inverse,
-            output_format=int(gemv),
-            check_valid=decode,
-            **padding_args,
-        )
+        use_v4_w13 = output_dtype == torch.bfloat16 and is_v4_weight(weights.w13_weight)
+        if quantized_input is None:
+            padding = self.config.w13_k - x.shape[-1]
+            padding_args = {"output_padding": padding} if padding else {}
+            q, scale = ops.moe_expand_input_dynamic_scaled_int8(
+                hidden_states=x,
+                dst_to_src=order,
+                dst_tokens=rows,
+                topk=topk_ids.shape[-1],
+                src_to_dst=inverse,
+                output_format=0 if use_v4_w13 else int(gemv),
+                check_valid=decode,
+                **padding_args,
+            )
+        else:
+            source, packed_scale_offset = quantized_input
+            q, scale = expand_packed_routed_rows(
+                source, packed_scale_offset, inverse, rows, topk_ids.shape[-1]
+            )
         selected_counts = counts if decode else host_counts
-        intermediate = self.gemm(
-            weights,
-            q,
-            scale,
-            "w13",
-            selected_counts,
-            x.dtype,
-            decode=decode,
-            dense=dense,
-        )
+        if use_v4_w13 and q.ndim == 2 and q.is_contiguous() and q.shape[0] == rows:
+            intermediate = eager_v4_fc1(weights, q, scale, counts, output_dtype)
+        else:
+            intermediate = self.gemm(
+                weights,
+                q,
+                scale,
+                "w13",
+                selected_counts,
+                output_dtype,
+                decode=decode,
+                dense=dense,
+            )
         del q, scale
         workspace.release("input", "input_scale")
         q, scale = self._activation_quant(intermediate, order, decode, workspace)
@@ -305,7 +559,7 @@ class IxInferW4A8Backend(MoEComputeBackend):
             scale,
             "w2",
             selected_counts,
-            x.dtype,
+            output_dtype,
             decode=decode,
             dense=dense,
             order=order,
@@ -339,33 +593,64 @@ class IxInferW4A8Backend(MoEComputeBackend):
             x, scale = ops.scaled_int8_quant(x)
         elif scale is None:
             raise ValueError("INT8 dispatched activations require scales")
-        q, scale, dense = ops.moe_group_gemv_reformat_input_fused_dense(
-            input=x,
-            input_scales=scale.reshape(-1).contiguous(),
-            expert_num_tokens=counts,
-            max_num_tokens_per_expert=capacity,
-        )
-        intermediate = self.gemm(
-            weights, q, scale, "w13", counts, output.dtype, decode=True, dense=dense
-        )
-        del q, scale
+        if output.dtype == torch.bfloat16 and is_v4_weight(weights.w13_weight):
+            starts = torch.arange(
+                0, x.shape[0], capacity, device=x.device, dtype=torch.int32
+            )
+            layout = torch.stack((starts, starts + counts), dim=1)
+            dense = ops.moe_make_padded_dense_tokens_per_experts(counts, capacity)
+            w_scale = get_v4_weight_scale(weights.w13_weight)
+            intermediate = torch.empty(
+                (x.shape[0], int(w_scale.shape[-1])),
+                device=x.device,
+                dtype=output.dtype,
+            )
+            v4_fc1(
+                x.contiguous(),
+                weights.w13_weight,
+                scale.reshape(-1).contiguous(),
+                w_scale,
+                layout,
+                intermediate,
+            )
+        else:
+            q, scale, dense = ops.moe_group_gemv_reformat_input_fused_dense(
+                input=x,
+                input_scales=scale.reshape(-1).contiguous(),
+                expert_num_tokens=counts,
+                max_num_tokens_per_expert=capacity,
+            )
+            intermediate = self.gemm(
+                weights,
+                q,
+                scale,
+                "w13",
+                counts,
+                output.dtype,
+                decode=True,
+                dense=dense,
+            )
+            del q, scale
         workspace.release("input", "input_scale")
-        if self.config.w2_k != self.intermediate:
-            # Grouped GEMV reorders INT8 columns during quantization. Pad the
-            # two BF16 halves before quantization to preserve that layout.
-            intermediate = torch.nn.functional.pad(
-                intermediate.view(-1, 2, self.intermediate),
-                (0, self.config.w2_k - self.intermediate),
-            ).flatten(1)
-        q, scale = ops.moe_group_gemv_swiglu_quant(
-            input=intermediate,
-            expert_num_tokens=counts,
-            max_num_tokens_per_expert=capacity,
-            # The grouped kernel uses -1 to disable clamping.
-            limit=-1.0 if self.limit is None else self.limit,
-        )
+        if self.config.activation in _SWIGLUOAI_ACTIVATIONS:
+            q, scale = self._activation_quant(intermediate, None, True, workspace)
+        else:
+            if self.config.w2_k != self.intermediate:
+                # Grouped GEMV reorders INT8 columns during quantization. Pad the
+                # two BF16 halves before quantization to preserve that layout.
+                intermediate = torch.nn.functional.pad(
+                    intermediate.view(-1, 2, self.intermediate),
+                    (0, self.config.w2_k - self.intermediate),
+                ).flatten(1)
+            q, scale = ops.moe_group_gemv_swiglu_quant(
+                input=intermediate,
+                expert_num_tokens=counts,
+                max_num_tokens_per_expert=capacity,
+                # The grouped kernel uses -1 to disable clamping.
+                limit=-1.0 if self.limit is None else self.limit,
+            )
         del intermediate
-        workspace.release("gemm1")
+        workspace.release("gemm1", _INTERLEAVED)
         output_rows = output.reshape(-1, output.shape[-1])
         needs_crop = self.config.w2_n != self.hidden
         gemm_output = (
@@ -385,6 +670,39 @@ class IxInferW4A8Backend(MoEComputeBackend):
         if needs_crop:
             output_rows.copy_(gemm_output[:, : self.hidden])
         return output
+
+    def ixmm_nn_support_error(self, weights: MoEWeights) -> str | None:
+        if self.selection.layout != "NN" or self.pack_version != 2:
+            return (
+                f"{self.name} ({self.weight_spec.format_id}) does not use "
+                "IXMM-compatible NN weights"
+            )
+        return _w4a8_nn_grouped_support_error(self, weights)
+
+    def prepare_ixmm_nn_weights(self, weights: MoEWeights) -> MoEWeights:
+        return _prepare_ixmm_nn_weights(self, weights)
+
+    def run_ixmm_fc1_act_quant(
+        self,
+        x: torch.Tensor,
+        scale_x: torch.Tensor,
+        weights: MoEWeights,
+        group_layout: torch.Tensor,
+        *,
+        fc1_out: torch.Tensor,
+        act_out: torch.Tensor,
+        act_scale_out: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return _run_ixmm_fc1_act_quant(
+            self,
+            x,
+            scale_x,
+            weights,
+            group_layout,
+            fc1_out=fc1_out,
+            act_out=act_out,
+            act_scale_out=act_scale_out,
+        )
 
 
 @register_moe_backend

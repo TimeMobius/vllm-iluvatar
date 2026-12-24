@@ -322,11 +322,13 @@ def test_decode_tile_mode_is_opt_in_and_shape_matched(monkeypatch):
     from vllm_iluvatar import envs
     from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_fp4fp8 import (
         IxMMFP4FP8Backend,
+        IxMMMXFP4FP8Backend,
     )
 
     mode = IxMMFP4FP8Backend._decode_mode
     monkeypatch.setattr(envs, "VLLM_ILU_V41_DECODE_MOE_MODE1", True)
     assert mode(768, 5120, 6) == 1
+    assert IxMMMXFP4FP8Backend._decode_mode(768, 5120, 6) is None
     # Every part of the shape the tiling was measured on has to hold.
     assert mode(769, 5120, 6) is None
     assert mode(768, 4096, 6) is None
@@ -687,9 +689,9 @@ def test_activation_at_binding(monkeypatch, activation, batched, backend_name):
         num_dispatchers=lambda: 1,
     )
     monkeypatch.setattr(FusedMoEExpertsModular, "__init__", lambda self, *args: None)
-    unsupported = activation.startswith("swigluoai") or (
-        activation == "swiglustep" and backend_name == "ixinfer_w4a8"
-    )
+    unsupported = (
+        activation.startswith("swigluoai") and backend_name == "ixmm_fp4fp8"
+    ) or (activation == "swiglustep" and backend_name == "ixinfer_w4a8")
     if batched and unsupported:
         with pytest.raises(
             NotImplementedError, match=f"batched experts do not support {activation}"

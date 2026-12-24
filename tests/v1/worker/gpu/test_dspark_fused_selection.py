@@ -1,13 +1,93 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU control-flow checks; native arithmetic/TP are tested separately."""
+"""Check DSpark draft selection and compare GPU samples to the vLLM reference."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 from conftest import requires_corex30
 
 from vllm_iluvatar.v1.worker.gpu.spec_decode.dspark import speculator as impl
+
+
+@requires_corex30
+@pytest.mark.parametrize("use_fp64", [False, True])
+def test_probabilistic_drafts_match_vllm_per_token_noise(monkeypatch, use_fp64):
+    from vllm.distributed import parallel_state
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
+    monkeypatch.setenv("VLLM_ILU_DSPARK_FUSED_MARKOV", "1")
+    single_rank = SimpleNamespace(world_size=1, rank_in_group=0)
+    monkeypatch.setattr(parallel_state, "_TP", single_rank)
+    monkeypatch.setattr(parallel_state, "_PP", single_rank)
+    n, steps, vocab = 16, 5, 1024
+    rows = torch.arange(n, device="cuda", dtype=torch.int32)
+    flat = torch.arange(n * steps, device="cuda")
+    hidden = torch.zeros((n * steps, vocab), device="cuda", dtype=torch.bfloat16)
+    bias = torch.zeros_like(hidden[:n])
+    embedding = torch.nn.Embedding(vocab, 256, device="cuda", dtype=torch.bfloat16)
+    model = SimpleNamespace(
+        model=SimpleNamespace(markov_head=SimpleNamespace(markov_w1=embedding)),
+        compute_draft_logits_local=lambda h: h,
+        compute_draft_logits=lambda h: h,
+        get_draft_vocab_shard=lambda: (0, 0),
+        markov_embed=embedding,
+        markov_bias_local=lambda ids: bias,
+        markov_bias=lambda ids: bias,
+        map_draft_to_target=lambda ids: ids,
+    )
+
+    def make_state():
+        state = SimpleNamespace(
+            model=model,
+            _draft_topk=None,
+            _d2t_scatter_index=None,
+            _step_cols=torch.arange(steps, device="cuda", dtype=torch.int32),
+            _maybe_predict_acceptance=lambda *args: None,
+            max_num_reqs=n,
+            num_speculative_steps=steps,
+            sample_indices=flat,
+            sample_idx_mapping=rows.repeat_interleave(steps),
+            sample_pos=flat + 400,
+            input_buffers=SimpleNamespace(input_ids=rows),
+            _anchor_idx=rows.long(),
+            draft_logits=torch.full_like(hidden.view(n, steps, vocab), torch.nan),
+            draft_tokens=flat.view(n, steps).clone(),
+            temperature=(rows % 3).float() * 0.5,
+            seeds=rows.long() + 42,
+            use_confidence_head=False,
+            draft_watermarker=None,
+            use_local_argmax_reduction=False,
+            use_fp64_gumbel=use_fp64,
+            vocab_size=vocab,
+        )
+        state._sample_logits = DSparkSpeculator._sample_logits.__get__(state)
+        return state
+
+    expected, actual = make_state(), make_state()
+    reference = getattr(
+        DSparkSpeculator,
+        "_ilu_community_sample_sequential",
+        DSparkSpeculator._sample_sequential,
+    )
+    assert reference is not impl.sample_sequential
+    reference(expected, n, hidden)
+    impl.sample_sequential(actual, n, hidden)
+    assert torch.equal(actual.draft_tokens, expected.draft_tokens)
+    assert torch.equal(actual.draft_logits, expected.draft_logits)
+
+
+def test_acceptance_estimator_observes_every_draft_step():
+    original = Mock()
+    state = SimpleNamespace(
+        _draft_topk=None,
+        use_acceptance_estimator=True,
+        _ilu_community_sample_sequential=original,
+    )
+    hidden = torch.empty(1)
+    impl.sample_sequential(state, 1, hidden)
+    original.assert_called_once_with(1, hidden)
 
 
 @pytest.mark.parametrize("arch", ["ivcore30", "ivcore11"])
@@ -140,7 +220,6 @@ def test_sequential_selection_and_fallbacks(
 
 def test_non_v41_small_batch_keeps_local_argmax(monkeypatch):
     monkeypatch.setattr(impl, "cuda_arch", "ivcore30")
-    monkeypatch.setattr(impl, "_can_use_fused_markov", lambda self: False)
     calls = []
 
     def fused(base, bias, start, padding):
@@ -201,3 +280,120 @@ def test_add_bias_argmax_on_strided_logits(monkeypatch, rows, dtype):
     actual = impl.add_bias_vocab_parallel_argmax(base, bias, 32768, 1)
     expected = (base + bias)[:, :-1].argmax(-1) + 32768
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("requests", (1, 4))
+def test_bounded_greedy_uses_full_tp1_vocabulary_at_low_concurrency(
+    monkeypatch, requests
+):
+    monkeypatch.setattr(impl, "cuda_arch", "ivcore30")
+    vocab, steps = 64, 5
+    generator = torch.Generator().manual_seed(27)
+    logits = torch.randn(requests, steps, vocab, generator=generator).bfloat16()
+    bias = torch.randn(vocab, vocab, generator=generator).bfloat16()
+    anchors = torch.arange(requests)
+    expected = []
+    previous = anchors
+    for index in range(steps):
+        previous = (logits[:, index] + bias[previous]).argmax(-1)
+        expected.append(previous)
+    expected = torch.stack(expected, dim=1)
+
+    def bounded(scores, ids):
+        torch.testing.assert_close(scores, logits)
+        assert torch.equal(ids, anchors)
+        return expected
+
+    model = SimpleNamespace(
+        prefer_full_gather_for_small_batches=True,
+        _greedy_markov_weight=True,
+        can_use_greedy_bounds=lambda scores: scores.is_contiguous(),
+        compute_draft_logits_local=lambda _: logits.flatten(0, 1),
+        get_draft_vocab_shard=lambda: (0, 0),
+        markov_bias_local=lambda _: pytest.fail("unexpected full projection"),
+        bounded_greedy_ids=bounded,
+    )
+    owner = SimpleNamespace(
+        model=model,
+        _draft_topk=None,
+        _d2t_scatter_index=None,
+        use_local_argmax_reduction=True,
+        use_confidence_head=False,
+        draft_logits=None,
+        draft_tokens=torch.full_like(expected, -1),
+        input_buffers=SimpleNamespace(input_ids=anchors),
+        sample_indices=torch.arange(requests * steps),
+        _anchor_idx=anchors,
+        num_speculative_steps=steps,
+        vocab_size=vocab,
+    )
+    impl.sample_sequential(owner, requests, logits.flatten(0, 1))
+    assert torch.equal(owner.draft_tokens, expected)
+
+
+def test_replicated_draft_replays_backbone_then_samples(monkeypatch):
+    from vllm.config import CUDAGraphMode
+
+    monkeypatch.setenv("VLLM_ILU_DSPARK_BACKBONE_CG", "1")
+    monkeypatch.setattr(impl, "get_pp_group", lambda: SimpleNamespace(world_size=1))
+
+    from vllm_iluvatar.v1.worker.gpu.spec_decode.dflash import speculator as flash
+
+    class DSparkSpeculator:
+        _ilu_try_init_eager_graph = impl.try_init_backbone_graph
+
+    owner = DSparkSpeculator()
+    owner.speculative_config = SimpleNamespace(enforce_eager=True)
+    owner.draft_model_config = SimpleNamespace(get_hidden_size=lambda: 4)
+    owner.max_num_tokens, owner.num_query_per_req = 12, 6
+    owner.device, owner.dtype = "cpu", torch.bfloat16
+    events = []
+    manager = SimpleNamespace(
+        cudagraph_mode=CUDAGraphMode.FULL,
+        capture=lambda: events.append(("capture", owner._ilu_capturing_backbone_cg)),
+        run_fullgraph=lambda desc: events.append(("replay", desc.num_tokens)),
+    )
+
+    def init(obj, mode):
+        assert mode == CUDAGraphMode.FULL
+        obj.query_cudagraph_manager = manager
+
+    owner._sample_sequential = lambda n, h: events.append(("sample", n, h.shape))
+    flash.make_init_cudagraph_manager(init)(owner, CUDAGraphMode.FULL)
+    manager.capture()
+    assert not owner._ilu_capturing_backbone_cg
+    owner._ilu_community_propose = lambda *args: manager.run_fullgraph(
+        SimpleNamespace(num_tokens=12)
+    )
+    for live in (2, 1):
+        impl.propose(owner, SimpleNamespace(num_reqs=live), None, None, None, None)
+    assert events == [
+        ("capture", True),
+        ("replay", 12),
+        ("sample", 2, (12, 4)),
+        ("replay", 12),
+        ("sample", 1, (12, 4)),
+    ]
+
+
+def test_backbone_graph_respects_upstream_eager_fallback(monkeypatch):
+    from vllm.config import CUDAGraphMode
+
+    from vllm_iluvatar.v1.worker.gpu.spec_decode.dflash import speculator as flash
+
+    monkeypatch.setenv("VLLM_ILU_DSPARK_BACKBONE_CG", "1")
+    monkeypatch.setattr(impl, "get_pp_group", lambda: SimpleNamespace(world_size=1))
+
+    class Draft:
+        _ilu_try_init_eager_graph = impl.try_init_backbone_graph
+
+    owner = Draft()
+    owner.speculative_config = SimpleNamespace(enforce_eager=True)
+    manager = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
+    init = Mock(
+        side_effect=lambda obj, mode: setattr(obj, "query_cudagraph_manager", manager)
+    )
+    flash.make_init_cudagraph_manager(init)(owner, CUDAGraphMode.FULL)
+    init.assert_called_once_with(owner, CUDAGraphMode.FULL)
+    assert not hasattr(owner, "_ilu_head_hidden_buf")
+    assert not hasattr(manager, "run_fullgraph")

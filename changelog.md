@@ -37,10 +37,48 @@
 
 ### Removed
 
+- 移除 `OptNixlConnector`（`vllm_iluvatar/distributed/kv_transfer/kv_connector/v1/opt_nixl/`）及其专属环境变量 `VLLM_ILU_NIXL_SCHEDULER_ADDR`、`VLLM_ILU_NIXL_FORCE_PER_RANK_SEND` 与 `VLLM_ILU_NIXL_UCX_PROVIDER`；PD 场景请改用 `IluNixlPushConnector` / `IluNixlPullConnector` / `IluNixlConnector`。
+- 移除已弃用且不再参与推理的环境变量 `VLLM_ILU_MIX_QUANTIZATION_TYPE`
+  （含旧名 `VLLM_MIX_QUANTIZATION_TYPE`）、`VLLM_ILU_DS4_MQA_QUANT_TYPE`、
+  `VLLM_ILU_NIXL_HOST_DTYPE`、`VLLM_ILU_NIXL_WRITE_USE_HOST_BUFFER` 和
+  `VLLM_ILU_NIXL_DS32_QUANT_AFTER_TRANSFER`。请从启动脚本和部署配置中删除这些变量，
+  无需替代配置。继续设置会触发未知环境变量告警，开启严格环境校验时会导致启动失败。
 - 移除 `third_party/ixformer`、`third_party/vllm` 两个 submodule、`.gitmodules` 及仅用于驱动 submodule 构建的 `scripts/build_third_party.sh`;ixformer / vllm 的锁定 commit 改由根目录 `Dockerfile` 的构建参数(`IXFORMER_COMMIT` / `VLLM_COMMIT`)管理。
 
 ### Changed
 
+- DSV4.1 的非均匀 PP CPU Offloading 优化改为显式开启。使用该优化时需设置 `VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED=1`，并配置 PP > 1 和 `OffloadingConnector`（可作为 `MultiConnector` 子项）。未设置或设为 `0` 时沿用上游容量规划，不影响 Indexer scale 显存预留。
+
+- 插件环境变量统一到 typed reader（`is_set` 与 reader 对齐）。
+- **(迁移)** `apply()` 之后 `vllm_iluvatar.envs.X` 走社区 `vllm.envs`；服务
+  `enable_envs_cache()` 后 **`envs.X` 冻结**（再改 OS env 不生效）。`is_set(name)`
+  仍是 live「OS 上有没有非空」，与值缓存无关；冻结后再改 env 可能导致
+  `is_set` 与 `envs.X` 不一致，服务起来后不要改这些变量。
+- `_bool/_int/_float/_str_reader` 支持 opt-in ``default=None``：未设置或空白时返回
+  `None`（三态/可选）。默认值不变；值解析见下条。
+- **(迁移)** 空/空白 = 未设置（回默认），不再当 False。旧写法 `export VLLM_ILU_X=`
+  对默认开启的开关无效，请改成 `=0` / `=false` / `=off`。布尔接受
+  `1/true/yes/on/y` 与 `0/false/no/off/n`；以前 call site 只认字面 `1` 的脚本
+  （如 `TOP_P_BF16_SORT=true`）现在会按字面生效。`VLLM_ILU_V41_DISABLE_ENGRAM`
+  从「非 `0` 即禁用」改为布尔解析：`=false`/`=off` 不再禁用 Engram。
+- **(迁移)** NIXL 去掉内置 lab 默认地址。PD 必须显式设置
+  `VLLM_ILU_NIXL_PROXY_ADDR`（或 `IXLLM_ADDR_PD`）；建议同时设
+  `VLLM_ILU_NIXL_SERVER_ADDR`。`opt_nixl` 启动时缺 PROXY 直接 `ValueError`，
+  缺 SERVER 在 scheduler 打一次 warning（不再拖到首个请求才失败）。
+- `VLLM_ILU_V41_REMOTE_REPLAY_ALIGN2` 默认开启；`opt_nixl` 与 push/pull 共用
+  `is_dsv41_config` + 同一套 gate：显式 `0` 可关掉。P/D 两侧需同时升级或同时设置。
+- Mooncake / live indexer 共用 `indexer_kv_dtype_for_config()`：按
+  `architectures`∈`GLM5NEXT_ARCHS` 选 GLM5Next 解析器，否则走
+  `indexer_kv_dtype()`（默认 `fp8`）。`VLLM_ILU_INDEXER_KV_DTYPE` 主要是
+  GLM5Next 开关；显式设置时 V4.1/DS4 路径也会认。升级后 namespace 可能变化，
+  旧 cache 会 miss。
+- **(迁移)** `VLLM_ILU_CUDA_MEM_FRACTION=0` 恢复为非法（须 `(0, 1]`）；未设置仍为不限。
+- **(迁移)** `VLLM_ILU_V41_PREFILL_FUSED_Q` 不再代表有效 fused-Q 开关（默认 False）；
+  请读 `VLLM_ILU_V41_FUSED_Q_QUANT`（默认 ON，仍 OR 旧 PREFILL 名）。
+- **(迁移)** 旧名 `ILU_GLM5_PROFILE` 不再读取；请改用 `VLLM_ILU_GLM5_PROFILE`。
+- 注册 Mooncake/KV-event 变量：`VLLM_ILU_MOONCAKE_AUTO_KV_EVENTS`、
+  `..._ENDPOINT`、`..._TOPIC`、`VLLM_ILU_KV_POOL_METRICS_URL`、
+  `VLLM_ILU_KV_OFFLOAD_SHARED`。
 - 量化模块按职责重新组织:`configs/`(checkpoint 配置)、`backends/`(执行
   实现)、`ilu_runtime/`(runtime 配置驱动的加载期量化)、`conversions/`(格式转换)、`common/`。顶层
   `ilu_*.py` 不再逐个自动发现,改由 `_registration.py` 按依赖顺序显式导入。

@@ -52,7 +52,8 @@ def test_mhc_norm_quant_and_graph(rows):
 
 
 @pytest.mark.parametrize(
-    "converted,override", [(True, None), (False, None), (True, "deepep_low_latency")]
+    "converted,override",
+    [(True, None), (False, None), (True, "deepep_low_latency")],
 )
 def test_moe_selects_runner_from_quant_method(converted, override, monkeypatch):
     from types import SimpleNamespace
@@ -79,7 +80,8 @@ def test_moe_selects_runner_from_quant_method(converted, override, monkeypatch):
     shared.act_fn = SimpleNamespace(enable_fuse_quant=lambda: enabled.append(True))
     monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(
-        mod, "GateLinear", lambda **kwargs: torch.nn.Linear(256, 8, bias=False)
+        "vllm_iluvatar.models.deepseek_v41.common.moe.GateLinear",
+        lambda **kwargs: torch.nn.Linear(256, 8, bias=False),
     )
     monkeypatch.setattr(mod, "FusedMoEFactory", lambda **kwargs: runner)
     monkeypatch.setattr(mod, "IluDeepseekV4Fp8MLP", lambda **kwargs: shared)

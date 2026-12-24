@@ -931,6 +931,46 @@ INT8 分支保留源 FP8 参数及 TP/fused loader，加载后转换为 per-chan
 显式 FP8 执行与 INT8 target 冲突时拒绝。旧 compressed-tensors checkpoint
 继续使用其已有入口。所有权重转换发生在加载阶段，不进入 forward/Graph replay。
 
+## MXFP4 / block-FP8 / MXFP8 专家权重的在线 W4A8 量化
+
+本节适用于 ivcore11（BI150）与 ivcore30（TG-V300）：当 MXFP4、block-FP8 或
+MXFP8 checkpoint 在线转换为 W4A8 专家计算格式时，可通过 `ilu_compute.moe.quant_method`
+选择逐通道量化方法。
+此处使用 `ilu_compute`，与本文前面仅支持 ivcore30 的 `ilu_quant` 配置入口不同：
+
+| 方法 | 加载时的行为 |
+| --- | --- |
+| `legacy`（默认） | 先量化到 INT8，再取整到 INT4 |
+| `humming` | 使用带符号的通道峰值确定 scale，直接量化到 INT4 |
+| `mse` | 搜索最小重构平方误差的 scale，再量化到 INT4 |
+| `mse_rescaled` | 将 MSE 搜索出的 scale 乘以固定系数 `1.0047`，再重新取整到 INT4 |
+
+例如：
+
+```bash
+# ivcore30: 原始 block-FP8 / MXFP8 专家权重在线 MSE 量化为 ixmm_w4a8_nn
+--additional-config '{"ilu_compute":{"schema_version":1,"moe":{"mode":"ixmm_w4a8_nn","quant_method":"mse"}}}'
+
+# ivcore11: 原始 MXFP4 专家权重在线 MSE + rescale 量化为 ixinfer_w4a8_nn_v2
+--additional-config '{"ilu_compute":{"schema_version":1,"moe":{"mode":"ixinfer_w4a8_nn_v2","quant_method":"mse_rescaled"}}}'
+```
+
+同一个方法用于 FC1 的 gate/up 和 FC2 的 down 权重。转换只在权重加载时执行，不进入 forward / Graph replay。
+支持矩阵按 `(源格式, 目标计算格式)` 校验：
+
+- `MXFP4` 转 `ixinfer_w4a8_nn_v2`、`ixinfer_w4a8_tn_v2` 或 `ixmm_w4a8_nn` 支持 `legacy`、`humming`、`mse`、`mse_rescaled`（`mse_rescaled` 同时影响量化码和保存的 scale，并非仅放大输出）；
+- `block-FP8` 与 `MXFP8` 转 `ixmm_w4a8_nn`、`ixinfer_w4a8_nn_v2`、`ixinfer_w4a8_tn_v2`、`ixinfer_w4a8_nn_v1` 支持 `legacy`、`humming`、`mse`（不开放专用于 MXFP4 的 `mse_rescaled`）。
+
+非 `legacy` 方法要求对应 ixformer 算子（`mxfp4_to_w4a8` 或 `fp8_block_to_w4a8`）支持 `quant_method` 参数及对应目标格式；
+Loader 在分配权重前检查接口，不支持时明确报错。不支持的源格式或目标格式（如原生 block-FP8 `VLLM_ILU_FP8_MOE_NATIVE`、
+FP4FP8、per-tensor FP8、NVFP4 或原生 BF16/FP16）会在分发或计算绑定阶段明确拒绝非 `legacy` 方法，
+不会静默退回默认量化。checkpoint 明确排除的层仍保留原有处理方式。
+
+TP 切片发生在量化转换之前。`w1`/`w3`（gate/up）沿 N 切分，各 rank 保有完整 K；
+`w2`（down）沿 K 切分，以上三种非 `legacy` 方法只在本 rank 的局部 K 分片上
+统计逐通道 scale。因此 TP>1 时 down 权重的 scale 和量化码可能与 TP1 或离线
+full-K 量化不同。所有专家层仍共用同一设备上的上传槽，每次转换后同步再复用。
+
 ## ivcore11 原生 BF16/FP16 checkpoint 的执行选择
 
 原生 checkpoint 的默认分发由 `additional_config.ilu_compute` 控制。每项可独立设置。
@@ -939,12 +979,18 @@ INT8 分支保留源 FP8 参数及 TP/fused loader，加载后转换为 per-chan
 | --- | --- | --- |
 | `linear.native_backend` | `w8a8_int8` | `w8a8_int8`、`original` |
 | `moe.mode` | `ixinfer_w4a8_nn_v2` | `ixinfer_w4a8_nn_v2`、`ixinfer_w4a8_tn_v2`、`original` |
-| `ple.backend` | `int8` | `int8`、`original` |
+| `ple.backend` | `int8` | `int8`、`int8_cpu`、`original` |
 
 `ple.backend` 适用于带 PLE n-gram 表的原生 Qwen4Exp 模型。INT8 路径在加载时按
 TP 行范围分块量化，生成逐行 FP32 scale，推理时反量化查到的行。已量化 checkpoint
 沿用 checkpoint 指定的表格式。各项的 `original` 使用 `--dtype` 选定的 BF16 或
 FP16。省略任意配置项时，该项独立使用默认值。
+
+将 INT8 表和逐行 scale 放在锁页主机内存，由 GPU 读取本批命中的行：
+
+```bash
+--additional-config '{"ilu_compute":{"ple":{"backend":"int8_cpu"}}}'
+```
 
 仅保留 PLE 表的原始精度：
 

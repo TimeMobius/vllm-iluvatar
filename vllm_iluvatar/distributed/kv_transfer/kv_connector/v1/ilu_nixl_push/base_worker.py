@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import queue
+import time
 from collections import defaultdict
+from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
 
@@ -21,12 +23,18 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
 
+from vllm_iluvatar.models.glm5next.state_layout import (
+    is_glm5next_config,
+    registered_layout,
+)
+
 from ..ilu_nixl_common.dsv41 import (
     effective_pp_producers,
     is_predictably_skipped_dsv41_stage,
     validate_dsv41_peer_handshake,
     wire_dsv41_layout,
 )
+from ..ilu_nixl_common.handshake_validation import validate_remote_num_blocks
 from ..ilu_nixl_common.memory_registration import MemoryRegistrationPlanner
 from ..ilu_nixl_common.semantic_pairing import (
     build_mamba_hma_transfer_routes,
@@ -48,11 +56,13 @@ from ..ilu_nixl_common.virtual_packed_reg import (
     layer_to_groups,
     metadata_uses_virtual_packed_regions,
 )
+from .chunk_tracker import canonical_base_req_id
 from .metadata import (
     HmaTransferRoute,
     IluNixlPushAgentMetadata,
     IluNixlPushTransferRegion,
     RegionPairing,
+    resolve_push_registration_timeout,
 )
 from .xfer_plan import CompiledXferPlan, compile_xfer_plan, nixl_block_size_ratio
 
@@ -71,6 +81,14 @@ class IluNixlPushWorkerMixin:
         return pp_layer_range(pp_split, pp_rank, layer_region_ids)
 
     def _mtp_enabled(self) -> bool:
+        speculative_config = getattr(
+            getattr(self, "vllm_config", None), "speculative_config", None
+        )
+        if (
+            speculative_config is not None
+            and getattr(speculative_config, "method", None) == "dspark"
+        ):
+            return False
         kv_cache_config = getattr(self, "kv_cache_config", None)
         for group in getattr(kv_cache_config, "kv_cache_groups", ()):
             layer_names = getattr(group, "layer_names", ())
@@ -81,12 +99,10 @@ class IluNixlPushWorkerMixin:
                 for layer_name in layer_names
             ):
                 return True
-        speculative_config = getattr(
-            getattr(self, "vllm_config", None), "speculative_config", None
+        return (
+            speculative_config is not None
+            and getattr(speculative_config, "method", None) == "mtp"
         )
-        return speculative_config is not None and getattr(
-            speculative_config, "method", None
-        ) in ("mtp", "dspark")
 
     @classmethod
     def _target_pp_ranks(
@@ -234,12 +250,24 @@ class IluNixlPushWorkerMixin:
             cache_kinds: set[str] = set()
             identities: set[str] = set()
             identity_groups: dict[str, list[int]] = defaultdict(list)
+            state_layouts = {}
             for layer_name in shared_by:
                 with suppress(AssertionError, ValueError):
                     layer_indices.append(extract_layer_index(layer_name))
                 cache_kinds.add(cache_kind_from_layer_name(layer_name))
                 ident = transfer_identity(layer_name)
                 identities.add(ident)
+                if is_glm5next_config(getattr(self, "vllm_config", None)):
+                    layout = registered_layout(
+                        self.vllm_config,
+                        layer_name,
+                        layer_specs.get(layer_name),
+                        kv_caches.get(layer_name),
+                        self.world_size,
+                        self._conv_decomp,
+                    )
+                    if layout is not None:
+                        state_layouts[ident] = layout
                 for group_idx in layer_groups.get(layer_name, []):
                     if group_idx not in identity_groups[ident]:
                         identity_groups[ident].append(group_idx)
@@ -311,6 +339,18 @@ class IluNixlPushWorkerMixin:
                 and region_id < len(self.block_stride_per_layer)
                 else block_len
             )
+            for name in shared_by:
+                layout = state_layouts.get(transfer_identity(name))
+                if layout is not None:
+                    # The native descriptor advances in physical pages while
+                    # kernel views advance one scheduler block at a time.
+                    page_stride = block_stride * physical_per_logical
+                    if page_stride != layer_specs[name].page_size_bytes:
+                        raise ValueError(
+                            f"{name}: Push descriptor stride differs from state view"
+                        )
+                    if layout.kind == "k_gate_mod_ring" and block_len != block_stride:
+                        raise ValueError(f"{name}: ring spans noncontiguous Push pages")
             transfer_regions.append(
                 IluNixlPushTransferRegion(
                     region_id=region_id,
@@ -320,6 +360,7 @@ class IluNixlPushWorkerMixin:
                     group_ids=sorted(set(region_to_groups.get(region_id, []))),
                     cache_kinds=sorted(cache_kinds),
                     identities=sorted(identities),
+                    state_layouts=state_layouts or None,
                     physical_backing_id=region_id,
                     byte_offset=0,
                     block_stride=block_stride,
@@ -376,14 +417,17 @@ class IluNixlPushWorkerMixin:
         selected_local_region_ids: list[int],
         selected_remote_region_ids: list[int],
         remote_tp_size: int,
+        remote_kv_replicated: bool | None = None,
     ) -> None:
         assert self.transfer_topo is not None
         tp_ratio = self.transfer_topo.tp_ratio(remote_tp_size)
         block_size_ratio = self.transfer_topo.block_size_ratio(
             nixl_agent_meta.block_size
         )
-        model_replicated = self.use_mla or self.transfer_topo.is_kv_replicated(
-            nixl_agent_meta.engine_id
+        model_replicated = self.use_mla or (
+            self.transfer_topo.is_kv_replicated(nixl_agent_meta.engine_id)
+            if remote_kv_replicated is None
+            else remote_kv_replicated
         )
         replicated_region_ids = {
             region_id
@@ -399,9 +443,6 @@ class IluNixlPushWorkerMixin:
             block_size_ratio=block_size_ratio,
             replicated_region_ids=replicated_region_ids,
             model_replicated=model_replicated,
-        )
-        assert self.dst_num_blocks[nixl_agent_meta.engine_id] == (
-            nixl_agent_meta.num_blocks
         )
 
     def _validate_pp_hma_region_lengths(
@@ -424,9 +465,6 @@ class IluNixlPushWorkerMixin:
                 block_size_ratio=1,
                 routes=routes,
                 pairings=pairings,
-            )
-            assert self.dst_num_blocks[nixl_agent_meta.engine_id] == (
-                nixl_agent_meta.num_blocks
             )
             return
 
@@ -458,9 +496,6 @@ class IluNixlPushWorkerMixin:
             remote_transfer_regions=getattr(nixl_agent_meta, "transfer_regions", None),
             routes=routes,
             pairings=pairings,
-        )
-        assert self.dst_num_blocks[nixl_agent_meta.engine_id] == (
-            nixl_agent_meta.num_blocks
         )
 
     def _select_pp_regions_and_pairings(
@@ -500,6 +535,7 @@ class IluNixlPushWorkerMixin:
             local_kv_layer_end=local_kv_layer_end,
             remote_kv_layer_end=getattr(nixl_agent_meta, "kv_layer_end", None),
             allow_empty_skipped_overlap=allow_empty,
+            require_glm_state=is_glm5next_config(getattr(self, "vllm_config", None)),
         )
 
     def _remote_transfer_regions(
@@ -555,6 +591,15 @@ class IluNixlPushWorkerMixin:
         if not selected_remote_region_ids:
             return np.empty((0, 3), dtype=np.uint64)
         assert self.transfer_topo is not None and self._conv_decomp is not None
+        local_conv_bytes = self._mamba_ssm_size[0]
+        remote_conv_bytes = nixl_agent_meta.ssm_sizes[0]
+        if local_conv_bytes * self.world_size != remote_conv_bytes * remote_tp_size:
+            raise ValueError(
+                f"Incompatible Push conv state: local {local_conv_bytes} bytes "
+                f"per TP rank at TP={self.world_size}, remote {remote_conv_bytes} "
+                f"bytes per TP rank at TP={remote_tp_size}. Both endpoints must "
+                "use the same conv history per channel and state dtype."
+            )
         tp_ratio = self.transfer_topo.tp_ratio(remote_tp_size)
         local_offset = self.tp_rank % max(tp_ratio, 1)
         conv_offsets = self._conv_decomp.remote_conv_offsets(local_offset, tp_ratio)
@@ -823,6 +868,120 @@ class IluNixlPushWorkerMixin:
         self._compiled_xfer_plans.setdefault(engine_id, {})[remote_key] = compiled
         return compiled
 
+    def _plan_mamba_peer_regions(
+        self,
+        nixl_agent_meta: IluNixlPushAgentMetadata,
+        remote_pp_rank: int,
+        remote_tp_size: int,
+    ) -> tuple[list[HmaTransferRoute], list[int], list[int], list[int]]:
+        """Select and validate this peer's logical routes before installing native handles."""
+        local_start, local_end = self._pp_layer_range(
+            self.pp_split, self.pp_rank, self.layer_region_ids
+        )
+        remote_start, remote_end = self._pp_layer_range(
+            nixl_agent_meta.pp_split,
+            remote_pp_rank,
+            nixl_agent_meta.layer_region_ids,
+        )
+        overlap_start = max(local_start, remote_start)
+        overlap_end = min(local_end, remote_end)
+        if overlap_start >= overlap_end:
+            raise RuntimeError(
+                "Heterogeneous PP handshake selected a remote PP stage "
+                "with no overlapping layers: "
+                f"local=[{local_start}, {local_end}), "
+                f"remote=[{remote_start}, {remote_end})."
+            )
+        raw_selected_local = region_ids_for_layer_range(
+            self.layer_region_ids, overlap_start, overlap_end
+        )
+        raw_selected_remote = region_ids_for_layer_range(
+            nixl_agent_meta.layer_region_ids, overlap_start, overlap_end
+        )
+        extra_overlap = False
+        if (
+            IluNixlPushWorkerMixin._mtp_enabled(self)
+            and self.pp_rank == len(self.pp_split.split(",")) - 1
+            and remote_pp_rank == len(nixl_agent_meta.pp_split.split(",")) - 1
+        ):
+            local_total = sum(int(x) for x in self.pp_split.split(","))
+            remote_total = sum(int(x) for x in nixl_agent_meta.pp_split.split(","))
+            local_extra = region_ids_for_mtp_layers(self.layer_region_ids, local_total)
+            remote_extra = region_ids_for_mtp_layers(
+                nixl_agent_meta.layer_region_ids, remote_total
+            )
+            if local_extra and remote_extra:
+                extra_overlap = True
+                raw_selected_local.extend(
+                    r for r in local_extra if r not in raw_selected_local
+                )
+                raw_selected_remote.extend(
+                    r for r in remote_extra if r not in raw_selected_remote
+                )
+        assert nixl_agent_meta.transfer_regions is not None
+        require_glm_state = is_glm5next_config(getattr(self, "vllm_config", None))
+        num_groups = len(self.region_ids_by_group)
+        plan = build_mamba_hma_transfer_routes(
+            raw_selected_local,
+            raw_selected_remote,
+            self.transfer_regions,
+            nixl_agent_meta.transfer_regions,
+            require_glm_state=require_glm_state,
+            num_local_groups=num_groups,
+            group_spec_types=getattr(self, "_group_spec_types", None),
+            ssm_region_indices=getattr(self, "_ssm_region_indices", None),
+            num_local_regions=getattr(self, "num_regions", len(self.transfer_regions)),
+            overlap_start=overlap_start
+            if require_glm_state or not extra_overlap
+            else None,
+            overlap_end=overlap_end if require_glm_state or not extra_overlap else None,
+        )
+        if require_glm_state:
+            by_id = regions_by_id(nixl_agent_meta.transfer_regions)
+            _, _, _, remote_ssm_regions = plan
+            for region_id in remote_ssm_regions:
+                for layout in (by_id[region_id].state_layouts or {}).values():
+                    if layout.kind == "qkv_ds_recurrent":
+                        segments = layout.kda_segments(remote_tp_size)
+                        if tuple(nixl_agent_meta.ssm_sizes) != segments[-1]:
+                            raise ValueError(
+                                "Remote KDA descriptor offsets differ from state layout"
+                            )
+        return plan
+
+    def _preflight_glm_peer_regions(self, metadata, pp_rank, tp_size):
+        """Validate logical owners and descriptor geometry without installing a peer."""
+        if self._is_hma_required and self._has_mamba:
+            routes, _, remote_ids, _ = self._plan_mamba_peer_regions(
+                metadata, pp_rank, tp_size
+            )
+            self._validate_pp_hma_region_lengths(
+                metadata, [], [], remote_ids, remote_tp_size=tp_size, routes=routes
+            )
+            return
+        local_groups, remote_groups, local_ids, remote_ids, pairings, inactive = (
+            self._select_pp_regions_and_pairings(metadata, pp_rank)
+        )
+        if inactive:
+            return
+        if self._is_hma_required:
+            self._validate_pp_hma_region_lengths(
+                metadata,
+                local_groups,
+                remote_groups,
+                remote_ids,
+                remote_tp_size=tp_size,
+                pairings=pairings,
+            )
+        else:
+            self._validate_pp_selected_region_lengths(
+                metadata,
+                local_ids,
+                remote_ids,
+                tp_size,
+                remote_kv_replicated=tp_size > self.transfer_topo.total_num_kv_heads,
+            )
+
     def add_remote_agent(
         self,
         nixl_agent_meta: IluNixlPushAgentMetadata,
@@ -830,6 +989,7 @@ class IluNixlPushWorkerMixin:
         remote_tp_size: int = 1,
         remote_pp_rank: int = 0,
         remote_pp_size: int = 1,
+        on_native_peer: Callable[[str], None] | None = None,
     ) -> str:
         if (
             nixl_agent_meta.layer_region_ids is None
@@ -938,71 +1098,14 @@ class IluNixlPushWorkerMixin:
         selected_ssm_remote_ids: list[int] | None = None
 
         if self._is_hma_required and getattr(self, "_has_mamba", False):
-            local_start, local_end = self._pp_layer_range(
-                self.pp_split, self.pp_rank, self.layer_region_ids
-            )
-            remote_start, remote_end = self._pp_layer_range(
-                nixl_agent_meta.pp_split,
-                remote_pp_rank,
-                nixl_agent_meta.layer_region_ids,
-            )
-            overlap_start = max(local_start, remote_start)
-            overlap_end = min(local_end, remote_end)
-            if overlap_start >= overlap_end:
-                raise RuntimeError(
-                    "Heterogeneous PP handshake selected a remote PP stage "
-                    "with no overlapping layers: "
-                    f"local=[{local_start}, {local_end}), "
-                    f"remote=[{remote_start}, {remote_end})."
-                )
-            raw_selected_local = region_ids_for_layer_range(
-                self.layer_region_ids, overlap_start, overlap_end
-            )
-            raw_selected_remote = region_ids_for_layer_range(
-                nixl_agent_meta.layer_region_ids, overlap_start, overlap_end
-            )
-            extra_overlap = False
-            if (
-                IluNixlPushWorkerMixin._mtp_enabled(self)
-                and self.pp_rank == len(self.pp_split.split(",")) - 1
-                and remote_pp_rank == len(nixl_agent_meta.pp_split.split(",")) - 1
-            ):
-                local_total = sum(int(x) for x in self.pp_split.split(","))
-                remote_total = sum(int(x) for x in nixl_agent_meta.pp_split.split(","))
-                local_extra = region_ids_for_mtp_layers(
-                    self.layer_region_ids, local_total
-                )
-                remote_extra = region_ids_for_mtp_layers(
-                    nixl_agent_meta.layer_region_ids, remote_total
-                )
-                if local_extra and remote_extra:
-                    extra_overlap = True
-                    raw_selected_local.extend(
-                        r for r in local_extra if r not in raw_selected_local
-                    )
-                    raw_selected_remote.extend(
-                        r for r in remote_extra if r not in raw_selected_remote
-                    )
-            assert nixl_agent_meta.transfer_regions is not None
             num_groups = len(self.region_ids_by_group)
             (
                 routes,
                 selected_local_region_ids,
                 selected_remote_region_ids,
                 selected_ssm_remote_ids,
-            ) = build_mamba_hma_transfer_routes(
-                raw_selected_local,
-                raw_selected_remote,
-                self.transfer_regions,
-                nixl_agent_meta.transfer_regions,
-                num_local_groups=num_groups,
-                group_spec_types=getattr(self, "_group_spec_types", None),
-                ssm_region_indices=getattr(self, "_ssm_region_indices", None),
-                num_local_regions=getattr(
-                    self, "num_regions", len(self.transfer_regions)
-                ),
-                overlap_start=None if extra_overlap else overlap_start,
-                overlap_end=None if extra_overlap else overlap_end,
+            ) = IluNixlPushWorkerMixin._plan_mamba_peer_regions(
+                self, nixl_agent_meta, remote_pp_rank, remote_tp_size
             )
             local_by_group: list[list[int]] = [[] for _ in range(num_groups)]
             remote_by_group: list[list[int]] = [[] for _ in range(num_groups)]
@@ -1073,6 +1176,9 @@ class IluNixlPushWorkerMixin:
             )
             return self.nixl_wrapper.add_remote_agent(nixl_agent_meta.agent_metadata)
 
+        validate_remote_num_blocks(
+            self.dst_num_blocks.get(engine_id), nixl_agent_meta.num_blocks
+        )
         if self._is_hma_required:
             self._validate_pp_hma_region_lengths(
                 nixl_agent_meta,
@@ -1105,6 +1211,8 @@ class IluNixlPushWorkerMixin:
         remote_agent_name = self.nixl_wrapper.add_remote_agent(
             nixl_agent_meta.agent_metadata
         )
+        if on_native_peer is not None:
+            on_native_peer(remote_agent_name)
         remote_virtual_packed = metadata_uses_virtual_packed_regions(nixl_agent_meta)
         if remote_virtual_packed:
             self.kv_caches_base_addr.setdefault(engine_id, {})[remote_key] = list(
@@ -1136,6 +1244,93 @@ class IluNixlPushWorkerMixin:
             )
         return remote_agent_name
 
+    def _get_push_recv_timeout(self) -> float:
+        timeout = getattr(self, "_push_registration_timeout", None)
+        if timeout is not None:
+            return float(timeout)
+        return resolve_push_registration_timeout(
+            getattr(self, "kv_transfer_config", None)
+        )
+
+    def _reap_expired_recv_reqs(self, done_recving: set[str]) -> None:
+        recv_deadlines = getattr(self, "_recv_deadlines", None)
+        sched_expired = getattr(self, "_scheduler_expired_recv_reqs", None)
+
+        if isinstance(recv_deadlines, dict) and recv_deadlines:
+            for req_id in done_recving:
+                recv_deadlines.pop(req_id, None)
+            for req_id in self._recv_failures:
+                recv_deadlines.pop(req_id, None)
+            for req_id in tuple(recv_deadlines):
+                if req_id not in self._recving_metadata:
+                    recv_deadlines.pop(req_id, None)
+
+        expired_candidates: list[str] = []
+        seen: set[str] = set()
+        if isinstance(sched_expired, set) and sched_expired:
+            for req_id in tuple(sched_expired):
+                if req_id not in seen:
+                    seen.add(req_id)
+                    expired_candidates.append(req_id)
+            sched_expired.clear()
+
+        now = time.perf_counter()
+        if isinstance(recv_deadlines, dict) and recv_deadlines:
+            for req_id, expires in list(recv_deadlines.items()):
+                if now >= expires and req_id not in seen:
+                    seen.add(req_id)
+                    expired_candidates.append(req_id)
+
+        if not expired_candidates:
+            return
+
+        recv_bitsets = getattr(self, "_recv_notif_bitsets", None)
+        cancel_bitsets = getattr(self, "_recv_cancel_bitsets", None)
+        notif_counts = getattr(self, "consumer_notification_counts_by_req", None)
+        pre_recvs = getattr(self, "pre_recvs", None)
+        failed_pre_recvs = getattr(self, "_failed_pre_recvs", None)
+
+        for req_id in expired_candidates:
+            if isinstance(recv_deadlines, dict):
+                recv_deadlines.pop(req_id, None)
+            meta = self._recving_metadata.get(req_id)
+            if (
+                meta is None
+                or req_id in done_recving
+                or req_id in self._recving_transfers
+            ):
+                continue
+
+            candidate_keys = [req_id]
+            remote = getattr(meta, "remote", None)
+            remote_req_id = (
+                getattr(remote, "request_id", None) if remote is not None else None
+            )
+            if remote_req_id and remote_req_id != req_id:
+                candidate_keys.append(remote_req_id)
+
+            for key in candidate_keys:
+                count_key = f"recv:{canonical_base_req_id(key)}"
+                if isinstance(recv_bitsets, dict):
+                    recv_bitsets.pop(count_key, None)
+                if isinstance(cancel_bitsets, dict):
+                    cancel_bitsets.pop(count_key, None)
+                if isinstance(notif_counts, dict):
+                    notif_counts.pop(count_key, None)
+                if isinstance(pre_recvs, set):
+                    pre_recvs.discard(key)
+                if isinstance(failed_pre_recvs, set):
+                    failed_pre_recvs.discard(key)
+
+            stats = getattr(self, "xfer_stats", None)
+            if stats is not None and hasattr(stats, "record_kv_expired_req"):
+                stats.record_kv_expired_req()
+            logger.warning(
+                "Push receive for request %s timed out; marking as failed_recving.",
+                req_id,
+            )
+            self._recv_failures.add(req_id)
+
     def _base_push_transfer_results(self) -> KVConnectorTransferResults:
         """Push completion without pull-side KV post-processing."""
         assert self.transfer_topo is not None
@@ -1161,6 +1356,8 @@ class IluNixlPushWorkerMixin:
                 req_id, None, self._recv_failures, record_failed_transfer=False
             )
 
+        self._reap_expired_recv_reqs(done_recving)
+
         failed_recv_reqs: set[str] = set()
         if self._recv_failures:
             for req_id in tuple(self._recv_failures):
@@ -1171,25 +1368,109 @@ class IluNixlPushWorkerMixin:
                     failed_recv_reqs.add(req_id)
         done_recving.update(failed_recv_reqs)
 
+        recv_deadlines = getattr(self, "_recv_deadlines", None)
+        recv_state_lock = getattr(self, "_recv_state_lock", None)
+        recving_engine_by_req = getattr(self, "_recving_engine_by_req", None)
+        disconnect_failed = getattr(self, "_disconnect_failed_recv_reqs", None)
+        recv_bitsets = getattr(self, "_recv_notif_bitsets", None)
+        cancel_bitsets = getattr(self, "_recv_cancel_bitsets", None)
+        notif_counts = getattr(self, "consumer_notification_counts_by_req", None)
+        pre_recvs = getattr(self, "pre_recvs", None)
+        failed_pre_recvs = getattr(self, "_failed_pre_recvs", None)
+        aborted_recv = getattr(self, "_aborted_recv_reqs", None)
+        settled_bases = getattr(self, "_settled_recv_bases", None)
+        settled_now = time.perf_counter() if done_recving else 0.0
+        num_kv_groups = len(
+            getattr(getattr(self, "kv_cache_config", None), "kv_cache_groups", ())
+        )
         direct_device_recving: set[str] = set()
         for req_id in done_recving:
+            if isinstance(recv_deadlines, dict):
+                recv_deadlines.pop(req_id, None)
+            was_aborted_recv = isinstance(aborted_recv, set) and req_id in aborted_recv
+            if was_aborted_recv:
+                aborted_recv.discard(req_id)
+            if isinstance(settled_bases, dict):
+                settled_bases[canonical_base_req_id(req_id)] = settled_now
+            if isinstance(recving_engine_by_req, dict):
+                if recv_state_lock is not None:
+                    with recv_state_lock:
+                        recving_engine_by_req.pop(req_id, None)
+                        was_disconnect_failed = (
+                            isinstance(disconnect_failed, set)
+                            and req_id in disconnect_failed
+                        )
+                        if was_disconnect_failed:
+                            disconnect_failed.discard(req_id)
+                else:
+                    recving_engine_by_req.pop(req_id, None)
+                    was_disconnect_failed = (
+                        isinstance(disconnect_failed, set)
+                        and req_id in disconnect_failed
+                    )
+                    if was_disconnect_failed:
+                        disconnect_failed.discard(req_id)
+            else:
+                was_disconnect_failed = False
             meta = self._recving_metadata.pop(req_id, None)
-            if hasattr(self, "_recv_meta_index"):
-                self._recv_meta_index.discard(req_id)
+            recv_meta_idx = getattr(self, "_recv_meta_index", None)
+            if recv_meta_idx is not None:
+                recv_meta_idx.discard(req_id)
             assert meta is not None, f"{req_id} not found in recving_metadata list"
             if req_id in failed_recv_reqs:
                 self._pending_recv_notifs.pop(req_id, None)
-                if not self._is_hma_required and meta.local_block_ids:
+                if was_disconnect_failed or was_aborted_recv:
+                    candidate_keys = [req_id]
+                    remote = getattr(meta, "remote", None)
+                    remote_req_id = (
+                        getattr(remote, "request_id", None)
+                        if remote is not None
+                        else None
+                    )
+                    if remote_req_id and remote_req_id != req_id:
+                        candidate_keys.append(remote_req_id)
+                    for key in candidate_keys:
+                        count_key = f"recv:{canonical_base_req_id(key)}"
+                        if isinstance(recv_bitsets, dict):
+                            recv_bitsets.pop(count_key, None)
+                        if isinstance(cancel_bitsets, dict):
+                            cancel_bitsets.pop(count_key, None)
+                        if isinstance(notif_counts, dict):
+                            notif_counts.pop(count_key, None)
+                        if isinstance(pre_recvs, set):
+                            pre_recvs.discard(key)
+                        if isinstance(failed_pre_recvs, set):
+                            failed_pre_recvs.discard(key)
+                if (
+                    not was_aborted_recv
+                    and not self._is_hma_required
+                    and num_kv_groups <= 1
+                    and meta.local_block_ids
+                ):
                     self._invalid_block_ids.put(set(meta.local_block_ids[0]))
-                logger.warning(
-                    "Skipping KV post-processing for failed request %s",
-                    req_id,
-                )
+                if was_aborted_recv:
+                    logger.info(
+                        "Skipping KV post-processing for aborted request %s",
+                        req_id,
+                    )
+                else:
+                    logger.warning(
+                        "Skipping KV post-processing for failed request %s",
+                        req_id,
+                    )
                 continue
             self._send_pending_recv_notifs(req_id)
             if self.use_host_buffer:
                 self.sync_recved_kv_to_device(req_id, meta)
             direct_device_recving.add(req_id)
+
+        if isinstance(settled_bases, dict) and len(settled_bases) > 4096:
+            cutoff = settled_now - 120.0
+            pruned = {k: ts for k, ts in settled_bases.items() if ts > cutoff}
+            if len(pruned) > 4096:
+                for stale_k in list(pruned)[: len(pruned) - 2048]:
+                    pruned.pop(stale_k, None)
+            self._settled_recv_bases = pruned
 
         self._sync_device_after_direct_recv(direct_device_recving)
         self._reap_expired_send_leases(done_sending)

@@ -19,22 +19,33 @@ import torch.multiprocessing as mp
 
 
 def _coordinate_and_dispatch(rank, rendezvous, override, coordinator_api):
+    # None means unset — match env default.
     if override is None:
         os.environ.pop("VLLM_ILU_DECODE_EP_BACKEND", None)
     else:
         os.environ["VLLM_ILU_DECODE_EP_BACKEND"] = override
     torch.set_num_threads(1)
 
-    from vllm_iluvatar.ilu_patch.general_patches import (
-        patch_dp_utils,
-    )
-
-    patch_dp_utils.register()
-
     import vllm.forward_context as fc
     import vllm.v1.worker.dp_utils as coordinator
     from vllm.config import CUDAGraphMode
     from vllm.v1.worker.gpu import dp_utils as v2_coordinator
+
+    from vllm_iluvatar.ilu_patch.general_patches.distributed import (
+        patch_dp_utils,
+        patch_gpu_dp_utils,
+    )
+    from vllm_iluvatar.v1.worker.gpu import dp_utils as gpu_dp_utils
+    from vllm_iluvatar.v1.worker.gpu import merged_dp_sync
+
+    original = gpu_dp_utils._ORIGINAL_DISPATCH or v2_coordinator.dispatch_cg_and_sync_dp
+    patch_dp_utils.register()
+    patch_gpu_dp_utils.register()
+    patch_gpu_dp_utils.register()
+    assert gpu_dp_utils._ORIGINAL_DISPATCH is original
+    assert (
+        v2_coordinator.dispatch_cg_and_sync_dp is gpu_dp_utils.dispatch_cg_and_sync_dp
+    )
 
     from vllm_iluvatar.model_executor.layers.fused_moe import ilu_fused_moe_ep as ep
     from vllm_iluvatar.models.glm_moe_dsa.model import IluGlmMoeDsaMoE
@@ -57,6 +68,8 @@ def _coordinate_and_dispatch(rank, rendezvous, override, coordinator_api):
         v2_coordinator.get_dp_group = lambda: SimpleNamespace(
             cpu_group=dist.group.WORLD
         )
+        gpu_dp_utils.get_dp_group = v2_coordinator.get_dp_group
+        merged_dp_sync.get_dp_group = v2_coordinator.get_dp_group
         parallel = SimpleNamespace(
             data_parallel_size=2,
             data_parallel_rank=rank,
@@ -123,9 +136,9 @@ def _coordinate_and_dispatch(rank, rendezvous, override, coordinator_api):
                 assert graph_mode == CUDAGraphMode.NONE.value
                 assert sizes.tolist() == list(rows)
             assert dp_utils.get_last_all_ranks_decode_only() is decode
-            expected = {None: 0, "naive": 1, "deepep_low_latency": 2}[
-                override if decode else None
-            ]
+            # "" is the env unset sentinel; map it to the experts path (0).
+            selected = override if decode and override else None
+            expected = {None: 0, "naive": 1, "deepep_low_latency": 2}[selected]
             calls = []
 
             def endpoint(path, x, expected=expected, calls=calls):

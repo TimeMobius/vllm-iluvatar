@@ -112,7 +112,7 @@ class CapabilityTest(unittest.TestCase):
             if selector == "sampler":
                 original = lambda *a: (events.append("original") or "tokens", None)
                 fn = load_function(
-                    "vllm_iluvatar/v1/sample/ops/topk_topp_sampler.py",
+                    "vllm_iluvatar/v1/sample/ops/glm_sampling.py",
                     "forward_native",
                     {"torch": torch, "_original_forward_native": original},
                 )
@@ -126,6 +126,7 @@ class CapabilityTest(unittest.TestCase):
                 args = (x, x, 8, True, 1, 1, "sigmoid", 1.0, Tensor())
             expected_native = (
                 selector == "sampler"
+                and mode != "off"
                 and arch == "ivcore30"
                 and (0 < shape[0] <= 65535 and 0 < x.numel() <= 2147483647)
             )
@@ -144,7 +145,7 @@ class CapabilityTest(unittest.TestCase):
     def test_binary_architecture_matrix(self):
         for arch in (None, "ivcore11", "ivcore40", "unknown", "ivcore30"):
             for selector in ("sampler", "router"):
-                for mode in ("sorted", "radix"):
+                for mode in ("off", "sorted", "radix"):
                     with self.subTest(arch=arch, selector=selector, mode=mode):
                         self.run_selector(arch, selector, mode)
 
@@ -260,9 +261,9 @@ class PreparationSelectionTest(unittest.TestCase):
                 "attn_metadata": SimpleNamespace(
                     block_size=32 if reason == "block" else 64
                 ),
-                "kv_cache": SimpleNamespace(
-                    numel=lambda reason=reason: 0 if reason == "cache" else 128
-                ),
+                # Forward binds ``kv_bound = attn_kv.numel() > 0`` before this
+                # predicate; AST eval needs the same name.
+                "kv_bound": reason != "cache",
                 "torch": SimpleNamespace(
                     bfloat16="bf16",
                     cuda=SimpleNamespace(is_current_stream_capturing=lambda: False),
@@ -309,7 +310,7 @@ class PreparationSelectionTest(unittest.TestCase):
                 num_decode_tokens=1,
                 slot_mapping=SimpleNamespace(numel=lambda: 2),
             ),
-            "kv_cache": SimpleNamespace(numel=lambda: 40960),
+            "kv_bound": True,
             "torch": SimpleNamespace(
                 bfloat16="bf16",
                 cuda=SimpleNamespace(is_current_stream_capturing=lambda: False),

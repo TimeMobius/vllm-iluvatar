@@ -45,7 +45,7 @@ vLLM 通过量化 Config 的 `get_quant_method()` 为专家层选择 MoE Method�
 
 当前入口包括通用 `configs/fp8.py` 的 `IluFp8Config` 与 `configs/deepseek/v4_fp8.py` 的 `IluDeepseekV4FP8Config`；V4.1 Config 继承后者的专家分支。两者最终都调用 `backends/fp4/mxfp4_moe.py` 的 `select_mxfp4_method()`，不各自维护 backend 选择逻辑。通用 FP8 Config 识别 `store_dtype` / `expert_dtype="mxfp4"`，两字段冲突时报错。顶层 Config 的 FP8 名称描述混合 checkpoint 的配置体系，本节的专家源权重仍是 MXFP4。
 
-Config 先保留原有分发并解析显式 `ilu_quant`；已匹配 runtime MoE 转换时优先使用该 Method，与非 auto 的 `ilu_compute.moe` 同时指定则拒绝冲突。无显式 MoE compute 配置时，300 上旧 `torch` / `ixformer_native` 选择继续走原 MXFP4 实现，不启用本文的统一 Loader；旧 compressed-tensors 预转换 checkpoint 也保留独立 Config/Method，不冒充原始 MXFP4。
+Config 先保留原有分发并解析显式 `ilu_quant`；已匹配 runtime MoE 转换时优先使用该 Method，与非 `auto` 的 `ilu_compute.moe.mode` 或非 `legacy` 的 `ilu_compute.moe.quant_method` 同时指定则拒绝冲突。无显式 MoE compute 配置时，300 上旧 `torch` / `ixformer_native` 选择继续走原 MXFP4 实现，不启用本文的统一 Loader；旧 compressed-tensors 预转换 checkpoint 也保留独立 Config/Method，不冒充原始 MXFP4。
 
 图 2：以 MXFP4 为例的 MoE 适配流程
 
@@ -138,7 +138,7 @@ payload 读取器默认缓存最多 16 个 safetensors 句柄，LRU 淘汰；同
 
 此路径接受单 checkpoint 的顺序 safetensors lazy/default 或 prefetch 策略；拒绝多线程文件加载、eager/torchao、secondary weights。loader 注册覆盖 `auto/safetensors/pt/npcache` 的社区入口名称，但**实际选中文件必须是 safetensors**，不能据此宣称已支持 PT/npcache payload。无 MXFP4 回调的模型不受上述新路径限制。
 
-当前统一准入要求无 bias、无额外维度 padding 的 gated experts、clamped SiLU/SwiGLU（IxInfer W4A8 另接受 SwiGLU-OAI，见下）、输出端 TopK 加权，以及 backend 声明的维度规则。维度规则默认是 WeightSpec 的单一对齐值（IxMM FP4FP8 为 32，其余为 256），backend 可用 `dimension_error()` 覆盖成按投影的真实内核约束：IxInfer W4A8 的 `moe_w4a8_group_gemm/gemv` 要求 NN 下 `N % 128 == 0 && K % 64 == 0`、TN 下 `N % 16 == 0 && K % 128 == 0`，两者均需 `K >= 256`，而 `w13` 与 `w2` 的 N/K 取值不同。SwiGLU-OAI 走 `activation_swigluoai_dynamic_scaled_int8`，该算子把 limit=7.0、alpha=1.702、beta=1.0 编译在内且只接受 interleaved 布局，因此系数不符的 checkpoint 会被拒绝，batched（DeepEP LL）路径不支持该激活。预处理运行权重、EPLB 和不相容 expert placement 不属于此新路径支持范围。Method/Loader 只完成一轮创建和 finalize，重复创建或 finalize 拒绝。
+当前统一准入要求无 bias、无额外维度 padding 的 gated experts、clamped SiLU/SwiGLU（IxInfer W4A8 另接受 SwiGLU-OAI，见下）、输出端 TopK 加权，以及 backend 声明的维度规则。维度规则默认使用 WeightSpec 的对齐值（默认 256）。`ixmm_fp4fp8` 的逻辑维度按 32 对齐；`ixmm_mxfp4fp8` 要求 hidden 和 TP 切分后的本地专家中间宽度均为 64 的倍数，权重沿 K 维每 32 个值共享一个 UE8M0 scale。backend 可用 `dimension_error()` 覆盖成按投影的真实内核约束：IxInfer W4A8 的 `moe_w4a8_group_gemm/gemv` 要求 NN 下 `N % 128 == 0 && K % 64 == 0`、TN 下 `N % 16 == 0 && K % 128 == 0`，两者均需 `K >= 256`，而 `w13` 与 `w2` 的 N/K 取值不同。SwiGLU-OAI 走 `activation_swigluoai_dynamic_scaled_int8`，该算子把 limit=7.0、alpha=1.702、beta=1.0 编译在内且只接受 interleaved 布局，因此系数不符的 checkpoint 会被拒绝，batched（DeepEP LL）路径不支持该激活。预处理运行权重、EPLB 和不相容 expert placement 不属于此新路径支持范围。Method/Loader 只完成一轮创建和 finalize，重复创建或 finalize 拒绝。
 
 换模型不新增模型专用配对接口：先确认该模型原有映射是否保持可追溯的来源和允许的视图、回调是否具有相容的 projection/TP/EP 语义，以及激活与通信是否满足 backend 契约。直接绕过回调写 expert、未知 fused 源布局、加载中提前消费尚未转换的参数都不能仅凭“权重是 MXFP4”判定兼容。
 
@@ -266,9 +266,17 @@ GLM-5.2 的 block-FP8 Method 从当前计算 backend 取得输入能力。IxMM F
 --additional-config '{"ilu_compute":{"schema_version":1,"moe":{"mode":"ixmm_w4a8_nn"}}}'
 ```
 
+在 ivcore30 上加载 DeepSeek-V4.1-Flash 等 MXFP4 checkpoint 时，可为路由专家显式选择：
+
+```bash
+--additional-config '{"ilu_compute":{"moe":{"mode":"ixmm_mxfp4fp8"}}}'
+```
+
+`ixmm_mxfp4fp8` 将 E2M1 权重重排为 ix30 布局，保留 checkpoint 中每 32 个权重的原始 UE8M0 scale 字节。默认的 `ixmm_fp4fp8` 在加载时重新量化权重，使用每 256 个权重一组的 FP32 scale。两者均使用 FP8 激活。新模式需要 ixformer 提供 `pack_mxfp4_for_ixmm` 和 `group_gemm_mxfp4_fp8`。
+
 省略 `mode` 或选择 `auto` 时，150 默认 IxInfer W4A8 NN（`ixinfer_w4a8_nn_v2`），300 默认 IxMM FP4FP8（`ixmm_fp4fp8`）。150 上的 block-FP8、MXFP4、MXFP8 均可显式指定 `ixinfer_w4a8_nn_v1` 或 `ixmm_w4a8_nn`。
 
-为兼容已有启动方式，在未提供 MoE compute 配置时，150 的旧 `VLLM_ILU_MOE_RUNTIME_LAYOUT` 可以覆盖布局默认值。显式 mode 优先。本文默认项均指未作这类覆盖的行为。
+为兼容已有启动方式，在未显式指定 `moe.mode` 时，150 的旧 `VLLM_ILU_MOE_RUNTIME_LAYOUT` 可以覆盖布局默认值。显式 mode 优先。本文默认项均指未作这类覆盖的行为。
 
 #### ivcore11 原生 BF16/FP16 expert 权重
 
@@ -289,8 +297,35 @@ MoE 和 Linear 可独立选择，例如将 MoE 切到 TN，同时保留 Linear �
 `ilu_compute.ple.backend` 单独控制原生 BF16/FP16 checkpoint 的 PLE n-gram 表。
 `auto`（默认）和 `int8` 均在建表时分配 INT8 权重和逐行 FP32 scale。加载器只取与本
 TP rank 重叠的行，在 CPU 上分块量化并直接写入目标表。推理先查表，再反量化命中的行。
+`int8_cpu` 使用相同的量化格式和 TP 分片，将大表和 scale 放在锁页主机内存。
+GPU 通过映射视图读取命中行，投影和 PLE 卷积继续在 GPU 执行。
 `original` 按 vLLM 的 `--dtype` 分配 BF16/FP16 表。已量化 checkpoint 的 PLE
 格式由 checkpoint 的量化配置确定。
+
+#### 在线 W4A8 量化方法（`moe.quant_method`）
+
+`ilu_compute.moe.quant_method` 按 `(源格式, 目标计算格式)` 能力矩阵开放，省略时均沿用 `legacy`：
+
+| 源权重格式 | 支持的目标格式 | 支持的 `quant_method` | 底层转换算子 |
+| --- | --- | --- | --- |
+| `MXFP4` | `ixinfer_w4a8_nn_v2`、`ixinfer_w4a8_tn_v2`、`ixmm_w4a8_nn` | `legacy`、`humming`、`mse`、`mse_rescaled`（MSE scale 乘 `1.0047` 后重新取整） | `mxfp4_to_w4a8` |
+| `block-FP8`、`MXFP8` | `ixmm_w4a8_nn`（ivcore30/ivcore11）、`ixinfer_w4a8_nn_v2`、`ixinfer_w4a8_tn_v2`、`ixinfer_w4a8_nn_v1` | `legacy`、`humming`、`mse` | `fp8_block_to_w4a8` |
+
+例如在 ivcore30 上以在线 L2-MSE 将原始 block-FP8 专家权重加载为 `ixmm_w4a8_nn`，或在 ivcore11 上对 MXFP4 启用 `mse_rescaled`：
+
+```bash
+# ivcore30: block-FP8 / MXFP8 -> ixmm_w4a8_nn (在线 MSE)
+--additional-config '{"ilu_compute":{"schema_version":1,"moe":{"mode":"ixmm_w4a8_nn","quant_method":"mse"}}}'
+
+# ivcore11: MXFP4 -> ixinfer_w4a8_nn_v2 (在线 MSE + rescale)
+--additional-config '{"ilu_compute":{"schema_version":1,"moe":{"mode":"ixinfer_w4a8_nn_v2","quant_method":"mse_rescaled"}}}'
+```
+
+通用 FP8、MXFP8 与 DeepSeek V4/V4.1 Config 均通过统一能力矩阵校验 `(源格式, 目标格式, quant_method)`：委托社区实现、原生 FP8（`VLLM_ILU_FP8_MOE_NATIVE`）或 FP4FP8 目标都会在分配权重前明确拒绝非 `legacy` 方法；checkpoint 明确排除的层保留原有分发。非 `legacy` 方法要求对应 ixformer 算子支持 `quant_method` 参数；Loader 在分配权重前通过签名检查接口，不支持时明确报错。
+
+TP 切片发生在转换之前：`w1`/`w3`（gate/up）沿 N 切分，每个 rank 保有完整 K；`w2`（down）沿 K 切分，`humming`、`mse`、`mse_rescaled` 的逐通道 scale 只在本 rank 的局部 K 分片上统计。因此 TP>1 时 down 权重的 scale 和量化码可能与 TP1 或离线 full-K 量化不同。
+
+量化方法不改变公共加载会话：同一设备的所有专家层仍共用一个上传槽，转换后同步再复用。转换仅在加载期执行，不进入 forward / Graph replay。
 
 ### 6.2 启用 Hybrid LL decode
 
@@ -356,6 +391,8 @@ export VLLM_ILU_DISABLE_DEEPEP=1
 ```bash
 python -m pytest -q \
   tests/model_executor/layers/quantization/test_ilu_compute_config.py \
+  tests/model_executor/layers/quantization/test_ilu_moe_quant_method_config.py \
+  tests/model_executor/layers/quantization/test_fp8.py \
   tests/model_executor/layers/quantization/test_ilu_moe_backend.py \
   tests/model_executor/layers/quantization/test_ilu_mxfp4_loader.py \
   tests/model_executor/test_ilu_paired_weights.py \
@@ -385,6 +422,7 @@ PNG 用于文档展示，SVG 保留可编辑图形，MMD 保留流程图源码�
 ### 8.1 模型验证范围
 
 - **DeepSeek V4.1 / MXFP4**：保留既有验证范围。150 的 IxInfer W4A8 NN/TN 均覆盖 AG/RS 与 Hybrid LL/NVSM；300 的 IxMM FP4FP8、IxMM W4A8 NN 覆盖 AG/RS，Hybrid LL/NVSM 尚未验证。2026-11-25 回归补充验证了 DeepSeek-V4.1-Flash-1017 在 150（TP2×DP8+EP16、IxInfer W4A8 NN v2、BF16 KV/indexer、block size 64、eager）与 300（TP2×DP4+EP8、IxMM W4A8 NN、FP8 KV、block size 128、eager）的起服与单请求生成。
+- **DeepSeek-V4.1-Flash-1017 / 原始 per-32 MX scale**：ivcore30、`ixmm_mxfp4fp8`、TP2×DP4+EP8、`allgather_reducescatter` 已验证起服及聊天请求。Standard 与 Batched 后端入口另有设备数值回归；Hybrid LL/NVSM 整模通信尚未验证。
 - **Hy4 Flash / block-FP8**：150 默认 IxInfer W4A8 NN v2，300 默认 IxMM FP4FP8；两机均完成 DP16+EP、AG/RS、DFly5、FULL_DECODE_ONLY，以及 PP8×TP1/TP2 的整模回归和全量 GSM8K。PP 用例验证本地专家计算与权重分片，不额外构成 Hybrid LL/NVSM 验证。原始 FP8 权重在加载时转换，不需要预转换 checkpoint。
 - **GLM-5.2-FP8 / block-FP8**：300 的 IxMM FP4FP8 + AG/RS 已验证，包含 TP2×DP4+EP8（4k 上下文）与 ModelZoo TP2×DP8+EP16（131072 上下文）、MTP3、FP8 KV 和 FULL_DECODE_ONLY。使用默认 `IluFp8MoEMethod` 配对 Loader 完成 FP8→FP4FP8，不需要额外的 `fp4-moe-inline.yaml` 或显式 online-quant 配置。起服及 curl 已验证，TP2×DP8 全量 GSM8K 已完成；性能结果另行记录，不将 GLM-5.2 的 PP8 或 Hybrid LL/NVSM 一并标为已验证。
 - **GLM-5.3-Flash / block-FP8（ivcore11 / BI-V150S）**：直接加载原始 FP8 checkpoint，Linear 自动转 W8A8 INT8，routed experts 转运行期 W4A8 布局，不需要预转换 checkpoint：
@@ -407,7 +445,7 @@ GLM-5.2 的 ModelZoo 复测保留了模型参数；已激活开发环境时需�
 
 - **AG/RS**：配置 `allgather_reducescatter`，本地专家计算经对应 Method 的 `apply() → backend.run_standard()`。DeepSeek V4.1 在 ivcore11 的 Hybrid Prefill／混合步骤使用该路径；本表 Hy4 Flash、GLM-5.2-FP8、GLM-5.3-Flash 的 EP 用例，以及 ivcore30 的既有 MXFP4 验证，在 Prefill 与 Decode 均使用该路径。
 - **Hybrid LL / NVSM**：基础通信仍为 AG/RS，显式配置 `VLLM_ILU_DECODE_EP_BACKEND=deepep_low_latency` 与 `VLLM_ILU_DISABLE_DEEPEP=1`。所有 DP rank 均为纯 Decode 时，经 `IluBatchedComputeExperts → backend.run_batched()` 使用 IxFormer NVSM dispatch/combine；其他步骤保持基础通信。这不包含原生 DeepEP LL/HT 或直接将 LL 配为基础 all2all backend。
-- **未验证与不支持的组合**：MXFP4 在 ivcore30 的两种 mode 已覆盖 AG/RS；FP8 已验证各架构默认 mode 的 AG/RS、150 上 GLM-5.3-Flash 的 IxMM W4A8 NN 与 IxInfer W4A8 NN v1 + AG/RS，以及 300 上 GLM-5.2 的 IxMM W4A8 NN + AG/RS。150 上的 `ixmm_w4a8_nn` 与 `ixinfer_w4a8_nn_v1` 明确不支持 BatchedExperts（即 Hybrid LL/NVSM，矩阵标为 `✗`）。其他已有 backend/adapter 接口不足以构成整模支持承诺，不将“未验证”写成“不支持”。
+- **未验证与不支持的组合**：MXFP4 在 ivcore30 的三种 mode 已覆盖 AG/RS；FP8 已验证各架构默认 mode 的 AG/RS、150 上 GLM-5.3-Flash 的 IxMM W4A8 NN 与 IxInfer W4A8 NN v1 + AG/RS，以及 300 上 GLM-5.2 的 IxMM W4A8 NN + AG/RS。150 上的 `ixmm_w4a8_nn` 与 `ixinfer_w4a8_nn_v1` 明确不支持 BatchedExperts（即 Hybrid LL/NVSM，矩阵标为 `✗`）。其他已有 backend/adapter 接口不足以构成整模支持承诺，不将“未验证”写成“不支持”。
 - **适配器边界**：当前 AG/RS 接线直接调用 Method，不经过 `IluStandardComputeExperts`。后者提供 Standard modular 协议接口，其独立通信接线不能由上述 AG/RS 结论代替。
 - **并行边界**：PP 属于模型并行拓扑，不是 MoE all2all backend。未启用 EP 时（如 GLM-5.3-Flash 与 Hy4 Flash 的 PP8 Prefill），本地专家同样通过 `apply → run_standard` 执行；P/D KV 传输也不属于本表的专家通信。
 

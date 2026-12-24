@@ -23,6 +23,8 @@ import sys
 import types
 from typing import TYPE_CHECKING
 
+from vllm_iluvatar import envs
+
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.selector import AttentionSelectorConfig
@@ -89,11 +91,9 @@ def _smoke_import_ilu_backend_modules() -> None:
     global _ILU_BACKEND_MODULES_SMOKED
     if _ILU_BACKEND_MODULES_SMOKED:
         return
-    if os.environ.get("VLLM_ILU_BACKEND_IMPORT_GUARD", "1") != "1":
+    if not envs.VLLM_ILU_BACKEND_IMPORT_GUARD:
         _ILU_BACKEND_MODULES_SMOKED = True
         return
-
-    import vllm.envs as envs
 
     paths = list(_ILU_BACKEND_MODULE_PATHS)
     if envs.VLLM_ILU_GDN_ATTN_BACKEND:
@@ -336,16 +336,12 @@ def _make_iluvatar_platform():
             from vllm.utils.math_utils import cdiv
 
             from vllm_iluvatar.models.glm5next.attention import (
-                GLM5NEXT_ARCHS,
                 glm5next_fp8_attn_enabled_for_config,
+                is_glm5next_config,
             )
 
             cache_config = getattr(vllm_config, "cache_config", None)
-            model_config = getattr(vllm_config, "model_config", None)
-            archs = getattr(model_config, "architectures", None) or []
-            if cache_config is None or not any(
-                arch in archs for arch in GLM5NEXT_ARCHS
-            ):
+            if cache_config is None or not is_glm5next_config(vllm_config):
                 super().update_block_size_for_backend(vllm_config)
                 return
 
@@ -384,6 +380,11 @@ def _make_iluvatar_platform():
 
         @classmethod
         def check_and_update_config(cls, vllm_config) -> None:
+            from vllm_iluvatar.ilu_util.malloc_tail_pad import (
+                configure_malloc_tail_pad_preload,
+            )
+
+            configure_malloc_tail_pad_preload()
             spec = getattr(vllm_config, "speculative_config", None)
             if (
                 getattr(spec, "rejection_sample_method", None) == "fly"
@@ -403,21 +404,268 @@ def _make_iluvatar_platform():
                 decode_query_len = getattr(vllm_config, "uniform_decode_query_len", 1)
                 max_num_seqs = getattr(scheduler_config, "max_num_seqs", 0)
                 max_tokens = getattr(scheduler_config, "max_num_batched_tokens", 0)
-                if decode_query_len > 1 and 1 <= max_num_seqs <= 16:
-                    # Ensure every uniform decode batch size (1..max_num_seqs)
-                    # is captured so 3-req (M=18) does not pad up to 4-req (M=24).
+                existing_cap = getattr(
+                    compilation_config, "max_cudagraph_capture_size", None
+                )
+                upper = (
+                    min(max_tokens, int(existing_cap))
+                    if existing_cap is not None
+                    else max_tokens
+                )
+                parallel_config = getattr(vllm_config, "parallel_config", None)
+                tp_size = (
+                    int(getattr(parallel_config, "tensor_parallel_size", 1))
+                    if parallel_config is not None
+                    else 1
+                )
+                sp_enabled = tp_size > 1 and bool(
+                    getattr(
+                        getattr(compilation_config, "pass_config", None),
+                        "enable_sp",
+                        False,
+                    )
+                )
+                current_sizes = set(compilation_config.cudagraph_capture_sizes)
+                # Only augment vLLM's default auto-generated capture ladder;
+                # leave explicit sparse user lists (e.g. [4, 8, 16, 32, 64]) untouched.
+                expected_default = [
+                    s
+                    for s in (1, 2, 4)
+                    if s <= upper and (not sp_enabled or s % tp_size == 0)
+                ] + [
+                    s
+                    for s in range(8, min(upper + 1, 256), 8)
+                    if not sp_enabled or s % tp_size == 0
+                ]
+                is_default_ladder = (
+                    upper > 0
+                    and bool(expected_default)
+                    and all(s in current_sizes for s in expected_default)
+                )
+                if decode_query_len > 1 and max_num_seqs >= 1 and is_default_ladder:
+                    # Ensure uniform decode batch sizes (1..min(max_num_seqs, 16))
+                    # are captured so e.g. MTP=5 1-req (M=6) or 3-req (M=18)
+                    # does not pad up to M=8 or M=24 even when max_num_seqs=64.
                     extra_sizes = [
                         n * decode_query_len
-                        for n in range(1, max_num_seqs + 1)
-                        if n * decode_query_len <= max_tokens
+                        for n in range(1, min(max_num_seqs, 16) + 1)
+                        if n * decode_query_len <= upper
+                        and (not sp_enabled or (n * decode_query_len) % tp_size == 0)
                     ]
-                    merged = sorted(
-                        set(compilation_config.cudagraph_capture_sizes)
-                        | set(extra_sizes)
+                    new_sizes = sorted(current_sizes | set(extra_sizes))
+                    compile_sizes = getattr(compilation_config, "compile_sizes", None)
+                    if (
+                        isinstance(compile_sizes, list)
+                        and compile_sizes
+                        and set(compile_sizes) == current_sizes
+                    ):
+                        compilation_config.compile_sizes = list(new_sizes)
+                    compilation_config.cudagraph_capture_sizes = new_sizes
+
+                # Native 128x128 block-FP8 MoE 3D graphable path caps batch size
+                # by local expert count; filter oversized capture sizes upfront so
+                # large batches run cleanly in eager mode instead of failing capture.
+                from vllm_iluvatar import envs as ilu_envs
+
+                additional_config = getattr(vllm_config, "additional_config", None)
+                ilu_compute_cfg = (
+                    additional_config.get("ilu_compute")
+                    if isinstance(additional_config, dict)
+                    else None
+                )
+                moe_compute_cfg = (
+                    ilu_compute_cfg.get("moe")
+                    if isinstance(ilu_compute_cfg, dict)
+                    else None
+                )
+                explicit_moe_mode = (
+                    moe_compute_cfg.get("mode", "auto")
+                    if isinstance(moe_compute_cfg, dict)
+                    else "auto"
+                )
+                if (
+                    ilu_envs.VLLM_ILU_FP8_MOE_NATIVE
+                    and explicit_moe_mode == "auto"
+                    and model_config is not None
+                ):
+                    hf_config = getattr(model_config, "hf_config", None)
+                    hf_text = getattr(model_config, "hf_text_config", None) or hf_config
+                    quant_cfg = getattr(
+                        hf_config, "quantization_config", None
+                    ) or getattr(hf_text, "quantization_config", None)
+                    quant_config = getattr(vllm_config, "quant_config", None)
+                    if quant_cfg is not None:
+                        if isinstance(quant_cfg, dict):
+                            qmethod = str(quant_cfg.get("quant_method", "")).lower()
+                            wbs = quant_cfg.get("weight_block_size")
+                            store_dtype = str(
+                                quant_cfg.get("store_dtype")
+                                or quant_cfg.get("expert_dtype")
+                                or ""
+                            ).lower()
+                        else:
+                            qmethod = str(
+                                getattr(quant_cfg, "quant_method", "")
+                            ).lower()
+                            wbs = getattr(quant_cfg, "weight_block_size", None)
+                            store_dtype = str(
+                                getattr(quant_cfg, "store_dtype", None)
+                                or getattr(quant_cfg, "expert_dtype", None)
+                                or ""
+                            ).lower()
+                        is_block_fp8 = (
+                            "fp8" in qmethod and store_dtype != "mxfp4" and bool(wbs)
+                        )
+                    elif quant_config is not None:
+                        is_block_fp8 = "fp8" in type(
+                            quant_config
+                        ).__name__.lower() and bool(
+                            getattr(quant_config, "weight_block_size", None)
+                        )
+                    else:
+                        q_name = getattr(model_config, "quantization", None)
+                        is_block_fp8 = (
+                            isinstance(q_name, str) and "fp8" in q_name.lower()
+                        )
+
+                    n_routed = int(
+                        getattr(hf_text, "n_routed_experts", None)
+                        or getattr(hf_text, "num_experts", None)
+                        or getattr(hf_text, "num_local_experts", None)
+                        or 0
                     )
-                    compilation_config.cudagraph_capture_sizes = merged
-                    if merged:
-                        compilation_config.max_cudagraph_capture_size = merged[-1]
+                    if is_block_fp8 and n_routed > 0:
+                        import torch
+
+                        from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.block_scaled_moe import (
+                            max_batched_graph_tokens,
+                        )
+
+                        use_ep = bool(
+                            getattr(parallel_config, "enable_expert_parallel", False)
+                        )
+                        dp_size = (
+                            int(getattr(parallel_config, "data_parallel_size", 1))
+                            if parallel_config is not None
+                            else 1
+                        )
+                        pcp_size = (
+                            int(
+                                getattr(
+                                    parallel_config,
+                                    "prefill_context_parallel_size",
+                                    1,
+                                )
+                            )
+                            if parallel_config is not None
+                            else 1
+                        )
+                        ep_world = tp_size * dp_size * pcp_size if use_ep else 1
+                        n_local = max(1, (n_routed + ep_world - 1) // ep_world)
+                        moe_cap = max_batched_graph_tokens(n_local)
+                        # cudagraph_capture_sizes are per-DP/PCP-rank token counts;
+                        # MoE sees tokens after AllGather across DP x PCP ranks.
+                        model_dtype = getattr(model_config, "dtype", None)
+                        unsupported_native_dtype = (
+                            isinstance(model_dtype, torch.dtype)
+                            and model_dtype != torch.bfloat16
+                        )
+                        per_rank_moe_cap = (
+                            0
+                            if unsupported_native_dtype
+                            else moe_cap // max(1, dp_size * pcp_size)
+                        )
+                        old_sizes = compilation_config.cudagraph_capture_sizes
+                        filtered = [s for s in old_sizes if s <= per_rank_moe_cap]
+                        if len(filtered) != len(old_sizes):
+                            from vllm.config import CUDAGraphMode
+
+                            if unsupported_native_dtype:
+                                logger.info(
+                                    "IluPlatform: disabling CUDA graphs for "
+                                    "VLLM_ILU_FP8_MOE_NATIVE with dtype=%s "
+                                    "(3D graphable path requires bfloat16)",
+                                    model_dtype,
+                                )
+                            else:
+                                logger.info(
+                                    "IluPlatform: clamping cudagraph_capture_sizes to <= %d "
+                                    "for VLLM_ILU_FP8_MOE_NATIVE "
+                                    "(moe_cap=%d, n_local_experts=%d, dp_size=%d, pcp_size=%d)",
+                                    per_rank_moe_cap,
+                                    moe_cap,
+                                    n_local,
+                                    dp_size,
+                                    pcp_size,
+                                )
+
+                            cg_mode = getattr(
+                                compilation_config, "cudagraph_mode", None
+                            )
+                            use_v2_runner = bool(
+                                getattr(vllm_config, "use_v2_model_runner", True)
+                            )
+                            mrv1_multiple_of = (
+                                max(decode_query_len, tp_size)
+                                if sp_enabled
+                                else decode_query_len
+                            )
+                            mrv1_valid_multiple = (
+                                mrv1_multiple_of > 1
+                                and mrv1_multiple_of % decode_query_len == 0
+                                and (not sp_enabled or mrv1_multiple_of % tp_size == 0)
+                            )
+                            if (
+                                filtered
+                                and not use_v2_runner
+                                and cg_mode is not None
+                                and cg_mode.decode_mode() == CUDAGraphMode.FULL
+                                and mrv1_valid_multiple
+                                and max(filtered) < mrv1_multiple_of
+                            ):
+                                # MRV1 adjust_cudagraph_sizes_for_spec_decode() rounds
+                                # capture sizes up to a multiple of mrv1_multiple_of
+                                # and raises if none fits <= max_cudagraph_capture_size.
+                                if cg_mode.has_piecewise_cudagraphs():
+                                    logger.info(
+                                        "IluPlatform: downgrading cudagraph_mode %s -> "
+                                        "PIECEWISE for VLLM_ILU_FP8_MOE_NATIVE "
+                                        "(MRV1 max clamped size %d < decode multiple %d)",
+                                        cg_mode.name,
+                                        max(filtered),
+                                        mrv1_multiple_of,
+                                    )
+                                    compilation_config.cudagraph_mode = (
+                                        CUDAGraphMode.PIECEWISE
+                                    )
+                                else:
+                                    logger.info(
+                                        "IluPlatform: disabling CUDA graphs (%s -> NONE) "
+                                        "for VLLM_ILU_FP8_MOE_NATIVE "
+                                        "(MRV1 max clamped size %d < decode multiple %d)",
+                                        cg_mode.name,
+                                        max(filtered),
+                                        mrv1_multiple_of,
+                                    )
+                                    filtered = []
+                                    compilation_config.cudagraph_mode = (
+                                        CUDAGraphMode.NONE
+                                    )
+
+                            dropped = set(old_sizes) - set(filtered)
+                            compilation_config.cudagraph_capture_sizes = filtered
+                            compilation_config.max_cudagraph_capture_size = (
+                                max(filtered) if filtered else 0
+                            )
+                            if not filtered:
+                                compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+                            compile_sizes = getattr(
+                                compilation_config, "compile_sizes", None
+                            )
+                            if isinstance(compile_sizes, list) and compile_sizes:
+                                compilation_config.compile_sizes = [
+                                    s for s in compile_sizes if s not in dropped
+                                ]
             is_glm5next = False
             if model_config is not None and cache_config is not None:
                 try:
@@ -487,6 +735,10 @@ def _make_iluvatar_platform():
             )
 
             initialize_config(vllm_config)
+
+            from vllm_iluvatar.distributed.kv_transfer import configure_kv_transfer
+
+            configure_kv_transfer(vllm_config)
 
             pc = getattr(vllm_config, "parallel_config", None)
             if pc is not None and pc.worker_cls == "vllm.v1.worker.gpu_worker.Worker":
@@ -563,6 +815,25 @@ def _make_iluvatar_platform():
 
             logger.info_once("Using %s attention backend.", backend.name)
             return backend.get_path()
+
+        @classmethod
+        def validate_environ(cls, hard_fail: bool) -> None:
+            from vllm import envs as community_envs
+
+            known = community_envs.environment_variables
+            for env in os.environ:
+                if (
+                    env.startswith("VLLM_")
+                    and env not in known
+                    and env not in envs._ILU_SCOPED_ENV_VARS
+                ):
+                    if hard_fail:
+                        raise ValueError(
+                            f"Unknown vLLM environment variable detected: {env}"
+                        )
+                    logger.warning(
+                        "Unknown vLLM environment variable detected: %s", env
+                    )
 
     IluPlatform.__name__ = "IluPlatform"
     IluPlatform.__qualname__ = "IluPlatform"

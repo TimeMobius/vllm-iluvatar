@@ -2,9 +2,9 @@
 #
 # Builds the vllm_iluvatar._C extension that registers vLLM-community-signature
 # torch.ops._C operators (rms_norm / weak_ref_tensor /
-# get_cuda_view_from_cpu_tensor). rms_norm calls ixformer::infer::rms_norm from
-# libixformer.so (linked via FindIXFORMER); the two tensor-view ops are
-# self-contained.
+# get_cuda_view_from_cpu_tensor) and torch.ops._C_cuda_utils device-attribute
+# queries. rms_norm calls ixformer::infer::rms_norm from libixformer.so (linked
+# via FindIXFORMER); the tensor-view and cuda_utils ops are self-contained.
 #
 # Patterns (torch detection, ivcore arch, MODULE target, PREFIX "") mirror the
 # reference vllm_iluvatar repo CMakeLists; only the source set and the ixformer
@@ -37,7 +37,7 @@ set(CMAKE_CUDA_RUNTIME_LIBRARY NONE)
 list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(FindCOREXCOMPILER)
 
-project(vllm_iluvatar_extensions LANGUAGES CXX CUDA)
+project(vllm_iluvatar_extensions LANGUAGES C CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -104,6 +104,7 @@ file(GLOB_RECURSE VLLM_ILUVATAR_EXT_SRC CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/csrc/*.cc"
   "${CMAKE_CURRENT_SOURCE_DIR}/csrc/*.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/csrc/*.cu")
+list(FILTER VLLM_ILUVATAR_EXT_SRC EXCLUDE REGEX "/csrc/preload/")
 
 add_library(_C MODULE ${VLLM_ILUVATAR_EXT_SRC})
 
@@ -167,3 +168,19 @@ endif()
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/AddCommitInfo.cmake)
 AddCommitInfo(_C)
+
+# --- LD_PRELOAD SmallPool cudaMalloc tail-pad library ---------------------
+find_package(Threads REQUIRED)
+
+add_library(ilu_malloc_tail_pad SHARED
+  "${CMAKE_CURRENT_SOURCE_DIR}/csrc/preload/malloc_tail_pad.c")
+
+target_compile_options(ilu_malloc_tail_pad PRIVATE -O2 -Wall -Wextra)
+target_link_options(ilu_malloc_tail_pad PRIVATE
+  "LINKER:--version-script,${CMAKE_CURRENT_SOURCE_DIR}/csrc/preload/cudart.ver")
+target_link_libraries(ilu_malloc_tail_pad PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+
+if(CMAKE_LIBRARY_OUTPUT_DIRECTORY)
+  set_target_properties(ilu_malloc_tail_pad PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
+endif()

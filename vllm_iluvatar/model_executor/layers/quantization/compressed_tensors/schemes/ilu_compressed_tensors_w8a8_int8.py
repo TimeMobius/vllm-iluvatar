@@ -771,7 +771,7 @@ class IluW8A8OnlineLinearMethod(LinearMethodBase):
         output = self.scheme.apply_weights(layer, flat, bias=None)
         tail = None
         if self.quantized_rows is not None:
-            if flat.is_cuda and self.scheme.arch == "ivcore30":
+            if flat.is_cuda and self.scheme.arch in ("ivcore30", "ivcore11"):
                 tail = ixf_ops.linear(flat, layer.bf16_tail_weight)
             else:
                 tail = torch.nn.functional.linear(flat, layer.bf16_tail_weight)

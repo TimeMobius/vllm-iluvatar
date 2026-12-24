@@ -10,12 +10,17 @@ from dataclasses import dataclass
 
 import torch
 
+from vllm_iluvatar.config.ilu_compute import validate_moe_quant_method
 from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
     MoEWeightSpec,
 )
 
 from .paired_moe_loader import ExpertUploadBuffer as Mxfp4UploadBuffer  # noqa: F401
-from .paired_moe_loader import PairedMoEWeightLoader, _native_converter
+from .paired_moe_loader import (
+    PairedMoEWeightLoader,
+    _native_converter,
+    require_quant_method_converter,
+)
 
 
 @dataclass(frozen=True)
@@ -29,6 +34,7 @@ class Mxfp4LoadSpec:
     w2_k_padded: int | None = None
     w13_k_padded: int | None = None
     w2_n_padded: int | None = None
+    quant_method: str = "legacy"
 
     @property
     def source_intermediate(self):
@@ -211,6 +217,11 @@ class Mxfp4ToW4A8Loader(Mxfp4WeightLoader):
             target,
             target_scale,
             weight_format=self.weight_format,
+            **(
+                {"quant_method": self.load_spec.quant_method}
+                if self.load_spec.quant_method != "legacy"
+                else {}
+            ),
             backend="ixformer_native",
         )
 
@@ -239,6 +250,33 @@ class Mxfp4ToIxMMFP4FP8Loader(Mxfp4WeightLoader):
         )
 
 
+class Mxfp4ToIxMMMXFP4FP8Loader(Mxfp4WeightLoader):
+    source_alignment = 64
+
+    def convert_shard(self, weight, scale, target, target_scale):
+        from ixformer.inference import functions as ops
+
+        ops.pack_mxfp4_for_ixmm(weight, scale, target, target_scale)
+
+
+def validate_mxfp4_quant_method(weight_spec, quant_method):
+    validate_moe_quant_method("MXFP4", weight_spec.format_id, quant_method)
+
+
+def _require_quant_method_converter(weight_format: str):
+    converter = require_quant_method_converter(
+        "mxfp4_to_w4a8", converter_fn=_native_converter("mxfp4_to_w4a8")
+    )
+    supported = getattr(converter, "direct_quant_formats", ("ixinfer_nn",))
+    if weight_format not in supported:
+        raise RuntimeError(
+            f"MXFP4 non-legacy quantization for weight_format={weight_format!r} "
+            f"is not supported by the installed ixformer mxfp4_to_w4a8 "
+            f"(supports {tuple(sorted(supported))}); "
+            "upgrade ixformer before loading weights"
+        )
+
+
 def make_mxfp4_loader(weight_spec, load_spec):
     # Match complete semantic contracts, not just a shared TN/NN spelling.
     if weight_spec.format_id == "ixinfer_w4a8_nn_v1" and load_spec.tp_size != 1:
@@ -262,8 +300,19 @@ def make_mxfp4_loader(weight_spec, load_spec):
             "ixmm_nn",
             MoEWeightSpec("ixmm_w4a8_nn", "NN", torch.int8),
         ),
+        "ixmm_mxfp4fp8": (
+            Mxfp4ToIxMMMXFP4FP8Loader,
+            MoEWeightSpec(
+                "ixmm_mxfp4fp8",
+                "mxfp4fp8",
+                torch.uint8,
+                torch.uint8,
+                scale_group_size=32,
+                alignment=64,
+            ),
+        ),
         "ixmm_fp4fp8": (
-            None,
+            Mxfp4ToIxMMFP4FP8Loader,
             MoEWeightSpec(
                 "ixmm_fp4fp8", "fp4fp8", torch.uint8, scale_group_size=256, alignment=32
             ),
@@ -272,7 +321,10 @@ def make_mxfp4_loader(weight_spec, load_spec):
     entry = contracts.get(weight_spec.format_id)
     if entry is None or entry[1] != weight_spec:
         raise ValueError(f"No MXFP4 loader for weight contract {weight_spec}")
-    weight_format, _ = entry
-    if weight_format is None:
-        return Mxfp4ToIxMMFP4FP8Loader(weight_spec, load_spec)
-    return Mxfp4ToW4A8Loader(weight_spec, load_spec, weight_format)
+    validate_mxfp4_quant_method(weight_spec, load_spec.quant_method)
+    converter, _ = entry
+    if load_spec.quant_method != "legacy" and isinstance(converter, str):
+        _require_quant_method_converter(converter)
+    if isinstance(converter, str):
+        return Mxfp4ToW4A8Loader(weight_spec, load_spec, converter)
+    return converter(weight_spec, load_spec)

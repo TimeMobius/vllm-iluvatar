@@ -93,8 +93,9 @@ def _corex30_available() -> bool:
     return device_arch == "ivcore30"
 
 
+COREX30_AVAILABLE = _corex30_available()
 requires_corex30 = pytest.mark.skipif(
-    not _corex30_available(),
+    not COREX30_AVAILABLE,
     reason="requires a CoreX30 device",
 )
 
@@ -155,3 +156,27 @@ def default_vllm_config():
     config = VllmConfig()
     with set_current_vllm_config(config):
         yield config
+
+
+@pytest.fixture(scope="module")
+def upstream_schedule() -> str:
+    """Read the installed schedule source even after runtime patching."""
+    import ast
+    import inspect
+
+    from vllm.v1.core.sched import scheduler as community
+
+    # Other tests may already have installed an exec-generated schedule.
+    # Start with the actual pinned source without mutating the live class.
+    source = inspect.getsource(community)
+    cls = next(
+        node
+        for node in ast.parse(source).body
+        if isinstance(node, ast.ClassDef) and node.name == "Scheduler"
+    )
+    method = next(
+        node
+        for node in cls.body
+        if isinstance(node, ast.FunctionDef) and node.name == "schedule"
+    )
+    return ast.get_source_segment(source, method, padded=True)

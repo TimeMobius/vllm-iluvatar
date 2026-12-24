@@ -28,6 +28,7 @@ from vllm_iluvatar import envs
 
 from .attention import (
     IluGlm5NextMLAAttention,
+    glm5next_index_group_builder,
     glm5next_topk_buffer_width,
     prepare_indexer_projection_weights,
 )
@@ -99,6 +100,9 @@ class IluGlm5NextMultiTokenPredictorLayer(Glm5NextMultiTokenPredictorLayer):
             prefix=prefix,
             topk_indices_buffer=topk_indices_buffer,
             is_mtp_layer=True,
+            index_group_builder=glm5next_index_group_builder(
+                vllm_config, topk_indices_buffer
+            ),
         )
         self.eh_proj = IluGlm5NextEhProj(self.eh_proj)
 
@@ -168,6 +172,9 @@ class IluGlm5NextMultiTokenPredictor(Glm5NextMultiTokenPredictor):
 
 
 class IluGlm5NextMTP(Glm5NextMTP, SupportsPP):
+    # Validated for TP>1 in-graph local argmax via IluLogitsProcessor on ivcore11.
+    supports_in_graph_local_argmax: bool = True
+
     def process_weights_after_loading(self) -> None:
         prepare_indexer_projection_weights(self)
 

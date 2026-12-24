@@ -4,12 +4,12 @@
 from __future__ import annotations
 
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from vllm_iluvatar.ilu_patch.general_patches import patch_kv_cache_interface
+from vllm_iluvatar.ilu_patch.general_patches.kv_cache import patch_kv_cache_interface
 
 
 def _setup_modules(monkeypatch, *, flash_quant_type: str, mla_quant_type: str):
@@ -175,6 +175,7 @@ def test_patch_wires_properties(monkeypatch, flash_quant_type, mla_quant_type):
     else:
         assert not hasattr(modules.mla, "scale_page_size_bytes")
 
-    assert "scale_size" in set(modules.tensor.__dataclass_fields__)
+    assert modules.tensor(size=128).scale_size == 0
     tensor = modules.tensor(size=128, scale_size=32)
-    assert tensor.scale_size == 32
+    assert asdict(tensor) == {"size": 128, "scale_size": 32}
+    assert replace(tensor, size=256).scale_size == 32

@@ -83,7 +83,7 @@ class OnchipChecker:
     def enabled() -> bool:
         import vllm.envs as envs
 
-        return bool(envs.VLLM_ILU_ONCHIP_CHECK)
+        return envs.VLLM_ILU_ONCHIP_CHECK
 
     def _load_native(self) -> Any:
         if self._native is None:
@@ -173,7 +173,7 @@ class OnchipChecker:
         self._local_rank = local_rank
         self._logical_device = logical_device
         self._physical_gpu = physical_gpu
-        level_mask = int(envs.VLLM_ILU_ONCHIP_CHECK_LEVEL_MASK)
+        level_mask = envs.VLLM_ILU_ONCHIP_CHECK_LEVEL_MASK
         if not 0 <= level_mask <= 0xF:
             raise WorkerHealthCheckError(
                 f"VLLM_ILU_ONCHIP_CHECK_LEVEL_MASK must be between 0 and 15, "
@@ -264,17 +264,6 @@ class OnchipChecker:
             f"({self._device_context()}): "
             f"{self._format_result(result)}"
         )
-
-    def check_shutdown(self) -> None:
-        if not self.enabled() or not self._initialized:
-            return
-        result = self._run()
-        if result.status is not OnchipStatus.OK:
-            logger.error(
-                "Worker health shutdown check (%s): %s",
-                self._device_context(),
-                self._format_result(result),
-            )
 
     def free(self) -> None:
         if self._native is None or not self._initialized:

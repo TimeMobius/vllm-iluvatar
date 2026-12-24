@@ -29,7 +29,6 @@ import copy
 import inspect
 import json
 import math
-import os
 from functools import cache, lru_cache
 from typing import cast
 
@@ -58,10 +57,11 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.platforms import current_platform
 from vllm.v1.attention.backend import AttentionBackend, AttentionType
+from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
 from vllm.v1.attention.selector import get_attn_backend
-from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 
-from vllm_iluvatar.envs import _ILU_CANONICAL_ONLY_ENV_VARS
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.ilu_util.arch import cuda_arch, is_ivcore30
 from vllm_iluvatar.model_executor.layers.sparse_attn_indexer import (
     IluSparseAttnIndexer,
@@ -70,6 +70,15 @@ from vllm_iluvatar.models.deepseek_v32.attention import IluDeepseekV32IndexerCac
 from vllm_iluvatar.models.hy_v4.fp8_indexer import (
     HYV4Fp8IndexerCache,
     hy4_fp8_indexer_forward,
+)
+from vllm_iluvatar.v1.attention.backends.mla.hisparse_helper import (
+    notify_logical_topk_ready_if_hisparse,
+)
+from vllm_iluvatar.v1.attention.backends.mla.index_group import (
+    GLM_DSA_FP8_ROW_BYTES as _HYV4_DSA_FP8_ROW_BYTES,
+)
+from vllm_iluvatar.v1.attention.backends.mla.index_group import (
+    kv_spec_index_group_leader,
 )
 
 from .topk_index_cache import HYV4TopkIndexCache
@@ -83,7 +92,6 @@ _SPARSE_LAYER_TYPES = (
     "indexed_attention",
 )
 _WEIGHT_LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
-_HYV4_DSA_FP8_ROW_BYTES = 640
 _HYV4_DSA_FP8_E4M3_MAX = 448.0
 _HYV4_DSA_FP8_CACHE_DTYPES = ("fp8", "fp8_e4m3")
 _MLA_KV_FUSE_LOGGED = False
@@ -184,7 +192,7 @@ def build_hy4_ropes(
         # Host metadata is created once, outside forward/capture. Do not make
         # it a buffer: Module.to(cuda) must not move it to the device.
         if (
-            _ILU_CANONICAL_ONLY_ENV_VARS["VLLM_ILU_HYV4_NATIVE_MROPE"]()
+            ilu_envs.VLLM_ILU_HYV4_NATIVE_MROPE
             and len(section) == 3
             and sum(section) == head_size // 2
         ):
@@ -219,13 +227,13 @@ def _load_hyv4_fp8_kv_scale_table(path: str) -> dict[str, float]:
 
 
 def _resolve_hyv4_fp8_kv_scale(prefix: str) -> tuple[float | None, str]:
-    scale_env = os.environ.get("VLLM_ILU_HYV4_DSA_FP8_KV_SCALE", "")
-    if scale_env.strip():
+    scale_env = ilu_envs.VLLM_ILU_HYV4_DSA_FP8_KV_SCALE
+    if scale_env:
         return float(scale_env), "VLLM_ILU_HYV4_DSA_FP8_KV_SCALE"
 
-    path = os.environ.get("VLLM_ILU_HYV4_DSA_FP8_KV_SCALE_PATH", "")
-    if path.strip():
-        table = _load_hyv4_fp8_kv_scale_table(path.strip())
+    path = ilu_envs.VLLM_ILU_HYV4_DSA_FP8_KV_SCALE_PATH
+    if path:
+        table = _load_hyv4_fp8_kv_scale_table(path)
         candidates = [
             prefix,
             prefix.removeprefix("model."),
@@ -370,7 +378,7 @@ class HYV4MLAAttentionLayer(MLAAttention):
         kv_lora_rank = getattr(self, "kv_lora_rank", None)
         v_head_dim = getattr(self, "v_head_dim", None)
         self.fuse_v_up = (
-            _ILU_CANONICAL_ONLY_ENV_VARS["VLLM_ILU_HYV4_FUSE_KV_UP"]()
+            ilu_envs.VLLM_ILU_HYV4_FUSE_KV_UP
             and is_ivcore30()
             and (
                 kv_lora_rank is None
@@ -389,10 +397,7 @@ class HYV4MLAAttentionLayer(MLAAttention):
         )
         # Folding the gate is separable from running v-up in FP8, which keeps
         # the two halves of this change independently switchable.
-        self.fuse_gate = (
-            self.fuse_v_up
-            and _ILU_CANONICAL_ONLY_ENV_VARS["VLLM_ILU_HYV4_FUSE_KV_UP_GATE"]()
-        )
+        self.fuse_gate = self.fuse_v_up and ilu_envs.VLLM_ILU_HYV4_FUSE_KV_UP_GATE
         self.W_UV_FP8: torch.Tensor | None = None
         self.W_UV_FP8_S: torch.Tensor | None = None
         # Gate logits for the current token batch, handed over by the attention
@@ -602,7 +607,11 @@ class HYV4MLAAttentionLayer(MLAAttention):
                 head_size=_HYV4_DSA_FP8_ROW_BYTES,
                 dtype=torch.uint8,
                 cache_dtype_str="fp8",
+                cache_role=SparseCacheRole.SPARSE,
                 non_causal_multi_token_decode=self.non_causal_multi_token_decode,
+                is_index_group_leader=kv_spec_index_group_leader(
+                    vllm_config, self.indexer is not None
+                ),
             )
         return super().get_kv_cache_spec(vllm_config)
 
@@ -888,6 +897,7 @@ class HYV4MLAAttention(nn.Module):
         topk_indices_buffer: torch.Tensor | None = None,
         layer_idx: int = 0,
         topk_index_cache: HYV4TopkIndexCache | None = None,
+        index_group_builder: SparseMLAIndexGroupBuilder | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -1102,6 +1112,19 @@ class HYV4MLAAttention(nn.Module):
             # layer derived from it (see ``topk_index_cache``).
             extra_impl_args["topk_index_cache"] = topk_index_cache
             extra_impl_args["reuses_topk_indices"] = self.skip_topk
+        # HiSparse read path lives only on HYV4FlashMLASparseImpl. Without a
+        # sink-capable backend the layer falls back to IluFlashMLASparseImpl,
+        # which would treat the host pool as a GPU cache.
+        if (
+            self.is_sparse
+            and sink_backend is None
+            and get_current_vllm_config().attention_config.hisparse_config is not None
+        ):
+            raise ValueError(
+                "HiSparse on HYV4 requires learnable_sink=True and a "
+                "sink-capable sparse MLA backend (HYV4FlashMLASparse*). "
+                f"Got learnable_sink={self.learnable_sink}, sink_backend=None."
+            )
         self.mla_attn = HYV4MLAAttentionLayer(
             num_heads=self.num_local_heads,
             scale=self.scaling,
@@ -1117,6 +1140,7 @@ class HYV4MLAAttention(nn.Module):
             use_sparse=self.is_sparse,
             indexer=self.indexer,
             topk_indices_buffer=topk_indices_buffer,
+            index_group_builder=index_group_builder,
             attn_backend=sink_backend,
             **extra_impl_args,
         )
@@ -1333,7 +1357,7 @@ class HYV4MLAAttention(nn.Module):
         positions: torch.Tensor,
     ) -> bool:
         global _MLA_KV_FUSE_LOGGED
-        if not _ILU_CANONICAL_ONLY_ENV_VARS["VLLM_ILU_HYV4_FUSE_MLA_KV"]():
+        if not ilu_envs.VLLM_ILU_HYV4_FUSE_MLA_KV:
             return False
         if cuda_arch() not in ("ivcore11", "ivcore30"):
             return False
@@ -1350,6 +1374,10 @@ class HYV4MLAAttention(nn.Module):
         # ranks before do_kv_cache_update. This fused insert bypasses that path,
         # so it would cache only the local shard. Let the gather path run.
         if getattr(impl, "pcp_world_size", 1) > 1:
+            return False
+        # HiSparse: community update_kv_cache uses write_target resident slots;
+        # fused insert writes self.mla_attn.kv_cache with host slot_mapping.
+        if getattr(self.mla_attn, "hisparse_cache", None) is not None:
             return False
         if not getattr(impl, "_fp8_kv_scale_frozen", False):
             return False
@@ -1516,7 +1544,7 @@ class HYV4MLAAttention(nn.Module):
         *,
         allow_breakable_cudagraph: bool = False,
     ) -> bool:
-        if not _ILU_CANONICAL_ONLY_ENV_VARS["VLLM_ILU_HYV4_FUSE_QA_NORM_QUANT"]():
+        if not ilu_envs.VLLM_ILU_HYV4_FUSE_QA_NORM_QUANT:
             return False
         if not allow_breakable_cudagraph and is_breakable_cudagraph_enabled():
             return False
@@ -1645,8 +1673,7 @@ class HYV4MLAAttention(nn.Module):
                 # does not need the breakable in-place contract. Return the
                 # MLAAttention buffer directly, avoiding one [T,H*V] allocation and
                 # one full copy per layer.
-                if runs_indexer:
-                    self.indexer(hidden_states, q_c, positions, self.indexer_rope_emb)
+                self._prepare_logical_topk(hidden_states, q_c, positions)
                 if fused_gate:
                     self.mla_attn.gate_logits = None
                     self.mla_attn.gate_hidden_states = hidden_states
@@ -1701,6 +1728,18 @@ class HYV4MLAAttention(nn.Module):
         out, _ = self.o_proj(attn_out)
         return out
 
+    def _prepare_logical_topk(
+        self,
+        hidden_states: torch.Tensor,
+        q_c: torch.Tensor | None,
+        positions: torch.Tensor,
+    ) -> None:
+        if self.indexer is None or not self.is_sparse:
+            return
+        if not self.skip_topk:
+            self.indexer(hidden_states, q_c, positions, self.indexer_rope_emb)
+        notify_logical_topk_ready_if_hisparse(self.mla_attn)
+
     @eager_break_during_capture
     def _indexer_and_attn(
         self,
@@ -1719,8 +1758,7 @@ class HYV4MLAAttention(nn.Module):
         break each) also means the attention inputs never have to survive a
         capture-segment boundary.
         """
-        if self.indexer is not None and self.is_sparse and not self.skip_topk:
-            self.indexer(hidden_states, q_c, positions, self.indexer_rope_emb)
+        self._prepare_logical_topk(hidden_states, q_c, positions)
         out.copy_(
             self.mla_attn(
                 q,

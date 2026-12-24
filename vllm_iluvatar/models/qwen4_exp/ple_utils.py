@@ -28,7 +28,7 @@ def ple_conv_window_state_shape(
     state_len = (int(text_config.ple_conv_kernel_size) - 1) * int(
         text_config.ngram_size
     )
-    return channels, state_len
+    return channels, state_len + getattr(vllm_config, "num_speculative_tokens", 0)
 
 
 @dataclass(frozen=True)
@@ -76,6 +76,8 @@ def copy_ple_embedding_shard_(
 ) -> int:
     """Copy overlapping TP rows, deriving per-row scales for native input."""
 
+    destination = getattr(destination, "_ple_host_data", destination)
+    destination_scale = getattr(destination_scale, "_ple_host_data", destination_scale)
     if destination.ndim == 0 or loaded_weight.ndim != destination.ndim:
         raise ValueError("destination and loaded weight must have matching ranks")
     if destination.shape[1:] != loaded_weight.shape[1:]:

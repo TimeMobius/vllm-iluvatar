@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import os
 import queue
 import threading
 from collections import defaultdict
@@ -20,6 +19,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
+from vllm_iluvatar import envs as ilu_envs
+
 from ..ilu_nixl_common.dsv41 import resolve_dsv41_layout, validate_decode_pp_split
 from ..ilu_nixl_common.types import (
     HmaTransferRoute as _HmaTransferRoute,
@@ -34,7 +35,6 @@ from .pp_utils import infer_pp_split
 from .registration_mixin import (
     _SEMANTIC_COMPAT_BACKEND,
     IluNixlRegistrationMixin,
-    _BlocksFirstTopologyBackend,
 )
 from .stats import IluNixlKVConnectorStats
 from .xfer_plan_mixin import IluNixlXferPlanMixin, _CompiledDescBucket
@@ -147,14 +147,25 @@ class IluNixlWorkerMixin(
         self._consumer_disconnect_grace = float(
             30.0 if get_extra is None else get_extra("consumer_disconnect_grace", 30.0)
         )
+        decoder_ttl = (
+            480 if get_extra is None else get_extra("decoder_kv_blocks_ttl", 480)
+        )
+        recv_timeout_raw = (
+            decoder_ttl
+            if get_extra is None
+            else get_extra("recv_timeout", get_extra("pull_recv_timeout", decoder_ttl))
+        )
+        self._recv_timeout: float = float(recv_timeout_raw)
+        self._recv_deadlines: dict[str, float] = {}
         io_thread_cfg = (
             True if get_extra is None else get_extra("enable_ilu_io_thread", True)
         )
-        env_io = os.environ.get("VLLM_ILU_NIXL_IO_THREAD")
+        if ilu_envs.is_set("VLLM_ILU_NIXL_IO_THREAD"):
+            io_enabled = ilu_envs.VLLM_ILU_NIXL_IO_THREAD
+        else:
+            io_enabled = str(io_thread_cfg).lower() not in ("0", "false", "no")
         self._io_thread_enabled = (
-            str(env_io if env_io is not None else io_thread_cfg).lower()
-            not in ("0", "false", "no")
-            and getattr(self, "nixl_wrapper", None) is not None
+            io_enabled and getattr(self, "nixl_wrapper", None) is not None
         )
         poll_ms_raw = (
             0.5 if get_extra is None else get_extra("ilu_io_poll_interval_ms", 0.5)
@@ -235,7 +246,6 @@ class IluNixlWorkerMixin(
 __all__ = [
     "IluNixlWorkerMixin",
     "RegionPairing",
-    "_BlocksFirstTopologyBackend",
     "_CompiledDescBucket",
     "_HmaTransferRoute",
     "_IluCompletionBatch",

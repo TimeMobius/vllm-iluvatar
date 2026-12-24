@@ -368,3 +368,482 @@ def test_mla_request_mapping_queued_mtp_graph_batches():
     torch.testing.assert_close(
         actual, torch.tensor(expected, dtype=torch.int32), rtol=0, atol=0
     )
+
+
+@pytest.mark.parametrize("compress_ratio", [1, 4])
+def test_update_draft_decode_metadata_keeps_padded_rows_zero(compress_ratio):
+    """Padded tail rows incremented by _update_draft_inputs_kernel must remain zero."""
+    from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
+        IluDeepSeekV32IndexerDecodeMetadata,
+        IluDeepseekV32IndexerMetadata,
+    )
+
+    b_cap = 8
+    builder = object.__new__(IluDeepseekV32IndexerMetadataBuilder)
+    builder._fused_glm5next_decode_metadata = False
+    builder.compress_ratio = compress_ratio
+    builder.cu_seqlens_kv_buffer = torch.zeros(
+        b_cap + 1, dtype=torch.int32, device=DEVICE
+    )
+
+    # Simulate _prepare_decode_inputs_kernel (B_live=2) followed by
+    # _update_draft_inputs_kernel incrementing all B_cap rows (padded tail -> 4).
+    qsl = torch.tensor([0, 1, 2, 2, 2, 2, 2, 2, 2], dtype=torch.int32, device=DEVICE)
+    seq_lens = torch.tensor(
+        [12, 25, 4, 4, 4, 4, 4, 4], dtype=torch.int32, device=DEVICE
+    )
+    seq_lens_snapshot = seq_lens.clone()
+    decode_seq_lens = torch.full((b_cap,), -1, dtype=torch.int32, device=DEVICE)
+    decode = IluDeepSeekV32IndexerDecodeMetadata(
+        block_table=torch.zeros((b_cap, 1), dtype=torch.int32, device=DEVICE),
+        seq_lens=decode_seq_lens,
+        decode_lens=torch.ones(b_cap, dtype=torch.int32, device=DEVICE),
+        requires_padding=False,
+        cu_seqlen_ks=torch.full((b_cap,), -1, dtype=torch.int32, device=DEVICE),
+        cu_seqlen_ke=torch.full((b_cap,), -1, dtype=torch.int32, device=DEVICE),
+        valid_lens=torch.full((b_cap,), -1, dtype=torch.int32, device=DEVICE),
+        cu_seqlens_kv=builder.cu_seqlens_kv_buffer,
+        cu_seqlens_q=qsl,
+        max_context_len=1024,
+        max_q_len=1,
+        max_kv_len=1024,
+        per_req_decode_lens=torch.ones(b_cap, dtype=torch.int32, device=DEVICE),
+    )
+    metadata = IluDeepseekV32IndexerMetadata(
+        seq_lens=seq_lens,
+        num_reqs=b_cap,
+        max_query_len=1,
+        max_seq_len=1024,
+        num_actual_tokens=b_cap,
+        query_start_loc=qsl,
+        slot_mapping=torch.zeros(b_cap, dtype=torch.int64, device=DEVICE),
+        head_dim=128,
+        block_table=None,
+        token_to_req_indices=torch.arange(b_cap, dtype=torch.int32, device=DEVICE),
+        num_states=1,
+        num_decodes=b_cap,
+        num_decode_tokens=b_cap,
+        num_prefills=0,
+        num_prefill_tokens=0,
+        prefill=None,
+        decode=decode,
+        raw_slot_mapping=None,
+    )
+
+    builder.update_draft_decode_metadata(metadata)
+    # Shared metadata.seq_lens (input_buffers.seq_lens) must never be mutated in place.
+    assert torch.equal(seq_lens, seq_lens_snapshot)
+    s0, s1 = 12 // compress_ratio, 25 // compress_ratio
+    assert decode.seq_lens.cpu().tolist() == [s0, s1, 0, 0, 0, 0, 0, 0]
+    assert builder.cu_seqlens_kv_buffer.cpu().tolist() == [
+        0,
+        s0,
+        s0 + s1,
+        s0 + s1,
+        s0 + s1,
+        s0 + s1,
+        s0 + s1,
+        s0 + s1,
+        s0 + s1,
+    ]
+    assert decode.cu_seqlen_ks.cpu().tolist() == [0, s0, 0, 0, 0, 0, 0, 0]
+    assert decode.cu_seqlen_ke.cpu().tolist() == [s0, s0 + s1, 0, 0, 0, 0, 0, 0]
+    assert decode.valid_lens.cpu().tolist() == [s0, s1, 0, 0, 0, 0, 0, 0]
+
+    if not INTERPRET:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            builder.update_draft_decode_metadata(metadata)
+        # Replay with 3 active requests and dirty padded tail seq_lens.
+        qsl.copy_(torch.tensor([0, 1, 2, 3, 3, 3, 3, 3, 3], dtype=torch.int32))
+        replay_seq = torch.tensor(
+            [16, 20, 28, 5, 5, 5, 5, 5], dtype=torch.int32, device=DEVICE
+        )
+        seq_lens.copy_(replay_seq)
+        graph.replay()
+        assert torch.equal(seq_lens, replay_seq)
+        r0, r1, r2 = 16 // compress_ratio, 20 // compress_ratio, 28 // compress_ratio
+        assert decode.seq_lens.cpu().tolist() == [r0, r1, r2, 0, 0, 0, 0, 0]
+        assert decode.cu_seqlen_ks.cpu().tolist() == [0, r0, r0 + r1, 0, 0, 0, 0, 0]
+        assert decode.cu_seqlen_ke.cpu().tolist() == [
+            r0,
+            r0 + r1,
+            r0 + r1 + r2,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+        assert decode.valid_lens.cpu().tolist() == [r0, r1, r2, 0, 0, 0, 0, 0]
+
+
+def test_update_draft_decode_metadata_rejects_aliased_seq_lens_and_non_unit_tokens():
+    from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
+        IluDeepSeekV32IndexerDecodeMetadata,
+        IluDeepseekV32IndexerMetadata,
+    )
+
+    b_cap = 4
+    builder = object.__new__(IluDeepseekV32IndexerMetadataBuilder)
+    builder._fused_glm5next_decode_metadata = False
+    builder.compress_ratio = 1
+    builder.cu_seqlens_kv_buffer = torch.zeros(
+        b_cap + 1, dtype=torch.int32, device=DEVICE
+    )
+    qsl = torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32, device=DEVICE)
+    seq_lens = torch.tensor([10, 20, 4, 4], dtype=torch.int32, device=DEVICE)
+    decode = IluDeepSeekV32IndexerDecodeMetadata(
+        block_table=torch.zeros((b_cap, 1), dtype=torch.int32, device=DEVICE),
+        seq_lens=seq_lens,
+        decode_lens=torch.ones(b_cap, dtype=torch.int32, device=DEVICE),
+        requires_padding=False,
+        cu_seqlen_ks=torch.zeros(b_cap, dtype=torch.int32, device=DEVICE),
+        cu_seqlen_ke=torch.zeros(b_cap, dtype=torch.int32, device=DEVICE),
+        valid_lens=torch.zeros(b_cap, dtype=torch.int32, device=DEVICE),
+        cu_seqlens_kv=builder.cu_seqlens_kv_buffer,
+        cu_seqlens_q=qsl,
+        max_context_len=1024,
+        max_q_len=1,
+        max_kv_len=1024,
+        per_req_decode_lens=torch.ones(b_cap, dtype=torch.int32, device=DEVICE),
+    )
+    metadata = IluDeepseekV32IndexerMetadata(
+        seq_lens=seq_lens,
+        num_reqs=b_cap,
+        max_query_len=1,
+        max_seq_len=1024,
+        num_actual_tokens=b_cap,
+        query_start_loc=qsl,
+        slot_mapping=torch.zeros(b_cap, dtype=torch.int64, device=DEVICE),
+        head_dim=128,
+        block_table=None,
+        token_to_req_indices=torch.arange(b_cap, dtype=torch.int32, device=DEVICE),
+        num_states=1,
+        num_decodes=b_cap,
+        num_decode_tokens=b_cap,
+        num_prefills=0,
+        num_prefill_tokens=0,
+        prefill=None,
+        decode=decode,
+        raw_slot_mapping=None,
+    )
+
+    with pytest.raises(ValueError, match="aliasing shared metadata.seq_lens"):
+        builder.update_draft_decode_metadata(metadata)
+    # Shared seq_lens must stay untouched on error.
+    assert seq_lens.cpu().tolist() == [10, 20, 4, 4]
+
+    # Non-unit decode tokens must raise rather than silently skipping ks/ke/valid_lens.
+    decode.seq_lens = torch.zeros_like(seq_lens)
+    metadata.num_decode_tokens = b_cap * 2
+    with pytest.raises(ValueError, match="requires 1 token per decode request"):
+        builder.update_draft_decode_metadata(metadata)
+
+
+def test_update_draft_decode_metadata_refreshes_compressed_slot_mapping():
+    from vllm.v1.attention.backends.mla.compressor_utils import (
+        get_compressed_slot_mapping,
+    )
+
+    from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
+        IluDeepSeekV32IndexerDecodeMetadata,
+        IluDeepseekV32IndexerMetadata,
+    )
+
+    b_cap = 4
+    compress_ratio = 4
+    num_states = 16
+    builder = object.__new__(IluDeepseekV32IndexerMetadataBuilder)
+    builder._fused_glm5next_decode_metadata = False
+    builder.compress_ratio = compress_ratio
+    builder.kv_cache_spec = SimpleNamespace(num_states=num_states)
+    builder.cu_seqlens_kv_buffer = torch.zeros(
+        b_cap + 1, dtype=torch.int32, device=DEVICE
+    )
+    builder.compressed_slot_mapping_buffer = torch.full(
+        (b_cap,), -1, dtype=torch.int64, device=DEVICE
+    )
+
+    qsl = torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32, device=DEVICE)
+    seq_lens = torch.tensor([8, 12, 4, 4], dtype=torch.int32, device=DEVICE)
+    block_table = torch.tensor(
+        [[2, 5], [3, 7], [-1, -1], [-1, -1]], dtype=torch.int32, device=DEVICE
+    )
+    raw_slot_mapping = torch.tensor([10, 20, -1, -1], dtype=torch.int64, device=DEVICE)
+    decode = IluDeepSeekV32IndexerDecodeMetadata(
+        block_table=block_table,
+        seq_lens=torch.full((b_cap,), -1, dtype=torch.int32, device=DEVICE),
+        decode_lens=torch.ones(b_cap, dtype=torch.int32, device=DEVICE),
+        requires_padding=False,
+        cu_seqlen_ks=torch.full((b_cap,), -1, dtype=torch.int32, device=DEVICE),
+        cu_seqlen_ke=torch.full((b_cap,), -1, dtype=torch.int32, device=DEVICE),
+        valid_lens=torch.full((b_cap,), -1, dtype=torch.int32, device=DEVICE),
+        cu_seqlens_kv=builder.cu_seqlens_kv_buffer,
+        cu_seqlens_q=qsl,
+        max_context_len=1024,
+        max_q_len=1,
+        max_kv_len=1024,
+        per_req_decode_lens=torch.ones(b_cap, dtype=torch.int32, device=DEVICE),
+    )
+    metadata = IluDeepseekV32IndexerMetadata(
+        seq_lens=seq_lens,
+        num_reqs=b_cap,
+        max_query_len=1,
+        max_seq_len=1024,
+        num_actual_tokens=2,
+        query_start_loc=qsl,
+        slot_mapping=builder.compressed_slot_mapping_buffer,
+        head_dim=128,
+        block_table=block_table,
+        token_to_req_indices=torch.arange(b_cap, dtype=torch.int32, device=DEVICE),
+        num_states=num_states,
+        num_decodes=b_cap,
+        num_decode_tokens=b_cap,
+        num_prefills=0,
+        num_prefill_tokens=0,
+        prefill=None,
+        decode=decode,
+        raw_slot_mapping=raw_slot_mapping,
+    )
+
+    builder.update_draft_decode_metadata(metadata)
+    expected = torch.full((b_cap,), -1, dtype=torch.int64, device=DEVICE)
+    get_compressed_slot_mapping(
+        metadata.num_actual_tokens,
+        raw_slot_mapping,
+        qsl,
+        seq_lens,
+        block_table.clamp(min=0),
+        num_states,
+        compress_ratio,
+        out=expected,
+    )
+    assert torch.equal(builder.compressed_slot_mapping_buffer, expected)
+
+    if not INTERPRET:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            builder.update_draft_decode_metadata(metadata)
+        seq_lens.copy_(torch.tensor([16, 20, 5, 5], dtype=torch.int32, device=DEVICE))
+        raw_slot_mapping.copy_(
+            torch.tensor([11, 21, -1, -1], dtype=torch.int64, device=DEVICE)
+        )
+        graph.replay()
+        expected_replay = torch.full((b_cap,), -1, dtype=torch.int64, device=DEVICE)
+        get_compressed_slot_mapping(
+            metadata.num_actual_tokens,
+            raw_slot_mapping,
+            qsl,
+            seq_lens,
+            block_table.clamp(min=0),
+            num_states,
+            compress_ratio,
+            out=expected_replay,
+        )
+        assert torch.equal(builder.compressed_slot_mapping_buffer, expected_replay)
+
+
+def test_kpool_tail_update_draft_decode_metadata():
+    from vllm.v1.attention.backends.mla.indexer import compute_kpool_tail_slot_mapping
+
+    from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
+        IluDeepseekV32IndexerMetadata,
+        IluKpoolTailMetadataBuilder,
+    )
+
+    b_cap = 4
+    block_size = 4
+    builder = object.__new__(IluKpoolTailMetadataBuilder)
+    builder.kv_cache_spec = SimpleNamespace(block_size=block_size)
+    slot_mapping = torch.full((b_cap,), -1, dtype=torch.int64, device=DEVICE)
+    raw_slot_mapping = torch.tensor([10, 20, -1, -1], dtype=torch.int64, device=DEVICE)
+    block_table = torch.tensor([[2], [5], [0], [0]], dtype=torch.int32, device=DEVICE)
+    qsl = torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32, device=DEVICE)
+    positions = torch.tensor([9, 15, 0, 0], dtype=torch.int64, device=DEVICE)
+
+    metadata = IluDeepseekV32IndexerMetadata(
+        seq_lens=torch.tensor([10, 16, 0, 0], dtype=torch.int32, device=DEVICE),
+        max_seq_len=1024,
+        slot_mapping=slot_mapping,
+        num_decodes=b_cap,
+        num_decode_tokens=b_cap,
+        num_prefills=0,
+        num_prefill_tokens=0,
+        num_reqs=b_cap,
+        num_actual_tokens=2,
+        positions=positions,
+        query_start_loc=qsl,
+        block_table=block_table,
+        raw_slot_mapping=raw_slot_mapping,
+    )
+
+    builder.update_draft_decode_metadata(metadata)
+    expected = compute_kpool_tail_slot_mapping(
+        raw_slot_mapping, block_table, qsl, positions, 2, b_cap, block_size
+    )
+    assert torch.equal(slot_mapping, expected)
+
+    if not INTERPRET:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            builder.update_draft_decode_metadata(metadata)
+        positions.copy_(torch.tensor([10, 16, 0, 0], dtype=torch.int64, device=DEVICE))
+        graph.replay()
+        expected_replay = compute_kpool_tail_slot_mapping(
+            raw_slot_mapping, block_table, qsl, positions, 2, b_cap, block_size
+        )
+        assert torch.equal(slot_mapping, expected_replay)
+
+
+@pytest.mark.parametrize(
+    ("arch", "expected_glm5_non_fused"),
+    [("ivcore11", True), ("ivcore30", False)],
+)
+def test_non_fused_draft_decode_metadata_update_requires_builder_opt_in(
+    monkeypatch, arch, expected_glm5_non_fused
+):
+    """Base builder stays False for non-GLM5Next models; GLM5Next subclass opts in."""
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    from vllm_iluvatar.models.glm5next.attention import (
+        IluGlm5NextIndexerBackend,
+        IluGlm5NextIndexerMetadataBuilder,
+    )
+    from vllm_iluvatar.models.glm5next.hisparse import (
+        IluHiSparsePooledIndexerBackend,
+    )
+    from vllm_iluvatar.v1.attention.backends.mla import ilu_indexer as idx_mod
+
+    assert (
+        IluGlm5NextIndexerBackend.get_builder_cls() is IluGlm5NextIndexerMetadataBuilder
+    )
+    assert (
+        IluHiSparsePooledIndexerBackend.get_builder_cls()
+        is IluGlm5NextIndexerMetadataBuilder
+    )
+
+    monkeypatch.setattr(torch, "corex_arch", arch, raising=False)
+    monkeypatch.setattr(idx_mod, "has_deep_gemm", lambda: False)
+    monkeypatch.setattr(idx_mod, "num_compute_units", lambda _dev: 32)
+    monkeypatch.setattr(idx_mod, "get_max_decode_context_len", lambda _cfg, _r: 1024)
+    monkeypatch.setattr(
+        idx_mod.AttentionMetadataBuilder,
+        "__init__",
+        lambda self, spec, layer_names, vllm_config, device: (
+            setattr(self, "kv_cache_spec", spec),
+            setattr(self, "layer_names", layer_names),
+            setattr(self, "vllm_config", vllm_config),
+            setattr(self, "device", device),
+            setattr(self, "dcp_world_size", 1),
+            setattr(self, "dcp_rank", 0),
+            setattr(self, "pcp_world_size", 1),
+            setattr(self, "pcp_rank", 0),
+            setattr(self, "cp_kv_cache_interleave_size", 1),
+        )[-1]
+        and None,
+    )
+
+    spec = SimpleNamespace(
+        block_size=64,
+        tokens_per_state=4,
+        num_states=16,
+    )
+    monkeypatch.setattr(
+        idx_mod,
+        "isinstance",
+        lambda obj, cls: (
+            True if (obj is spec and cls is MLAAttentionSpec) else isinstance(obj, cls)
+        ),
+        raising=False,
+    )
+
+    def make_vllm_cfg(model_type: str):
+        return SimpleNamespace(
+            model_config=SimpleNamespace(
+                max_model_len=1024,
+                hf_config=SimpleNamespace(model_type=model_type),
+                hf_text_config=SimpleNamespace(model_type=model_type),
+            ),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=32, max_num_seqs=8),
+            speculative_config=SimpleNamespace(num_speculative_tokens=3),
+            cache_config=SimpleNamespace(block_size=64),
+            parallel_config=SimpleNamespace(
+                decode_context_parallel_size=1,
+                prefill_context_parallel_size=1,
+                cp_kv_cache_interleave_size=1,
+            ),
+        )
+
+    non_target = IluDeepseekV32IndexerMetadataBuilder(
+        spec, ["layer0"], make_vllm_cfg("deepseek_v32"), torch.device(DEVICE)
+    )
+    assert non_target._fused_glm5next_decode_metadata is False
+    assert non_target.supports_draft_decode_metadata_update is False
+
+    glm5next_builder = IluGlm5NextIndexerMetadataBuilder(
+        spec, ["layer0"], make_vllm_cfg("glm5_next"), torch.device(DEVICE)
+    )
+    expect_fused = (torch.device(DEVICE).type == "cuda") and (
+        not expected_glm5_non_fused
+    )
+    assert glm5next_builder._fused_glm5next_decode_metadata is expect_fused
+    assert glm5next_builder.supports_draft_decode_metadata_update is (not expect_fused)
+
+
+@pytest.mark.parametrize("supports_draft_update", [False, True])
+def test_decode_seq_lens_only_copies_when_draft_update_enabled(supports_draft_update):
+    """For compress_ratio==1 and DCP==1, copy seq_lens only if draft updates mutate it."""
+    builder = object.__new__(IluDeepseekV32IndexerMetadataBuilder)
+    builder.device = torch.device(DEVICE)
+    builder.dcp_world_size = 1
+    builder.dcp_rank = 0
+    builder.cp_kv_cache_interleave_size = 1
+    builder.compress_ratio = 1
+    builder.use_flattening = False
+    builder.num_speculative_tokens = 0
+    builder.supports_draft_decode_metadata_update = supports_draft_update
+    builder._fused_glm5next_decode_metadata = False
+    builder.max_decode_context_len = 64
+    builder.uniform_score_offsets = {}
+    builder.decode_lens_buffer = torch.zeros(8, dtype=torch.int32, device=DEVICE)
+    builder.per_req_decode_lens_buffer = torch.zeros(
+        8, dtype=torch.int32, device=DEVICE
+    )
+    builder.cu_seqlen_ks_buffer = torch.zeros(8, dtype=torch.int32, device=DEVICE)
+    builder.cu_seqlen_ke_buffer = torch.zeros(8, dtype=torch.int32, device=DEVICE)
+    builder.valid_lens_buffer = torch.zeros(8, dtype=torch.int32, device=DEVICE)
+    builder.decode_compressed_seq_lens_buffer = torch.zeros(
+        8, dtype=torch.int32, device=DEVICE
+    )
+    builder.cu_seqlens_kv_buffer = torch.zeros(9, dtype=torch.int32, device=DEVICE)
+    builder.cu_seqlens_q_buffer = torch.zeros(9, dtype=torch.int32, device=DEVICE)
+    builder.token_to_req_buffer = torch.zeros(8, dtype=torch.int32, device=DEVICE)
+
+    num_decodes = 3
+    seq_lens = torch.tensor([12, 20, 8], dtype=torch.int32, device=DEVICE)
+    qsl = torch.tensor([0, 1, 2, 3], dtype=torch.int32, device=DEVICE)
+    decode_lens = torch.ones(num_decodes, dtype=torch.int32, device=DEVICE)
+    common = SimpleNamespace(
+        seq_lens=seq_lens,
+        seq_lens_cpu=seq_lens.cpu(),
+        seq_lens_cpu_upper_bound=seq_lens.cpu(),
+        query_start_loc=qsl,
+        query_start_loc_cpu=qsl.cpu(),
+        block_table_tensor=torch.zeros(
+            (num_decodes, 4), dtype=torch.int32, device=DEVICE
+        ),
+        num_actual_tokens=num_decodes,
+        max_seq_len=64,
+    )
+
+    dec = builder.build_decode_metadata(common, num_decodes, decode_lens, num_decodes)
+    assert torch.equal(dec.seq_lens, seq_lens)
+    if supports_draft_update:
+        assert (
+            dec.seq_lens.data_ptr()
+            == builder.decode_compressed_seq_lens_buffer.data_ptr()
+        )
+        assert dec.seq_lens.data_ptr() != seq_lens.data_ptr()
+    else:
+        assert dec.seq_lens.data_ptr() == seq_lens.data_ptr()

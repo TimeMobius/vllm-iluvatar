@@ -2,26 +2,22 @@
 """Publish the all-ranks decode-only bit from the V2 DP sync.
 
 Corresponds to: vllm/v1/worker/gpu/dp_utils.py
-                vllm/v1/worker/gpu/cudagraph_utils.py
 Baseline : v0.31.0 (db9527a468)
 Why      : hybrid EP selects the LL decode backend from
            ``DPMetadata.all_ranks_decode_only``. The V1 coordinator publishes
            that bit; the V2 runner never calls it. 0.31 already all-reduces
            token counts inside ``sync_cudagraph_and_dp_padding`` and passes a
            per-rank ``uniform_decode`` flag, but does not store the agreed bit.
-How      : wrap the community sync and all-reduce ``uniform_decode`` on the
-           same CPU group, then ``set_last_all_ranks_decode_only``. CUDA graph
-           capture does not go through that sync, so ``capture`` publishes the
-           bit for each descriptor (``uniform_token_count == decode_query_len``).
+How      : sync publishes the rank vote. Dispatch publishes the final result
+           using the returned agreement, including single-rank and reused-sync
+           paths that bypass sync. Capture is handled by cudagraph_utils.
 Scope    : V2 DP+EP MoE forward and CUDA graph capture.
 Remove   : when community DP sync writes this bit into forward metadata.
 """
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable
-from functools import wraps
 from typing import Any
 
 import torch
@@ -36,6 +32,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 )
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 
+from vllm_iluvatar import envs
 from vllm_iluvatar.v1.worker.dp_utils import set_last_all_ranks_decode_only
 from vllm_iluvatar.v1.worker.idle_dummy_state import (
     is_idle_dummy_batch,
@@ -43,16 +40,6 @@ from vllm_iluvatar.v1.worker.idle_dummy_state import (
 )
 
 _ORIGINAL_SYNC: Callable[..., Any] | None = None
-
-
-def _is_uniform_decode(
-    cudagraph_manager: CudaGraphManager | None,
-    uniform_token_count: int | None,
-) -> bool:
-    return (
-        cudagraph_manager is not None
-        and uniform_token_count == cudagraph_manager.decode_query_len
-    )
 
 
 def _all_ranks_set(bits: torch.Tensor) -> bool:
@@ -98,7 +85,7 @@ def sync_cudagraph_and_dp_padding(
     """Community V2 DP sync, plus the all-ranks decode-only bit."""
     if _ORIGINAL_SYNC is None:
         raise RuntimeError("sync_cudagraph_and_dp_padding patch is not installed")
-    if os.environ.get("VLLM_ILU_MERGE_DP_SYNC", "1") == "1":
+    if envs.VLLM_ILU_MERGE_DP_SYNC:
         from .merged_dp_sync import sync_cudagraph_and_dp_padding as sync
     else:
         if _publish_all_ranks_decode_only(uniform_decode, dp_size, dp_rank):
@@ -125,29 +112,6 @@ def sync_cudagraph_and_dp_padding(
     )
 
 
-def make_capture(original: Callable[..., None]) -> Callable[..., None]:
-    """Publish decode-only state for each CUDA graph descriptor."""
-
-    @wraps(original)
-    def capture(
-        self: Any,
-        create_forward_fn: Callable[..., Any],
-        progress_bar_desc: str = "Capturing CUDA graphs",
-    ) -> None:
-        def create_forward_fn_for_desc(
-            desc: BatchExecutionDescriptor,
-            warmup: bool,
-        ) -> Any:
-            set_last_all_ranks_decode_only(
-                _is_uniform_decode(self, desc.uniform_token_count)
-            )
-            return create_forward_fn(desc, warmup=warmup)
-
-        return original(self, create_forward_fn_for_desc, progress_bar_desc)
-
-    return capture
-
-
 _ORIGINAL_DISPATCH: Callable[..., Any] | None = None
 
 
@@ -163,18 +127,18 @@ def dispatch_cg_and_sync_dp(
     num_active_loras: int = 0,
     parallel_config: ParallelConfig | None = None,
     allow_ubatching: bool = False,
-    uniform_decode: bool = False,
+    uniform_decode: bool | None = None,
     dp_sync: DPSyncState | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     if _ORIGINAL_DISPATCH is None:
         raise RuntimeError("dispatch_cg_and_sync_dp patch is not installed")
-    if dp_sync is not None and dp_size > 1:
-        set_last_all_ranks_decode_only(
-            dp_sync.uniform_token_count is not None
-            and uniform_token_count is not None
-            and dp_sync.uniform_token_count == uniform_token_count
+    # V2 drafters omit the local vote on reuse. Only infer it for a
+    # uniform draft batch; an explicit False must still veto decode.
+    if uniform_decode is None:
+        uniform_decode = (
+            dp_size > 1 and dp_sync is not None and uniform_token_count is not None
         )
-    return _ORIGINAL_DISPATCH(
+    batch_desc, synced = _ORIGINAL_DISPATCH(
         cudagraph_manager,
         num_reqs,
         num_tokens,
@@ -189,3 +153,15 @@ def dispatch_cg_and_sync_dp(
         uniform_decode=uniform_decode,
         dp_sync=dp_sync,
     )
+    # Use the returned agreement: a drafter can reuse the target's sync
+    # without running another collective. No work returns no sync for DP > 1.
+    if dp_size == 1:
+        decode_only = bool(uniform_decode)
+    else:
+        decode_only = bool(
+            uniform_decode
+            and synced is not None
+            and synced.uniform_token_count == uniform_token_count
+        )
+    set_last_all_ranks_decode_only(decode_only)
+    return batch_desc, synced

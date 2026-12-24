@@ -7,11 +7,17 @@ from pathlib import Path
 import pytest
 import torch
 
+from tests.conftest import requires_corex30
 from tests.mxfp4_reference import mxfp4_channel_int4, pack_ixinfer
 from vllm_iluvatar.ilu_util.arch import cuda_arch
 from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+    MoEComputeConfig,
     get_moe_backend,
+    make_moe_compute,
     select_moe_backend,
+)
+from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.mxfp4_moe import (
+    select_mxfp4_compute,
 )
 from vllm_iluvatar.model_executor.layers.quantization.common.mxfp4_loader import (
     Mxfp4LoadSpec,
@@ -111,12 +117,16 @@ def loader_for(
     width=256,
     logical=None,
     w2_k_padded=None,
+    quant_method="legacy",
 ):
     arch = "ivcore11" if backend == "ixinfer_w4a8" else "ivcore30"
     selection = select_moe_backend(arch, name=backend, layout=layout)
     spec = get_moe_backend(selection).weight_specs[layout]
     loader = make_mxfp4_loader(
-        spec, Mxfp4LoadSpec(2, 512, width, tp, rank, logical, w2_k_padded)
+        spec,
+        Mxfp4LoadSpec(
+            2, 512, width, tp, rank, logical, w2_k_padded, quant_method=quant_method
+        ),
     )
     with torch.device(device):
         loader.create_weights(layer, {})
@@ -135,23 +145,219 @@ def loader_for(
     return loader
 
 
+@requires_corex30
+@pytest.mark.parametrize("local_width", [256, 384])
+def test_per32_mxfp4_routed_expert_gemm(local_width):
+    hidden, tp = 512, 2
+    global_width = local_width * tp
+    selection = select_mxfp4_compute("ivcore30", "ixmm_mxfp4fp8")
+    compute = make_moe_compute(
+        MoEComputeConfig(hidden, local_width, 2, 6, limit=7.0), selection
+    )
+    layer = ExpertLayer()
+    loader = loader_for(
+        layer,
+        selection.name,
+        selection.layout,
+        "cuda",
+        tp=tp,
+        rank=1,
+        width=local_width,
+    )
+    generator = torch.Generator().manual_seed(43)
+    expected = {}
+    # Each group contains -1, 0, 1, 2 and one outlier of 3 in E2M1.
+    codes = torch.tensor([10, 0, 2, 4] * 7 + [10, 0, 2, 5], dtype=torch.uint8)
+    magnitude = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])
+    for expert in (4, 5):
+        for shard in ("w1", "w3", "w2"):
+            n, k = (hidden, global_width) if shard == "w2" else (global_width, hidden)
+            offsets = torch.randint(32, (n, k // 32, 1), generator=generator)
+            nibble = codes[(torch.arange(32) + offsets) % 32].flatten(1)
+            packed = nibble[:, ::2] | (nibble[:, 1::2] << 4)
+            scale = torch.randint(
+                123, 131, (n, k // 32), dtype=torch.uint8, generator=generator
+            )
+            assert deliver(layer, shard, expert, scale, scale=True)
+            assert deliver(layer, shard, expert, packed)
+            values = magnitude[(nibble & 7).long()] * torch.where(nibble < 8, 1, -1)
+            values *= torch.exp2(scale.float() - 127).repeat_interleave(32, dim=1)
+            expected[expert, shard] = (
+                values[:, local_width:] if shard == "w2" else values[local_width:]
+            )
+    weights = loader.finalize()
+    compute.validate_weights(weights)
+
+    for prefix, k in (("w13", hidden), ("w2", local_width)):
+        for rows in (32, 96):
+            # One-hot inputs sample K across scale groups in both GEMM modes.
+            columns = torch.randperm(k, generator=generator)[:rows]
+            x = torch.eye(k)[columns].to(torch.float8_e4m3fn).cuda()
+            layout = torch.tensor(
+                [[0, rows // 2, 0], [rows // 2, rows, 1]],
+                dtype=torch.int32,
+                device="cuda",
+            )
+            out = compute.gemm(
+                weights, x, torch.ones(rows, device="cuda"), prefix, layout
+            )
+            for i, expert in enumerate((4, 5)):
+                reference = (
+                    expected[expert, "w2"]
+                    if prefix == "w2"
+                    else torch.cat((expected[expert, "w1"], expected[expert, "w3"]))
+                )
+                span = slice(i * rows // 2, (i + 1) * rows // 2)
+                torch.testing.assert_close(
+                    out[span].cpu().float(), reference.T[columns[span]], rtol=0, atol=0
+                )
+
+
+@pytest.fixture
+def per32_diagonal_experts():
+    selection = select_mxfp4_compute("ivcore30", "ixmm_mxfp4fp8")
+    compute = make_moe_compute(MoEComputeConfig(512, 256, 2, 6, limit=7.0), selection)
+    layer = ExpertLayer()
+    loader = loader_for(layer, selection.name, selection.layout, "cuda")
+    diag = torch.arange(256)
+    for expert in (4, 5):
+        for shard in ("w1", "w3", "w2"):
+            n, k = (512, 256) if shard == "w2" else (256, 512)
+            codes = torch.zeros((n, k), dtype=torch.uint8)
+            codes[diag, diag] = 2  # E2M1 +1
+            # Expert 5 doubles the up projection through its UE8M0 scale.
+            exponent = 128 if expert == 5 and shard == "w3" else 127
+            scale = torch.full((n, k // 32), exponent, dtype=torch.uint8)
+            assert deliver(layer, shard, expert, codes[:, ::2] | (codes[:, 1::2] << 4))
+            assert deliver(layer, shard, expert, scale, scale=True)
+    return compute, loader.finalize()
+
+
+@requires_corex30
+def test_per32_gemm_prefers_explicit_ixmm(per32_diagonal_experts, monkeypatch):
+    from ixformer.core import config
+    from ixformer.inference.backend_registry import registry
+
+    compute, weights = per32_diagonal_experts
+    op = "group_gemm_mxfp4_fp8"
+    monkeypatch.setattr(config, "IXFORMER_KERNEL_BACKEND", f"{op}:torch")
+    resolve = registry.resolve
+    assert resolve(op) == "torch"
+    selected = []
+
+    def record_backend(name, *args, **kwargs):
+        backend = resolve(name, *args, **kwargs)
+        if name == op:
+            selected.append(backend)
+        return backend
+
+    monkeypatch.setattr(registry, "resolve", record_backend)
+    x = torch.zeros((2, 256), dtype=torch.float8_e4m3fn, device="cuda")
+    layout = torch.tensor([[0, 1], [1, 2]], dtype=torch.int32, device="cuda")
+    compute.gemm(weights, x, torch.ones(2, device="cuda"), "w2", layout)
+    assert selected == ["ixmm"]
+
+
+@requires_corex30
+def test_per32_standard_routing_and_topk(per32_diagonal_experts):
+    compute, weights = per32_diagonal_experts
+    # One live channel per token makes both per-token FP8 quantizations exact
+    # up to BF16 rounding. The two experts compute silu(x)*x and twice that.
+    x = torch.eye(4, 512, dtype=torch.bfloat16, device="cuda")
+    x *= torch.tensor([1, -1, 2, -2], device="cuda")[:, None]
+    ids = torch.tensor(
+        [[4, 5], [5, 4], [4, 1], [1, 5]], device="cuda", dtype=torch.int32
+    )
+    scores = torch.tensor(
+        [[0.25, 0.75], [0.25, 0.75], [0.5, 0.5], [0.5, 0.5]], device="cuda"
+    )
+    expert_map = torch.tensor([-1, -1, -1, -1, 0, 1], device="cuda", dtype=torch.int32)
+    actual = compute.run_standard(
+        x,
+        weights,
+        scores,
+        ids,
+        expert_map,
+        workspace=compute.workspace_spec(ids.numel(), x.dtype).allocate(x.device),
+    )
+    gain = torch.tensor([1.75, 1.25, 0.5, 1.0], device="cuda")
+    expected = torch.nn.functional.silu(x.float()) * x * gain[:, None]
+    torch.testing.assert_close(actual.float(), expected, rtol=0.016, atol=0)
+
+
+@requires_corex30
+def test_per32_batched_valid_rows(per32_diagonal_experts):
+    compute, weights = per32_diagonal_experts
+    capacity = 4
+    x = torch.eye(2 * capacity, 512, dtype=torch.bfloat16, device="cuda").view(
+        2, capacity, 512
+    )
+    x[1].neg_()
+    counts = torch.tensor([3, 1], device="cuda", dtype=torch.int32)
+    output = torch.full_like(x, torch.nan)
+    actual = compute.run_batched(
+        x,
+        weights,
+        None,
+        counts,
+        output=output,
+        workspace=compute.workspace_spec(2 * capacity, x.dtype, batched=True).allocate(
+            x.device
+        ),
+    )
+    assert actual is output
+    for expert, valid_rows in enumerate((3, 1)):
+        rows = x[expert, :valid_rows].float()
+        expected = torch.nn.functional.silu(rows) * rows * (expert + 1)
+        torch.testing.assert_close(
+            output[expert, :valid_rows].float(), expected, rtol=0.016, atol=0
+        )
+
+
+@requires_corex30
+def test_per32_mxfp4_loader_rejects_reserved_scale():
+    layer = ExpertLayer()
+    loader = loader_for(layer, "ixmm_mxfp4fp8", "mxfp4fp8", "cuda")
+    for expert in (4, 5):
+        for shard in ("w1", "w3", "w2"):
+            n, k = (512, 256) if shard == "w2" else (256, 512)
+            scale = torch.full((n, k // 32), 127, dtype=torch.uint8)
+            if expert == 5 and shard == "w3":
+                scale[-1, -1] = 255
+            assert deliver(
+                layer, shard, expert, torch.zeros((n, k // 2), dtype=torch.uint8)
+            )
+            assert deliver(layer, shard, expert, scale, scale=True)
+    with pytest.raises(ValueError, match="non-finite"):
+        loader.finalize()
+
+
 @pytest.mark.parametrize(
-    "backend,layout,device",
+    "backend,layout,device,method",
     [
-        ("ixinfer_w4a8", "TN", "cpu"),
-        ("ixinfer_w4a8", "NN", "cpu"),
-        ("ixinfer_w4a8", "TN", "cuda"),
-        ("ixinfer_w4a8", "NN", "cuda"),
-        ("ixmm_w4a8", "NN", "cuda"),
-        ("ixmm_fp4fp8", "fp4fp8", "cuda"),
+        ("ixinfer_w4a8", "TN", "cpu", "legacy"),
+        ("ixinfer_w4a8", "NN", "cpu", "legacy"),
+        ("ixinfer_w4a8", "TN", "cuda", "legacy"),
+        ("ixinfer_w4a8", "NN", "cuda", "legacy"),
+        ("ixmm_w4a8", "NN", "cuda", "legacy"),
+        ("ixmm_fp4fp8", "fp4fp8", "cuda", "legacy"),
+    ]
+    + [
+        (backend, layout, "cuda", method)
+        for backend, layout in (
+            ("ixinfer_w4a8", "NN"),
+            ("ixinfer_w4a8", "TN"),
+            ("ixmm_w4a8", "NN"),
+        )
+        for method in ("humming", "mse", "mse_rescaled")
     ],
 )
 @pytest.mark.parametrize("tp,rank", [(1, 0), (2, 1), (4, 3), (8, 7)])
-def test_streamed_shards_match_whole_expert(backend, layout, device, tp, rank):
+def test_streamed_shards_match_whole_expert(backend, layout, device, method, tp, rank):
     if device == "cuda":
         if not torch.cuda.is_available():
             pytest.skip("CUDA required")
-        if (backend.startswith("ixmm") and cuda_arch() != "ivcore30") or (
+        if (backend == "ixmm_fp4fp8" and cuda_arch() != "ivcore30") or (
             backend == "ixinfer_w4a8" and layout == "NN" and cuda_arch() != "ivcore11"
         ):
             pytest.skip("Unsupported device/backend combination")
@@ -164,7 +370,9 @@ def test_streamed_shards_match_whole_expert(backend, layout, device, tp, rank):
     w2_k = {4: 640, 8: 384}[tp] if layout == "TN" and tp in (4, 8) else width
     torch.manual_seed(43)
     layer = ExpertLayer()
-    loader = loader_for(layer, backend, layout, device, tp, rank, width, logical, w2_k)
+    loader = loader_for(
+        layer, backend, layout, device, tp, rank, width, logical, w2_k, method
+    )
     pointers = {k: v.data_ptr() for k, v in layer.named_parameters()}
     sources = {}
     for shard, n, k in (
@@ -219,7 +427,23 @@ def test_streamed_shards_match_whole_expert(backend, layout, device, tp, rank):
                 )
             local.append(tensor.to(device).contiguous())
         w, s = local
-        if backend == "ixmm_fp4fp8":
+        if method != "legacy":
+            from ixformer.inference import functions as ops
+
+            actual = getattr(layer, group + "_weight")
+            expected = torch.empty_like(actual)
+            scales = torch.empty_like(getattr(layer, group + "_weight_scale"))
+            for expert in range(2):
+                ops.mxfp4_to_w4a8(
+                    w[expert],
+                    s[expert],
+                    expected[expert],
+                    scales[expert],
+                    weight_format=loader.weight_format,
+                    quant_method=method,
+                    backend="torch",
+                )
+        elif backend == "ixmm_fp4fp8":
             from ixformer.inference import functions as ops
 
             expected, scales = ops.preprocess_weight_for_ixmm(
@@ -285,6 +509,153 @@ def test_loader_rejects_different_scale_contract():
         )
 
 
+@pytest.mark.parametrize(
+    "mode,expected_fmt",
+    [
+        ("ixinfer_w4a8_nn_v2", "ixinfer_nn"),
+        ("ixinfer_w4a8_tn_v2", "ixinfer_tn"),
+        ("ixmm_w4a8_nn", "ixmm_nn"),
+    ],
+)
+@pytest.mark.parametrize("method", [None, "legacy", "humming", "mse", "mse_rescaled"])
+def test_w4a8_online_quant_method(monkeypatch, mode, expected_fmt, method):
+    from types import SimpleNamespace
+    from unittest.mock import create_autospec
+
+    from vllm_iluvatar.config import ilu_compute
+    from vllm_iluvatar.ilu_util import arch
+    from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.mxfp4_moe import (
+        make_mxfp4_method,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.common import mxfp4_loader
+    from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+        MoEComputeBindingMixin,
+    )
+
+    moe = {"mode": mode}
+    if method is not None:
+        moe["quant_method"] = method
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore11")
+    monkeypatch.setattr(
+        ilu_compute,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(additional_config={"ilu_compute": {"moe": moe}}),
+    )
+    monkeypatch.setattr(
+        MoEComputeBindingMixin,
+        "_compute_config",
+        lambda *_: MoEComputeConfig(512, 256, 1, 1),
+    )
+    layer = ExpertLayer()
+    layer.expert_map = None
+    layer.moe_config = SimpleNamespace(
+        intermediate_size_per_partition_unpadded=256,
+        hidden_dim_unpadded=512,
+        has_bias=False,
+        is_act_and_mul=True,
+        tp_size=1,
+        tp_rank=0,
+        max_capture_size=16,
+    )
+
+    def convert(
+        weight,
+        scale,
+        target,
+        target_scale,
+        *,
+        weight_format,
+        backend,
+        quant_method="legacy",
+    ):
+        pass
+
+    converter = create_autospec(convert)
+    converter.direct_quant_formats = frozenset({"ixinfer_tn", "ixinfer_nn", "ixmm_nn"})
+    monkeypatch.setattr(mxfp4_loader, "_native_converter", lambda _: converter)
+    selected = make_mxfp4_method(layer)
+    selected.create_weights(layer, 1, 512, 256, torch.bfloat16)
+    loader = selected._checkpoint_loader
+    inputs = tuple(object() for _ in range(4))
+    loader.convert_shard(*inputs)
+    kwargs = {"weight_format": expected_fmt, "backend": "ixformer_native"}
+    if method in ("mse", "humming", "mse_rescaled"):
+        kwargs["quant_method"] = method
+    converter.assert_called_once_with(*inputs, **kwargs)
+
+
+@pytest.mark.parametrize("method", ["legacy", "humming", "mse", "mse_rescaled"])
+def test_loader_checks_old_converter_before_creating_weights(monkeypatch, method):
+    from unittest.mock import create_autospec
+
+    from vllm_iluvatar.model_executor.layers.quantization.common import mxfp4_loader
+
+    def old_convert(weight, scale, target, target_scale, *, weight_format, backend):
+        pass
+
+    converter = create_autospec(old_convert)
+    monkeypatch.setattr(mxfp4_loader, "_native_converter", lambda _: converter)
+    selection = select_moe_backend("ivcore11", name="ixinfer_w4a8", layout="NN")
+    spec = get_moe_backend(selection).weight_specs["NN"]
+    load_spec = Mxfp4LoadSpec(1, 512, 256, quant_method=method)
+    if method == "legacy":
+        loader = make_mxfp4_loader(spec, load_spec)
+        inputs = tuple(object() for _ in range(4))
+        loader.convert_shard(*inputs)
+        converter.assert_called_once_with(
+            *inputs, weight_format="ixinfer_nn", backend="ixformer_native"
+        )
+    else:
+        with pytest.raises(
+            RuntimeError, match="upgrade ixformer before loading weights"
+        ):
+            make_mxfp4_loader(spec, load_spec)
+        converter.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "backend,layout,allowed",
+    [
+        ("ixinfer_w4a8", "NN", True),
+        ("ixinfer_w4a8", "TN", False),
+        ("ixmm_w4a8", "NN", False),
+    ],
+)
+def test_loader_rejects_ixformer_without_tn_or_ixmm_direct_quant_support(
+    monkeypatch, backend, layout, allowed
+):
+    from unittest.mock import create_autospec
+
+    from vllm_iluvatar.model_executor.layers.quantization.common import mxfp4_loader
+
+    def nn_only_convert(
+        weight,
+        scale,
+        target,
+        target_scale,
+        *,
+        weight_format,
+        backend,
+        quant_method="legacy",
+    ):
+        pass
+
+    converter = create_autospec(nn_only_convert)
+    monkeypatch.setattr(mxfp4_loader, "_native_converter", lambda _: converter)
+    selection = select_moe_backend("ivcore11", name=backend, layout=layout)
+    spec = get_moe_backend(selection).weight_specs[layout]
+    load_spec = Mxfp4LoadSpec(1, 512, 256, quant_method="mse_rescaled")
+    if allowed:
+        loader = make_mxfp4_loader(spec, load_spec)
+        assert loader is not None
+    else:
+        with pytest.raises(
+            RuntimeError, match="upgrade ixformer before loading weights"
+        ):
+            make_mxfp4_loader(spec, load_spec)
+        converter.assert_not_called()
+
+
 def test_native_converter_does_not_fall_back_to_torch(monkeypatch):
     from ixformer.inference.backend_registry import registry
 
@@ -297,6 +668,25 @@ def test_native_converter_does_not_fall_back_to_torch(monkeypatch):
     with pytest.raises(RuntimeError, match="requires native"):
         _native_converter("mxfp4_to_w4a8")
     _native_converter.cache_clear()
+
+
+@pytest.mark.parametrize("method", ["humming", "mse", "mse_rescaled"])
+@pytest.mark.parametrize(
+    "arch,backend,layout",
+    [
+        ("ivcore11", "ixinfer_w4a8_nn_v1", "NN"),
+        ("ivcore30", "ixmm_fp4fp8", "fp4fp8"),
+        ("ivcore30", "ixmm_mxfp4fp8", "mxfp4fp8"),
+    ],
+)
+def test_quant_method_rejects_other_weight_formats(method, arch, backend, layout):
+    selection = select_moe_backend(arch, name=backend, layout=layout)
+    spec = get_moe_backend(selection).weight_specs[layout]
+    with pytest.raises(
+        ValueError,
+        match="requires one of \\(ixinfer_w4a8_nn_v2, ixinfer_w4a8_tn_v2, ixmm_w4a8_nn\\)",
+    ):
+        make_mxfp4_loader(spec, Mxfp4LoadSpec(1, 512, 256, quant_method=method))
 
 
 @pytest.mark.parametrize(

@@ -62,6 +62,8 @@ from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
     MoEComputeBindingMixin,
     pad_online_w4a8_config,
+    validate_contiguous_expert_map,
+    validate_w4a8_tn_min_experts,
 )
 
 
@@ -80,6 +82,7 @@ class IluMxfp4MoEMethod(MoEComputeBindingMixin, Mxfp4MoEMethod):
     """
 
     compute_source = "MXFP4"
+    quant_method = "legacy"
 
     # [ILU override] Mxfp4MoEMethod.__init__ — delta: skip the parent body (it
     # calls select_deepseek_v4_mxfp4_moe_backend, which off ROCm either returns
@@ -91,7 +94,7 @@ class IluMxfp4MoEMethod(MoEComputeBindingMixin, Mxfp4MoEMethod):
     # Mirrors community ``mxfp4.py:478-489``. If that constructor grows a field
     # the asserts below will not catch it, but every consumer of a missing field
     # raises ``AttributeError`` loudly rather than computing a wrong number.
-    def __init__(self, moe: FusedMoEConfig, selection):
+    def __init__(self, moe: FusedMoEConfig, selection, *, quant_method="legacy"):
         from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
             get_moe_backend,
         )
@@ -119,12 +122,16 @@ class IluMxfp4MoEMethod(MoEComputeBindingMixin, Mxfp4MoEMethod):
         assert self.is_monolithic is False
 
         self.selection = selection
+        self.quant_method = quant_method
         self._compute = None
         self._runtime_weights = None
         self._checkpoint_loader = None
         self.ilu_compute_backend = selection.name
         self.ilu_weight_format = selection.layout
-        self.ilu_prefer_hybrid_ep = get_moe_backend(selection).prefer_hybrid_ep
+        # The HT modular kernel owns dispatch after routing selects the experts.
+        self.ilu_prefer_hybrid_ep = (
+            get_moe_backend(selection).prefer_hybrid_ep or moe.use_deepep_ht_kernels
+        )
 
     def _compute_config(self, layer):
         config = super()._compute_config(layer)
@@ -184,14 +191,8 @@ class IluMxfp4MoEMethod(MoEComputeBindingMixin, Mxfp4MoEMethod):
                     "MXFP4 streaming requires a sequential checkpoint loader"
                 )
         backend = make_moe_compute(self._compute_config(layer), self.selection)
-        if backend.requires_contiguous_experts and layer.expert_map is not None:
-            start = layer.moe_config.ep_rank * layer.local_num_experts
-            expected = torch.full_like(layer.expert_map, -1)
-            expected[start : start + layer.local_num_experts] = torch.arange(
-                layer.local_num_experts, device=expected.device, dtype=expected.dtype
-            )
-            if not torch.equal(layer.expert_map, expected):
-                raise ValueError("W4A8 compute requires contiguous expert placement")
+        validate_w4a8_tn_min_experts(self.selection, layer, num_experts, self.moe)
+        validate_contiguous_expert_map(backend, layer, num_experts, self.moe)
         source_width = self.moe.intermediate_size_per_partition_unpadded
         if source_width is None:
             source_width = intermediate_size_per_partition
@@ -207,6 +208,7 @@ class IluMxfp4MoEMethod(MoEComputeBindingMixin, Mxfp4MoEMethod):
                 backend.config.w2_k_padded,
                 backend.config.w13_k_padded,
                 backend.config.w2_n_padded,
+                quant_method=self.quant_method,
             ),
         )
         layer.params_dtype = params_dtype
@@ -227,6 +229,23 @@ class IluMxfp4MoEMethod(MoEComputeBindingMixin, Mxfp4MoEMethod):
         # graph captures the backend.
         self._bind_compute(layer, self._checkpoint_loader.finalize())
 
+        if self.moe.use_deepep_ht_kernels:
+            from vllm.model_executor.layers.fused_moe.all2all_utils import (
+                maybe_make_prepare_finalize,
+            )
+            from vllm.model_executor.layers.fused_moe.modular_kernel import (
+                FusedMoEKernel,
+            )
+
+            self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+            prepare_finalize = maybe_make_prepare_finalize(
+                self.moe, self.moe_quant_config
+            )
+            if prepare_finalize is None:
+                raise RuntimeError("DeepEP HT prepare/finalize was not initialized")
+            experts = self.select_gemm_impl(prepare_finalize, layer)
+            self.moe_kernel = FusedMoEKernel(prepare_finalize, experts)
+
 
 def select_mxfp4_compute(arch, mode="auto"):
     from vllm_iluvatar.config.ilu_compute import select_four_bit_expert_compute
@@ -239,10 +258,16 @@ def make_mxfp4_method(layer):
     from vllm.logger import init_logger
 
     from vllm_iluvatar import envs
-    from vllm_iluvatar.config.ilu_compute import compute_options
+    from vllm_iluvatar.config.ilu_compute import moe_compute_options
     from vllm_iluvatar.ilu_util.arch import cuda_arch
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        get_moe_backend,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.common.mxfp4_loader import (
+        validate_mxfp4_quant_method,
+    )
 
-    options = compute_options("moe")
+    options = moe_compute_options(source="MXFP4")
     arch = cuda_arch()
     mode = options.get("mode", "auto")
     # Checked whatever else is configured: the point is that a launch script
@@ -255,9 +280,9 @@ def make_mxfp4_method(layer):
             "to a compute backend's contract. Use ilu_compute.moe.mode to "
             "pick one."
         )
-    if not options and arch == "ivcore11":
+    if "mode" not in options and arch == "ivcore11":
         # Preserve the existing default/legacy layout override when no explicit
-        # MoE configuration is supplied. An explicit mode always takes
+        # MoE mode is supplied. An explicit mode always takes
         # precedence.
         layout = envs.VLLM_ILU_MOE_RUNTIME_LAYOUT
         if layout:
@@ -265,22 +290,27 @@ def make_mxfp4_method(layer):
                 layout, layout
             )
     selection = select_mxfp4_compute(arch, mode)
+    quant_method = options.get("quant_method", "legacy")
+    validate_mxfp4_quant_method(
+        get_moe_backend(selection).weight_specs[selection.layout], quant_method
+    )
     init_logger(__name__).info_once(
-        "MXFP4 compute: %s / %s on %s (streaming weights)",
+        "MXFP4 compute: %s / %s on %s (streaming weights, quant_method=%s)",
         selection.name,
         selection.layout,
         arch,
+        quant_method,
     )
-    return IluMxfp4MoEMethod(layer.moe_config, selection)
+    return IluMxfp4MoEMethod(layer.moe_config, selection, quant_method=quant_method)
 
 
 def select_mxfp4_method(original, runtime=None):
     """Let a validated ``ilu_quant`` conversion replace the checkpoint's method."""
-    from vllm_iluvatar.config.ilu_compute import compute_options
+    from vllm_iluvatar.config.ilu_compute import has_moe_compute_override
 
     if runtime is None:
         return original
-    if any(value != "auto" for value in compute_options("moe").values()):
+    if has_moe_compute_override():
         raise ValueError(
             "Explicit ilu_quant MoE conversion cannot be combined with "
             "ilu_compute.moe overrides yet"

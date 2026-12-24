@@ -137,9 +137,74 @@ def test_non_ixmm_backend_keeps_original_projection(monkeypatch):
 
     torch.manual_seed(83)
     layer = make_attention(True)
+    monkeypatch.setattr(kda.ilu_envs, "VLLM_ILU_GLM5NEXT_TRITON_FG_PROJ", False)
     with monkeypatch.context() as patch:
         patch.setattr(kda.ix_registry, "resolve", lambda op: "ixinfer")
         layer.process_weights_after_loading(torch.bfloat16)
     x = torch.randn(16, 256, device="cuda", dtype=torch.bfloat16)
     for a, b in zip(layer._project_qkv_and_gates(x), reference(layer, x)):
         torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+
+def test_triton_fused_fg_b_proj_accuracy_graph_and_single_compile(monkeypatch):
+    from vllm_iluvatar.models.glm5next import kda
+
+    torch.manual_seed(84)
+    layer = make_attention(True)
+    monkeypatch.setattr(kda, "is_ivcore11", lambda: True)
+    monkeypatch.setattr(kda.ilu_envs, "VLLM_ILU_GLM5NEXT_TRITON_FG_PROJ", True)
+    with monkeypatch.context() as patch:
+        patch.setattr(kda.ix_registry, "resolve", lambda op: "ixinfer")
+        layer.process_weights_after_loading(torch.bfloat16)
+    assert layer._triton_fg_b_proj_ready is True
+
+    # Runtime M must not recompile per batch size within the same BLOCK_M bucket.
+    for entry in kda._fused_fg_b_proj_kernel.device_caches.values():
+        entry[0].clear()
+    for m in (1, 2, 3, 4, 8, 16):
+        x = torch.randn(m, 256, device="cuda", dtype=torch.bfloat16)
+        actual = layer._project_qkv_and_gates(x)
+        expected = reference(layer, x)
+        for i, (a, b) in enumerate(zip(actual, expected)):
+            torch.testing.assert_close(
+                a, b, rtol=0 if i < 2 else 0.02, atol=0 if i < 2 else 0.02
+            )
+    compiled_variants = sum(
+        len(entry[0]) for entry in kda._fused_fg_b_proj_kernel.device_caches.values()
+    )
+    assert compiled_variants == 1
+
+    # Explicit env rollback switch must bypass the fused kernel cleanly.
+    x16 = torch.randn(16, 256, device="cuda", dtype=torch.bfloat16)
+    with monkeypatch.context() as patch:
+        patch.setattr(kda.ilu_envs, "VLLM_ILU_GLM5NEXT_TRITON_FG_PROJ", False)
+        for a, b in zip(layer._project_qkv_and_gates(x16), reference(layer, x16)):
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+    # Static guard cached in process_weights_after_loading: gather_output=True
+    # must disable the fused kernel and keep the exact original path.
+    layer.f_b_proj.gather_output = True
+    with monkeypatch.context() as patch:
+        patch.setattr(kda.ix_registry, "resolve", lambda op: "ixinfer")
+        layer.process_weights_after_loading(torch.bfloat16)
+    assert layer._triton_fg_b_proj_ready is False
+    for a, b in zip(layer._project_qkv_and_gates(x16), reference(layer, x16)):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
+    layer.f_b_proj.gather_output = False
+    with monkeypatch.context() as patch:
+        patch.setattr(kda.ix_registry, "resolve", lambda op: "ixinfer")
+        layer.process_weights_after_loading(torch.bfloat16)
+    assert layer._triton_fg_b_proj_ready is True
+
+    # CUDA graph capture and replay.
+    x_cg = torch.randn(17, 256, device="cuda", dtype=torch.bfloat16)
+    layer._project_qkv_and_gates(x_cg)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cg_out = layer._project_qkv_and_gates(x_cg)
+    x_cg.mul_(-0.75)
+    graph.replay()
+    for i, (a, b) in enumerate(zip(cg_out, reference(layer, x_cg))):
+        torch.testing.assert_close(
+            a, b, rtol=0 if i < 2 else 0.02, atol=0 if i < 2 else 0.02
+        )

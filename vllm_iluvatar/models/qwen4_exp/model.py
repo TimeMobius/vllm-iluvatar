@@ -4,6 +4,7 @@
 
 from collections.abc import Iterable
 from itertools import islice
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -366,6 +367,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         ple_conv_state: torch.Tensor | None,
         ple_state_indices: torch.Tensor | None,
         state_indices: torch.Tensor | None,
+        ple_starts: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         attn_hc = self.attn_hyper_connection
         if self.ple is not None:
@@ -386,6 +388,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 ngram_context,
                 ple_conv_state,
                 ple_state_indices,
+                ple_starts,
             )
 
         # Fuse a pending combine with this HC module's mix when possible.
@@ -567,14 +570,25 @@ class Qwen4ExpModel(nn.Module):
         ple_conv_state: torch.Tensor | None = None,
         ple_state_indices: torch.Tensor | None = None,
         state_indices: torch.Tensor | None = None,
+        ple_starts: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
     ) -> torch.Tensor | IntermediateTensors:
         if self.qsa_pool_carry is not None:
             # The QSA indexers sit behind an opaque attention op, so they read
             # this step's slot map off the shared carry instead of taking it as
             # an argument. Refreshing it here -- from this call's own inputs --
-            # is what keeps it in step with the batch.
-            self.qsa_pool_carry.state_indices = state_indices
+            # is what keeps it in step with the batch. The persistent buffer
+            # stays the object the draft graph captured, so a shorter view
+            # cannot shrink B out from under that graph.
+            buf = self.qsa_pool_carry.state_indices_buf
+            if state_indices is not None and buf is not None:
+                n = state_indices.shape[0]
+                buf[:n].copy_(state_indices)
+                if n < buf.shape[0]:
+                    buf[n:].fill_(-1)
+                self.qsa_pool_carry.state_indices = buf
+            else:
+                self.qsa_pool_carry.state_indices = state_indices
 
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
@@ -606,6 +620,7 @@ class Qwen4ExpModel(nn.Module):
                 ngram_context=ngram_context,
                 ple_conv_state=ple_conv_state,
                 ple_state_indices=ple_state_indices,
+                ple_starts=ple_starts,
                 state_indices=state_indices,
             )
             if deepstack_input_embeds is not None and layer_idx < len(
@@ -736,7 +751,7 @@ def _verify_supported_config(vllm_config: VllmConfig) -> None:
         raise NotImplementedError("Qwen4Exp does not support pipeline parallelism")
     if getattr(parallel_config, "enable_eplb", False):
         raise NotImplementedError("Qwen4Exp does not support EPLB")
-    if vllm_config.speculative_config is not None:
+    if not _mtp_spec_allowed(vllm_config):
         raise NotImplementedError(
             "Qwen4Exp does not support MTP or speculative decoding"
         )
@@ -751,6 +766,21 @@ def _verify_supported_config(vllm_config: VllmConfig) -> None:
     if getattr(vllm_config.cache_config, "cpu_offload_gb", 0):
         raise NotImplementedError("Qwen4Exp does not support CPU offload")
     _verify_prefix_caching_support(vllm_config)
+
+
+def _mtp_spec_allowed(vllm_config: VllmConfig) -> bool:
+    """The MTP predictor cycles through the checkpoint layers in order."""
+    spec = vllm_config.speculative_config
+    if spec is None:
+        return True
+    if getattr(spec, "method", None) != "mtp":
+        return False
+    text_config = vllm_config.model_config.hf_text_config
+    n_predict = int(getattr(text_config, "mtp_num_hidden_layers", 0) or 0)
+    num_spec = getattr(spec, "num_speculative_tokens", None)
+    if n_predict <= 0 or num_spec is None:
+        return False
+    return int(num_spec) > 0 and int(num_spec) % n_predict == 0
 
 
 def _verify_prefix_caching_support(vllm_config: VllmConfig) -> None:
@@ -930,6 +960,17 @@ class Qwen4ExpForCausalLM(
             return funcs
         return (*funcs, get_temporal_copy_spec)
 
+    def get_mamba_state_copy_funcs(self, mamba_types):
+        """Serve prefix-cache copies from this instance.
+
+        The interface method is a classmethod and calls
+        ``get_mamba_state_copy_func`` with no instance. This helper reads
+        ``self.vllm_config``, so that path crashes engine init once prefix
+        caching is on. vLLM calls the method on the model instance.
+        """
+        copy_funcs = self.get_mamba_state_copy_func()
+        return {mamba_type: copy_funcs for mamba_type in mamba_types}
+
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
@@ -961,6 +1002,12 @@ class Qwen4ExpForCausalLM(
 class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
     def get_hf_config(self) -> Qwen4ExpConfig:
         return self.ctx.get_hf_config(Qwen4ExpConfig)
+
+    def get_hf_processor(self, **kwargs: object):
+        # The checkpoint processor is Qwen4VLProcessor (trust_remote_code),
+        # not Qwen3VLProcessor. Forcing that class makes get_processor raise
+        # TypeError before an image can be read.
+        return self.ctx.get_hf_processor(**kwargs)
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -1139,6 +1186,7 @@ class Qwen4ExpForConditionalGeneration(
             ngram_context=kwargs.get("ngram_context"),
             ple_conv_state=kwargs.get("ple_conv_state"),
             ple_state_indices=kwargs.get("ple_state_indices"),
+            ple_starts=kwargs.get("ple_starts"),
             state_indices=kwargs.get("state_indices"),
             deepstack_input_embeds=deepstack_input_embeds,
         )
@@ -1182,14 +1230,23 @@ class Qwen4ExpForConditionalGeneration(
     ) -> tuple[MambaStateCopyFunc, ...]:
         return self.language_model.get_mamba_state_copy_func()
 
+    def get_mamba_state_copy_funcs(self, mamba_types):
+        """Same instance override as ``Qwen4ExpForCausalLM``."""
+        copy_funcs = self.get_mamba_state_copy_func()
+        return {mamba_type: copy_funcs for mamba_type in mamba_types}
 
-class Qwen4ExpMTP(nn.Module):
-    """MTP is gated off in this BI-V150 port."""
 
-    def __init__(self, *args, **kwargs) -> None:
-        raise NotImplementedError(
-            "Qwen4Exp MTP is disabled on this port. Run without speculative decoding."
-        )
+if TYPE_CHECKING:
+    from .mtp import Qwen4ExpMTP
+
+
+def __getattr__(name: str):
+    # Keep the registry export lazy: mtp imports the decoder classes above.
+    if name == "Qwen4ExpMTP":
+        from .mtp import Qwen4ExpMTP
+
+        return Qwen4ExpMTP
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def register_model() -> None:
@@ -1206,6 +1263,12 @@ def register_model() -> None:
             architecture,
             f"{module}:{architecture}",
         )
+    # Official BF16 checkpoints keep this architecture name. It is the same
+    # class as the renamed qwen4_exp conditional-generation model.
+    ModelRegistry.register_model(
+        "Qwen4MoeForConditionalGeneration",
+        f"{module}:Qwen4ExpForConditionalGeneration",
+    )
 
 
 __all__ = [

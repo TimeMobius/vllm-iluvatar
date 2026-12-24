@@ -4,12 +4,16 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import msgspec
 import numpy as np
 import torch
 from vllm.distributed.kv_transfer.kv_connector.utils import TransferTopology
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+    NixlBaseConnectorWorker,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     compute_nixl_compatibility_hash,
 )
@@ -23,6 +27,8 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowMLASpec,
     UniformTypeKVCacheSpecs,
 )
+
+from vllm_iluvatar.models.glm5next.state_layout import encode_state_metadata
 
 from ..ilu_nixl_common.dsv41 import (
     resolve_indexer_kv_layout_name,
@@ -75,17 +81,30 @@ class RegistrationMixin:
         return is_virtual_packed_layout(self.kv_cache_config, kv_caches)
 
     def _compute_push_compat_hash(self) -> str:
+        transfer_mode = getattr(self, "_TRANSFER_MODE", "push")
         if getattr(self, "dsv41_layout", None) is not None or getattr(
             self, "_has_mamba", False
         ):
             return compute_ilu_push_compatibility_hash(
                 self.vllm_config,
-                transfer_mode=getattr(self, "_TRANSFER_MODE", "push"),
+                transfer_mode=transfer_mode,
+            )
+        cfg = self.vllm_config
+        spec_cfg = getattr(cfg, "speculative_config", None)
+        if getattr(spec_cfg, "method", None) == "dspark":
+            # DSpark draft layers are decode-local and excluded from Push
+            # extra-layer pairing (_mtp_enabled() is False), so omit
+            # speculative_config to match a non-speculative Prefill peer.
+            cfg = SimpleNamespace(
+                model_config=getattr(cfg, "model_config", None),
+                cache_config=getattr(cfg, "cache_config", None),
+                scheduler_config=getattr(cfg, "scheduler_config", None),
+                speculative_config=None,
             )
         return compute_nixl_compatibility_hash(
-            self.vllm_config,
+            cfg,
             self.backend_name,
-            transfer_mode=getattr(self, "_TRANSFER_MODE", "push"),
+            transfer_mode=transfer_mode,
         )
 
     def _new_push_transfer_topology(self) -> TransferTopology:
@@ -129,9 +148,20 @@ class RegistrationMixin:
             if group_spec_types
             else None
         )
+        if self.kv_transfer_config.kv_role == "kv_producer":
+            from nixl._bindings import nixlRegDList
+
+            # D only sends notifications to a pure Push producer. Publishing P's
+            # memory keys here can keep its CUDA IPC allocations alive on D.
+            empty = nixlRegDList(self.nixl_wrapper.nixl_mems["VRAM"], 0)
+            published_metadata = self.nixl_wrapper.get_partial_agent_metadata(
+                empty, inc_conn_info=True
+            )
+        else:
+            published_metadata = self.nixl_wrapper.get_agent_metadata()
         agent_metadata = IluNixlPushAgentMetadata(
             engine_id=self.engine_id,
-            agent_metadata=self.nixl_wrapper.get_agent_metadata(),
+            agent_metadata=published_metadata,
             device_id=self.device_id,
             kv_caches_base_addr=(
                 self.kv_caches_base_addr[self.engine_id][self.tp_rank]
@@ -184,13 +214,28 @@ class RegistrationMixin:
             ),
             main_kv_format=main_kv_fmt,
             indexer_kv_layout=idx_kv_layout,
+            supports_sequenced_registration_ack=bool(
+                getattr(getattr(self, "_recovery", None), "limit", 0)
+            ),
+            registration_writer=not (
+                getattr(self, "_empty_producer_rank", False)
+                and self._is_predictable_empty_producer()
+            ),
             supports_remote_block_starts=True,
             group_is_ssm=group_is_ssm,
         )
         assert self.compat_hash is not None
+        spec = self.vllm_config.speculative_config
         self.xfer_handshake_metadata = IluNixlPushHandshakePayload(
+            mtp_depth=(
+                spec.num_speculative_tokens
+                if spec is not None and spec.method == "mtp"
+                else 0
+            ),
             compatibility_hash=self.compat_hash,
-            agent_metadata_bytes=msgspec.msgpack.encode(agent_metadata),
+            agent_metadata_bytes=encode_state_metadata(
+                self.vllm_config, msgspec.msgpack.encode(agent_metadata)
+            ),
             main_kv_format=main_kv_fmt,
             indexer_kv_layout=idx_kv_layout,
         )
@@ -753,17 +798,18 @@ class RegistrationMixin:
             self._start_push_writer()
             return
 
-        if getattr(self, "pp_size", 1) > 1 or getattr(
-            self, "_bypass_upstream_pp_hma_guard", False
-        ):
-            original_pp_size = self.pp_size
-            self.pp_size = 1
-            try:
-                super().register_kv_caches(active_kv_caches)
-            finally:
-                self.pp_size = original_pp_size
-        else:
-            super().register_kv_caches(active_kv_caches)
+        # The upstream push wrapper starts its writer before returning.
+        # Keep the agent on this thread until our handshake is complete.
+        original_pp_size = self.pp_size
+        self.pp_size = 1
+        try:
+            NixlBaseConnectorWorker.register_kv_caches(self, active_kv_caches)
+        finally:
+            self.pp_size = original_pp_size
+        if self._mixed_mem_types:
+            raise NotImplementedError(
+                "NixlPushConnector does not support mixed-memory KV caches"
+            )
 
         self.device_kv_caches = compute_caches
         self.layer_region_ids = getattr(
@@ -781,3 +827,4 @@ class RegistrationMixin:
         )
         self.compat_hash = self._compute_push_compat_hash()
         self._set_push_handshake_metadata()
+        self._start_push_writer()

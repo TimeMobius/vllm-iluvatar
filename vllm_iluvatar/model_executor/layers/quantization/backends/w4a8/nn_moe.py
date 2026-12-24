@@ -21,7 +21,12 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 )
 from vllm.model_executor.utils import set_weight_attrs
 
+from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
 from vllm_iluvatar.model_executor.layers.quantization.capabilities import is_ivcore30
+from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+    resolve_ep_expert_counts,
+    validate_non_empty_ep_shards,
+)
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.ilu_compressed_tensors_moe_w4a8_int8 import (
     IluCompressedTensorsW4A8Int8MoEMethod,
     _get_ilu_output_scale,
@@ -99,6 +104,24 @@ class IluW4A8NNMoEMethod(IluCompressedTensorsW4A8Int8MoEMethod):
         params_dtype,
         **extra_weight_attrs,
     ):
+        if (
+            getattr(layer, "expert_map", None) is not None
+            and getattr(layer, "expert_placement_strategy", "linear") != "linear"
+        ):
+            raise ValueError(
+                f"{type(self).__name__} EP only supports linear expert placement, "
+                f"got {layer.expert_placement_strategy!r}"
+            )
+        global_num_experts, effective_ep_size, has_ep = resolve_ep_expert_counts(
+            layer, num_experts, self.moe
+        )
+        if has_ep:
+            validate_non_empty_ep_shards(
+                global_num_experts,
+                effective_ep_size,
+                num_experts,
+                context=type(self).__name__,
+            )
         self.gemm1_info = W4A8GroupGemmInfo(
             "NN", hidden_size, 2 * intermediate_size_per_partition
         )
@@ -251,12 +274,15 @@ class IluW4A8NNMoEMethod(IluCompressedTensorsW4A8Int8MoEMethod):
     ) -> torch.Tensor:
         """NN prefill/decode for EP and non-EP inputs."""
         x, input_scale, dtype = self._unpack_input(x)
-        start = (
-            layer.moe_config.ep_rank * layer.local_num_experts
-            if layer.expert_map is not None
-            else 0
-        )
-        end = min(start + layer.local_num_experts, layer.global_num_experts)
+        if layer.expert_map is not None:
+            start, end = local_expert_range(
+                layer.global_num_experts,
+                layer.local_num_experts,
+                layer.moe_config.ep_rank,
+                getattr(layer.moe_config, "ep_size", None),
+            )
+        else:
+            start, end = 0, layer.local_num_experts
         rows = topk_ids.numel()
         group_layout = torch.empty(
             (end - start, 2), device=topk_ids.device, dtype=torch.int32
@@ -303,10 +329,26 @@ class IluW4A8NNMoEMethod(IluCompressedTensorsW4A8Int8MoEMethod):
         quantized = x
         if not fuse_quant and input_scale is None:
             quantized, input_scale = ixfops.scaled_int8_quant(x)
+        alloc_rows = rows
+        if (
+            layer.expert_map is not None
+            and rows > 32768
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            alloc_rows = int(valid_rows.item())
+            if alloc_rows == 0:
+                if shared_experts_input is not None:
+                    return shared_experts_input.to(dtype)
+                return torch.zeros(
+                    (x.shape[0], self.gemm2_info.get_n()),
+                    dtype=dtype,
+                    device=x.device,
+                )
+
         act = torch.empty(
-            (rows, self.gemm1_info.pad_k), dtype=torch.int8, device=x.device
+            (alloc_rows, self.gemm1_info.pad_k), dtype=torch.int8, device=x.device
         )
-        a_scale = torch.empty((rows,), dtype=torch.float32, device=x.device)
+        a_scale = torch.empty((alloc_rows,), dtype=torch.float32, device=x.device)
         if fuse_quant:
             ixfops.moe_expand_input_ep_dynamic_scaled_int8(
                 x, src_to_dst, act, a_scale, topk=layer.top_k
@@ -315,7 +357,7 @@ class IluW4A8NNMoEMethod(IluCompressedTensorsW4A8Int8MoEMethod):
             ixfops.moe_expand_input_ep(
                 hidden_states=quantized,
                 src_to_expert_row=src_to_dst,
-                expand_tokens=rows,
+                expand_tokens=alloc_rows,
                 topk=layer.top_k,
                 output=act,
                 output_scale=a_scale,
@@ -329,7 +371,7 @@ class IluW4A8NNMoEMethod(IluCompressedTensorsW4A8Int8MoEMethod):
             layer.w13_weight,
             layer.w13_weight_scale,
             group_layout,
-            rows,
+            alloc_rows,
             dtype,
         )
         act, a_scale = self._activation_and_quant(
@@ -347,17 +389,23 @@ class IluW4A8NNMoEMethod(IluCompressedTensorsW4A8Int8MoEMethod):
             layer.w2_weight,
             layer.w2_weight_scale,
             group_layout,
-            rows,
+            alloc_rows,
             dtype,
         )
         out = unpad_tensor(out, self.gemm2_info.get_n(), contiguous=False)
         return ixfops.moe_output_reduce_sum_ep(
             input=out,
             token_row_offsets=row_offsets,
-            weights=weights_packed,
+            weights=(
+                weights_packed[:alloc_rows] if alloc_rows != rows else weights_packed
+            ),
             scaling_factor=_get_ilu_output_scale(layer),
             extra_residual=shared_experts_input,
-            packed_to_expert_row=packed_to_expert_row,
+            packed_to_expert_row=(
+                packed_to_expert_row[:alloc_rows]
+                if alloc_rows != rows
+                else packed_to_expert_row
+            ),
         )
 
     def _group_gemm(

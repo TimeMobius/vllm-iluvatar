@@ -27,6 +27,7 @@ def _config(cache="bfloat16", **shape):
     )
     text.update(shape)
     return SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
         cache_config=SimpleNamespace(cache_dtype=cache),
         model_config=SimpleNamespace(
             dtype=torch.bfloat16, hf_text_config=SimpleNamespace(**text)
@@ -389,6 +390,7 @@ def test_glm5next_fp8_attn_config_and_compact_pools(monkeypatch):
     # Also enabled via --kv-cache-dtype fp8 when env var is unset.
     monkeypatch.delenv("VLLM_ILU_GLM5_FP8_ATTN", raising=False)
     cfg_fp8_cli = SimpleNamespace(
+        attention_config=cfg_bf16.attention_config,
         cache_config=SimpleNamespace(cache_dtype="auto", _ilu_glm5next_fp8_kv=True),
         model_config=cfg_bf16.model_config,
         parallel_config=cfg_bf16.parallel_config,
@@ -633,3 +635,187 @@ def test_glm5next_fp8_mla_e2e_layer_vs_bf16_and_cudagraph(
             fp8_layer, q, k_c, k_pe, hist_fp8, meta, out_eager, positions
         )
         torch.testing.assert_close(out_graph, out_eager, rtol=0, atol=0)
+
+
+def test_hisparse_pool4_uses_token_indices(monkeypatch):
+    from vllm_iluvatar.models.glm5next import attention as attn_mod
+
+    monkeypatch.setattr(torch, "corex_arch", "ivcore11", raising=False)
+    config = _config()
+    assert attn_mod.glm5next_topk_buffer_width(config, 2048, 4) == 512
+    config.attention_config.hisparse_config = object()
+    assert attn_mod.glm5next_topk_buffer_width(config, 2048, 4) == 2176
+
+
+def test_glm5next_hisparse_mixed_batch_reads_matching_kv_and_indices(monkeypatch):
+    from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+
+    from vllm_iluvatar.v1.attention.backends.mla import hisparse_helper
+    from vllm_iluvatar.v1.attention.backends.mla.ilu_flashmla_sparse import (
+        IluFlashMLASparseImpl,
+    )
+
+    group = object.__new__(HiSparseMLAIndexGroup)
+    logical = torch.tensor([[10], [20], [30]])
+    hot = torch.tensor([3, 4])
+    staged = torch.tensor([5, 6])
+    resident = object()
+    host = object()
+    monkeypatch.setattr(group, "cache", lambda _: resident)
+
+    def decode(g, i, topk, md):
+        assert g is group and i == 0
+        torch.testing.assert_close(topk, logical[:1])
+        return hot, torch.tensor([1]), torch.tensor([1])
+
+    def prefill(g, i, topk, md, *, host_kv, layer_cache, num_decode_tokens):
+        assert host_kv is host and layer_cache is resident and num_decode_tokens == 1
+        torch.testing.assert_close(topk, logical[1:])
+        return staged, torch.tensor([1, 0]), torch.tensor([1, 1])
+
+    monkeypatch.setattr(hisparse_helper, "hisparse_decode_kv_and_topk", decode)
+    monkeypatch.setattr(hisparse_helper, "hisparse_prefill_kv_and_topk", prefill)
+    impl = IluFlashMLASparseImpl.__new__(IluFlashMLASparseImpl)
+    impl.index_group = group
+    impl.index_group_index = 0
+    impl.topk_indices_buffer = logical
+    monkeypatch.setattr(
+        impl, "_bf16_flash_mla_kernel", lambda q, kv, idx, lens, *, backend: q + kv[idx]
+    )
+    result = impl._forward_hisparse_bf16(
+        torch.tensor([0, 10, 20]),
+        host,
+        SimpleNamespace(num_decode_tokens=1),
+        None,
+    )
+    torch.testing.assert_close(result, torch.tensor([4, 16, 25]))
+
+
+@pytest.mark.parametrize(
+    "arch,enabled,pool,expected",
+    [
+        ("Glm5NextForConditionalGeneration", True, 4, True),
+        ("Glm5NextForConditionalGeneration", False, 4, False),
+        ("Glm5NextForConditionalGeneration", True, 1, False),
+        ("HYV4ForCausalLM", True, 4, False),
+    ],
+)
+def test_pooled_hisparse_layout_scope(arch, enabled, pool, expected):
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec, SparseCacheRole
+
+    from vllm_iluvatar.ilu_patch.general_patches.models.glm5next.patch_hisparse_pooled_indexer import (
+        _uses_pooled_layout,
+    )
+
+    config = _config()
+    config.model_config.architectures = [arch]
+    config.attention_config.hisparse_config = {} if enabled else None
+    spec = MLAAttentionSpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+        cache_role=SparseCacheRole.INDEXER,
+        tokens_per_state=pool,
+    )
+    assert _uses_pooled_layout(config, {"indexer": spec}) is expected
+
+
+@pytest.mark.parametrize("enabled_first", [True, False])
+def test_pool4_hisparse_backend_isolation(enabled_first):
+    from vllm.v1.kv_cache_interface import KVCacheLayout
+    from vllm.v1.worker.utils import select_common_block_size
+
+    from vllm_iluvatar.models.glm5next.attention import (
+        IluGlm5NextIndexerBackend,
+        IluGlm5NextIndexerCache,
+        IluGlm5NextTailCache,
+        configure_pooled_mla,
+        glm5next_index_group_builder,
+    )
+    from vllm_iluvatar.models.glm5next.hisparse import (
+        Glm5NextHiSparseMLABackend,
+    )
+    from vllm_iluvatar.v1.attention.backends.mla.ilu_flashmla_sparse import (
+        IluFlashMLASparseBackend,
+    )
+    from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
+        IluDeepseekV32IndexerBackend,
+        IluKpoolTailBackend,
+    )
+
+    for enabled in (enabled_first, not enabled_first):
+        cfg = _config(index_kpool=4)
+        cfg.attention_config.hisparse_config = {} if enabled else None
+        layer = SimpleNamespace(attn_backend=IluFlashMLASparseBackend)
+        cache = SimpleNamespace(_hisparse=enabled)
+        configure_pooled_mla(layer, cfg, 1)
+        assert layer.attn_backend is IluFlashMLASparseBackend
+        configure_pooled_mla(layer, cfg, 4)
+        if not enabled:
+            assert layer.attn_backend is IluFlashMLASparseBackend
+            assert glm5next_index_group_builder(cfg, torch.zeros(1)) is None
+        idx = IluGlm5NextIndexerCache.get_attn_backend(cache)
+        tail = IluGlm5NextTailCache.get_attn_backend(cache)
+        assert select_common_block_size(256, [layer.attn_backend, idx, tail]) == (
+            128 if enabled else 64
+        )
+        if enabled:
+            assert layer.attn_backend is Glm5NextHiSparseMLABackend
+            assert KVCacheLayout.BLHNC in tail.supported_kv_cache_layouts()
+        else:
+            assert idx is IluGlm5NextIndexerBackend
+            assert issubclass(idx, IluDeepseekV32IndexerBackend)
+            assert tail is IluKpoolTailBackend
+            assert tail.supported_kv_cache_layouts() == (KVCacheLayout.LBHNC,)
+        assert IluFlashMLASparseBackend.get_supported_kernel_block_sizes() == [64]
+        assert IluDeepseekV32IndexerBackend.get_supported_kernel_block_sizes() == [64]
+
+
+def test_hisparse_resolver_preserves_pooled_storage_page():
+    from vllm.v1.kv_cache_interface import (
+        HiSparseHotSpec,
+        HiSparseResidentSpec,
+        MLAAttentionSpec,
+        SparseCacheRole,
+    )
+
+    from vllm_iluvatar.models.glm5next.attention import configure_pooled_mla
+    from vllm_iluvatar.models.glm5next.hisparse import resolve_pooled_specs
+    from vllm_iluvatar.v1.attention.backends.mla.ilu_flashmla_sparse import (
+        IluFlashMLASparseBackend,
+    )
+
+    cfg = _config(index_kpool=4)
+    cfg.attention_config.hisparse_config = SimpleNamespace(
+        device_buffer_size=None, eager_host_mirror=True
+    )
+    cfg.model_config.hf_config = SimpleNamespace(index_topk=2048)
+    layer = SimpleNamespace(attn_backend=IluFlashMLASparseBackend)
+    configure_pooled_mla(layer, cfg, 4)
+    layer.get_attn_backend = lambda: layer.attn_backend
+    specs = {
+        "mla": MLAAttentionSpec(
+            block_size=256,
+            num_kv_heads=1,
+            head_size=512,
+            dtype=torch.bfloat16,
+            cache_role=SparseCacheRole.SPARSE,
+            is_index_group_leader=True,
+        ),
+        "idx": MLAAttentionSpec(
+            block_size=256,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.bfloat16,
+            cache_role=SparseCacheRole.INDEXER,
+            tokens_per_state=4,
+            storage_block_size=256,
+        ),
+    }
+    resolved = resolve_pooled_specs(cfg, specs, {"mla": layer})
+    assert specs["mla"].block_size == 256
+    assert resolved["mla"].block_size == 128
+    assert resolved["idx"].block_size == 256
+    for kind in (HiSparseResidentSpec, HiSparseHotSpec):
+        assert [s.block_size for s in resolved.values() if isinstance(s, kind)] == [128]

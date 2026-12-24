@@ -140,6 +140,18 @@ MoE 场景的 All2All 由 `all2all.py` 提供 `NaiveAll2AllManager`（基于 all
 
 `distributed/kv_transfer/kv_connector/v1/ilu_nixl_push/` 提供 `IluNixlPushConnector`，用于 Iluvatar NIXL push 传输路径。
 
+Push 要求 Prefill 和 Decode 的 MTP 深度一致。两端可以都关闭 MTP（深度 0），也可以都启用 MTP 并设置相同的 `num_speculative_tokens`。每个 rank 在握手时上报 `mtp_depth`。对端缺少该字段或深度不一致时，连接器在注册远端 agent 前报错。P/D 两端需配套升级。
+
+GLM5Next 的 KDA 和 KPool 使用模型原生状态布局。Push 使用第 2 版 GLM 握手格式，拒绝旧版报文。即使深度相同、填充后的页大小相等，仍须核对 KDA 的 Q/K/V 分段与数据类型、KPool 尾环及其与 index 页共享存储时的逻辑归属。TP 不同时，按各端每个 rank 的卷积字节数乘以 TP 大小比较。Push 先校验所有目标 rank，再注册远端 agent。安装过程中发生异常时，清理本批新增的句柄和连接。
+
+Mooncake Store 将 GLM5Next 状态的实际形状、数据类型和卷积轴顺序纳入缓存键。布局不兼容的历史缓存无法命中，首次访问可能需要重新填充。
+
+GLM5Next 在 V2 模型执行器上用 MTP、Push Prefill 和 Mooncake Store 时，可显式设置 `VLLM_ILU_GLM5NEXT_REFRESH_EAGLE_PROOF=1`，减少 EAGLE 校验所需半页被提前淘汰后的 Store 补读。该选项默认关闭。只有各缓存组最终确认了同一命中长度，且校验页仍在缓存中、引用计数为 0 时，才将其移到空闲队列末尾。命中长度和引用计数保持原值。上游查找函数的源码不可用或指纹不匹配时，跳过优化。可用 `VLLM_ILU_GLM5NEXT_REFRESH_EAGLE_PROOF_TRACE` 限制每个调度器记录的刷新次数，默认 0，最多 128 条。
+
+纯 UCX 的 P/D 两端可在该 connector 的 `kv_connector_extra_config` 设置 `{"enable_prog_thread":false,"num_threads":0}`。此时 `nixl-push-writer` 负责推进通信，空闲时也会轮询入站登记和完成通知。使用 `MultiConnector` 时将这两个参数放在 NIXL 子 connector 内。省略参数时沿用 NIXL 后台进度。
+
+Decode 使用 `--watermark` 时，已经为其他入站 WRITE 分配 KV 的请求也占用准入水位。即使它仍在等待传输，后来的 push 请求也须给它保留生成空间。空闲 rank 的第一条长请求可使用全部可用块。
+
 注册函数放在 `distributed.kv_transfer` 包内，由 `register_general()` 的第三步 `apply_kv_transfer_registrations()` 调用。它集中使用 vLLM 官方 `KVConnectorFactory.register_connector` 注册 pull / push connector 名称，使 `--kv-transfer-config '{"kv_connector":"IluNixlConnector", ...}'`、`IluNixlPullConnector` 或 `IluNixlPushConnector` 都能解析到插件实现。各 connector 包内不再保留单独的 `nixl_patch.py` 注册入口，避免重复注册。
 
 ---
@@ -267,13 +279,13 @@ spawn worker 子进程路径:
 - **镜像树 + 同名**：override 实现文件落在与上游同路径的镜像位置、文件名与上游一致，便于逐文件对照。例：`vllm/distributed/parallel_state.py` → `vllm_iluvatar/distributed/parallel_state.py`。
 - **实现 / 接线分离**：override 实现放在上游同名 `xxx.py`（**不含 `register()`**）；`register()` + `_apply()` 接线统一放在 `ilu_patch/general_patches/` 下。实现目录保持上游镜像，接线目录集中管理。
 - **无自有实现的 patch 只写接线文件**：纯 rebind / 纯 wrapper（其覆盖逻辑只引用社区符号、无自己的实现体）没有需要镜像的实现，只在 `ilu_patch/general_patches/` 下放一个接线模块，不保留空的实现兄弟文件。例：`patch_stateless_coordinator.py`。
-- **整方法 copy 的基线快照**内联在对应接线模块内，以字符串常量（三单引号）保存社区原方法源码，与源码漂移校验放在一处。例：`general_patches/patch_parallel_state.py` 内的 `BROADCAST_TENSOR_DICT`。
+- **整方法 copy 的基线快照**内联在对应接线模块内，以字符串常量（三单引号）保存社区原方法源码，与源码漂移校验放在一处。例：`general_patches/distributed/patch_parallel_state.py` 内的 `BROADCAST_TENSOR_DICT`。
 - **模块 docstring 固定字段**：`Corresponds to`（上游文件）、`Target`（覆盖符号）、`Baseline`（社区基线 commit）、`Why`、`How`、`Scope`、`Remove`（何时可移除）；整方法 copy 在其接线模块内追加 `Fingerprint`。
 - **改动标注**：每处覆盖以 `# [ILU override] <symbol> — delta: …` 标注；整方法 copy 内的实际改动用 `# >>> ILU MODIFICATION >>>` … `# <<< ILU MODIFICATION <<<` 框出，使 delta 在大段 copy 中一眼可见。
 
 ### 4.3 register 规则
 
-- **自动发现，无需手工编排**：`ilu_patch/general_patches/` 顶层、定义了 `register()` 的模块会被 `apply_general_patches()` 自动扫描并调用（见 `ilu_patch/__init__.py`）。新增 general patch 只需新增一个接线模块，不必改编排代码。
+- **自动发现**：`apply_general_patches()` 从 `general_patches/` 递归扫描，调用普通模块的 `register()`。新增分组目录只需添加 `__init__.py`，无需修改注册器。扫描会导入子包，请保持 `__init__.py` 轻量，避免在其中注册补丁。
 - **统一形态**：接线模块的 `register()` 只委托 `general_patch.register_once(__name__, _apply, detail=…)`；patch 专属逻辑全部放进 `_apply()`，override 实现引用上游镜像实现模块（见 `ilu_patch/general_patch.py`）。
 - **写法 delta 优先**：rebind（符号重绑）> wrapper（包裹委托）> 整方法 copy。只有整方法 copy 才需在 `_apply()` 里先 `check_fingerprint`（源码漂移校验：核对内联基线快照与社区源码是否一致）+ `check_signatures`（核对签名）；delegation 型 wrapper 天然兼容，可免显式校验。
 - **传播改绑 `rebind_module_func`（覆盖模块级自由函数时用）**：`general_patch.rebind_module_func(module, name, new_obj)` 先 `setattr` 目标模块，再按对象身份遍历 `sys.modules`，把已 `from module import name` 拷走的旧引用一并替换（解决 from-import 失效；身份匹配避免误伤同名异物）。与 `patch_stateless_coordinator` 那种"类级符号重绑（`setattr` 改类）"的区别：后者改类、实例自然解析到新类；前者改的是模块函数，且必须传播到拷贝引用。
@@ -281,15 +293,33 @@ spawn worker 子进程路径:
 - **幂等**：由 `register_once` 的进程级 `_APPLIED` 集合保证，patch 模块不再各自维护幂等标志。
 - **env 开关（经 `vllm.envs` 读取）**：`VLLM_ILU_PATCH_CHECK_SIGNATURE` / `VLLM_ILU_PATCH_CHECK_FINGERPRINT`（默认开）、`VLLM_ILU_PATCH_VERBOSE`（默认关，开启则以 `INFO` 打印应用详情）。这些变量的 reader 与默认值登记在 `envs.py` 的 `_ILU_GUARD_ENV_VARS`，既供 `vllm.envs` 读取，又避免 `validate_environ()` 把它们当未知 `VLLM_` 变量告警。
 
+#### 同一个上游符号只保留一个全局 Patch 注册入口
+
+- 按上游定义位置和实际绑定对象查重。新增或移植前，查找直接赋值、`setattr`、`rebind_module_func`、装饰器和动态源码替换。已有入口时，在该处组合功能。通过同一次 rebind 同步导入别名算一次注册。单个实例的包装、不同方法和测试桩单独判断。
+- `register_once(__name__, ...)` 按模块名去重。两个模块各注册一次仍会重复改写同一符号。由一个入口保存原始实现、明确执行顺序并安装一次，禁止依赖文件扫描顺序或跨模块调用 `register()` 来拼接包装。模型专用逻辑、开关和退出条件各自保留。
+- `Scheduler.__init__` 由 `general_patches/models/patch_scheduler_init.py` 统一包装。原始初始化成功后，依次执行 `models/glm5next/eagle_proof_lru.py` 和 `models/deepseek_v41/indexer_prefix_cache.py` 的实例配置。GLM5Next 开关关闭或上游查找方法指纹不匹配时，仅跳过 GLM5Next 优化。
+- `general_patches/scheduler/patch_pp_spec_schedule.py` 独立注册 `Scheduler.update_draft_token_ids`，处理 PP 推测解码的草稿与 bonus 行对齐。调度时沿用上游的非负预算保护。
+- `Scheduler.schedule` 使用两阶段注册。扫描时，普通模块仍调用 `register()`。调度规则模块只声明 `SCHEDULE_TRANSFORM`，提供修改区间、最终校验及可选的运行时辅助函数。收集器按模块全名去重，规则仅在本次扫描有效。
+- 扫描全部根包后，按模块全名排序，将规则交给 `general_patches/scheduler/patch_schedule.py` 的 `register_schedule()`。该入口读取一次上游源码，组合各模块启用的规则。所有规则都校验最终源码，校验通过后只执行一次 `exec` 和一次方法赋值。规则可以通过 `enabled` 指定注册时的启用条件。
+- 每条规则的 `plan(source)` 都从同一份去除公共缩进的原始方法源码生成 `SourceEdit(start, end, replacement)`。字符区间为左闭右开，起止相同表示插入。区间越界、重叠、同点插入或在替换起点插入时终止注册。冲突信息包含两个规则模块、字符区间和方法内行号。相邻修改允许共存。统一入口按位置从后向前应用，最后校验完整源码。区间检查无法识别不同代码位置之间的业务冲突。
+- `scheduler/patch_dp_ready_replay.py` 将 DP 限流决策应用到远端 KV 回放。它只替换调度条件，无需注入辅助函数。
+- `kv_transfer/patch_push_watermark.py` 根据 Connector 的 `watermark_inflight_loads` 能力和缓存水位处理在途 KV 预留，支持嵌套 Connector。
+- `general_patches/models/deepseek_v41/patch_prefill_budget.py` 仅在配置 `VLLM_PP_LAYER_PARTITION` 时提供预算修改。模型实现 `models/deepseek_v41/prefill_supply.py` 仅对 DSV4.1 纯 KV Producer 分配长短请求预算，保留 FCFS、未暂停、无 LoRA 等条件。`patch_scheduler_init.py` 只为符合模型、分区和角色条件的实例包装 `_free_request`，其他实例沿用原方法。
+- `general_patches/models/deepseek_v41/patch_prefix_replay_alignment.py` 维护回放对齐的源码替换与校验。实例初始化时，`patch_scheduler_init.py` 只为符合条件的 DSV4.1 实例绑定策略。策略检查完整远端异步命中、Connector 能力、请求标识和本地边界。未绑定策略或条件不满足时沿用上游整块对齐。
+- 验证时在独立进程加载完整插件，记录最终调用链。重复注册后检查入口对象不变、包装没有增加、导入别名指向正确。比较各功能单独启用、共同启用、关闭及非目标场景的结果和副作用，涉及异常清理时补测失败路径。
+
 ### 4.4 示例：general patch
 
 general patch 示范 copy / rebind 写法，均经 `general_patch` 脚手架 + `ilu_patch/general_patches/` 自动发现接入。下表「实现 / 接线」列分别给出 override 实现文件与集中接线文件：
 
 | 实现 / 接线 | 覆盖符号 | 写法 | 校验 |
 | --- | --- | --- | --- |
-| `distributed/parallel_state.py` / `general_patches/patch_parallel_state.py` | `GroupCoordinator.broadcast` | wrapper | 签名 |
-| `distributed/parallel_state.py` / `general_patches/patch_parallel_state.py` | `GroupCoordinator.broadcast_tensor_dict` | 整方法 copy（基线快照内联于接线模块） | 源码漂移 + 签名 |
-| （无实现）/ `general_patches/patch_stateless_coordinator.py` | `CudaCommunicator` → `IluCommunicator` | 符号重绑 | 签名 |
+| `distributed/parallel_state.py` / `general_patches/distributed/patch_parallel_state.py` | `GroupCoordinator.broadcast` | wrapper | 签名 |
+| `distributed/parallel_state.py` / `general_patches/distributed/patch_parallel_state.py` | `GroupCoordinator.broadcast_tensor_dict` | 整方法 copy（基线快照内联于接线模块） | 源码漂移 + 签名 |
+| `distributed/parallel_state.py` / `general_patches/distributed/patch_parallel_state.py` | `GroupCoordinator.isend_tensor_dict`、`irecv_tensor_dict` | ivcore30 同步收发，其他配置沿用上游 | 源码漂移 + 签名 |
+| （无实现）/ `general_patches/distributed/patch_stateless_coordinator.py` | `CudaCommunicator` → `IluCommunicator` | 符号重绑 | 签名 |
+
+PP 同步接收允许模型在自己的 PP 组实例上提供 `_ilu_pp_receive_plan`。模型依据本次元数据返回保留原形状的张量键及可选的解码函数。DSV4.1 的 `_prefill_pp_codec.py` 在 TP1 下恢复 BF16 隐藏状态，解码在 V2 runner 拷贝中间结果前完成。仅在 IVCore30 同步收发、TP1、非 CPU 自定义通信的非首级绑定接收策略。重复绑定同一策略无副作用，遇到其他策略时报错。关闭同步收发或当前发送使用固定 schema 时保持 BF16。仅接收侧使用固定 schema 不影响本级发送。
 
 `create_tcp_store` 由 `ilu_patch/patch_platform_import_hooks.py` 在 platform 阶段注册 post-import hook：目标模块仍由 vLLM 自然导入，导入完成后立即 wrap `create_tcp_store`，避免 `register_platform()` 期间 eager import `vllm.distributed.utils`。
 
@@ -843,6 +873,11 @@ ruff 的规则集与上游对齐，定义在 `pyproject.toml` 的 `[tool.ruff.li
 不依赖 GPU 的机制（如 `rebind_module_func` 的传播 / 身份匹配、签名校验）应写成 CPU-only 用例，无卡环境也能跑通。例：`tests/v1/attention/backends/test_fa_utils_patch.py` 用合成伪模块验证 `rebind_module_func` 同时改到源模块与已 `from-import` 的拷贝引用、且按身份不误伤同名异物。
 
 ## 14. DSpark context 与模型部署资源
+
+`general_patches/spec_decode/patch_dflash_speculator.py` 统一包装 DFlash 基类的图初始化和捕获。
+`patch_dspark_speculator.py` 在 DSpark 子类上注册主干图、采样和上下文能力。
+启用 draft eager 时，仅在 `VLLM_ILU_DSPARK_BACKBONE_CG` 开启且 PP 为 1 时由 DSpark 捕获主干图，Markov 采样仍以 eager 方式执行。
+`models/deepseek_v41/dspark.py` 负责 V4.1 的 Markov bounds 开关、准备和输入约束。
 
 `v1/worker/gpu/spec_decode/dspark/speculator.py` 镜像社区执行器位置。
 执行器保留社区加载和 proposal 流程，仅在顺序 PP1/CP1、无 microbatching/LoRA 时

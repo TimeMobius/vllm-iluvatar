@@ -45,6 +45,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.skip_layers import (
     add_skip_layers,
 )
@@ -159,9 +160,7 @@ def _v41_prefill_fmhadsa() -> bool:
             "falling back to sparse_mla_fp8_pt."
         )
         return False
-    logger.info_once(
-        "V4.1 prefill FMHADSA=on (decode stays on ixformer sparse_mla_fp8_pt)"
-    )
+    logger.info_once("V4.1 prefill FMHADSA=on")
     return True
 
 
@@ -294,7 +293,7 @@ _INDEXER_SCRATCH_CACHE: dict[tuple, dict[str, torch.Tensor]] = {}
 _INDEXER_LOGITS_CACHE: dict[tuple[int, int], torch.Tensor] = {}
 _ATTN_SCRATCH_CACHE: dict[tuple, dict[str, torch.Tensor]] = {}
 
-_DBG_TOPK = os.environ.get("VLLM_V41_DEBUG_TOPK", "0") == "1"
+_DBG_TOPK = ilu_envs.VLLM_ILU_V41_DEBUG_TOPK
 
 _dbg_topk_seen: dict[str, int] = {}
 
@@ -720,16 +719,18 @@ class IluDeepseekV41Indexer(nn.Module):
         self,
         qr: QueryActivation,
         latent: torch.Tensor | None,
-        indexer_weights: torch.Tensor,
+        indexer_weights: torch.Tensor | None,
         positions: torch.Tensor,
         rotary_emb,
         qr_scale: torch.Tensor | None = None,
+        *,
+        cache_only: bool = False,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         """Publish this layer's index keys, then prepare the index query.
 
         Returns the prepared query, its scale (none in this layout) and the
-        per-head weights, or three Nones when the short-context bypass filled
-        the top-k outright and there is nothing to score.
+        per-head weights. Cache-only calls and the short-context bypass return
+        three Nones because no scoring is needed.
         """
         attn_metadata = get_forward_context().attn_metadata
         if isinstance(attn_metadata, dict):
@@ -760,6 +761,10 @@ class IluDeepseekV41Indexer(nn.Module):
             # K write must land before indexer_op reads the cache
             # (skip_k_cache_insert=True).
             self._produce_k(latent, positions, rotary_emb)
+
+        if cache_only:
+            return None, None, None
+        assert indexer_weights is not None
 
         # fused_wqb_rope_fp8 supports both BF16 and FP8 per-channel weights.
         wq_b_w = self.wq_b.weight
@@ -1663,8 +1668,9 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         cache_only: bool = False,
     ) -> torch.Tensor:
         del llama_4_scaling
+        swa = self._terminal_prefill_metadata() if cache_only else None
         qr_kv, kv_score, indexer_weights = self._run_parallel_input_projections(
-            hidden_states
+            hidden_states, need_index_weights=swa is None
         )
         qr, kv = self._split_qkv_and_norm(qr_kv)
         attn_out = None
@@ -1684,6 +1690,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             positions,
             attn_out,
             cache_only=cache_only,
+            terminal_swa=swa,
         )
         if cache_only:
             # No consumer uses this hidden state: the producer ends here and
@@ -1728,13 +1735,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 self.cos_sin,
                 self.n_local_groups,
             )
-            projected = ixfshared.fp8_per_channel_einsum(
-                grouped,
-                self.wo_a.prefill_bmm_b_fp8,
-                scales,
-                self.wo_a.prefill_bmm_bs,
-            )
-            prefill_out = self.wo_b(projected.flatten(1))
+            prefill_out = self._project_grouped_fp8(grouped, scales)
             if n_dec == 0:
                 return prefill_out
             if not self._decode_inv_rope_applied:
@@ -1756,6 +1757,12 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             )
         return self._o_proj(attn_out)
 
+    def _project_grouped_fp8(self, grouped, scales):
+        projected = ixfshared.fp8_per_channel_einsum(
+            grouped, self.wo_a.prefill_bmm_b_fp8, scales, self.wo_a.prefill_bmm_bs
+        )
+        return self.wo_b(projected.flatten(1))
+
     def _uses_prefill_fp8_o_proj(self, num_tokens: int) -> bool:
         return (
             num_tokens > 128
@@ -1763,8 +1770,28 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             and hasattr(self.wo_a, "prefill_bmm_b_fp8")
         )
 
+    def _terminal_prefill_metadata(self) -> DeepseekSparseSWAMetadata | None:
+        if self.kv_cache_dtype != "fp8_e4m3" or not hasattr(
+            ixfops, "kv_rope_fp8_pt_insert"
+        ):
+            return None
+        metadata = get_forward_context().attn_metadata
+        swa = (
+            metadata.get(self.swa_cache_layer.prefix)
+            if isinstance(metadata, dict)
+            else None
+        )
+        if (
+            swa is not None
+            and swa.num_decode_tokens == 0
+            and swa.num_prefill_tokens > 0
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            return swa
+        return None
+
     def _run_parallel_input_projections(
-        self, hidden_states: torch.Tensor
+        self, hidden_states: torch.Tensor, *, need_index_weights: bool = True
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """The layer's input GEMMs over the same hidden state.
 
@@ -1788,7 +1815,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 format="TN",
             )
 
-        if self.indexer is not None:
+        if need_index_weights and self.indexer is not None:
             # ReplicatedLinear returns (output, bias); bias is None.
             indexer_weights, _ = self.indexer.weights_proj(hidden_states)
 
@@ -1929,6 +1956,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         out: torch.Tensor | None,
         *,
         cache_only: bool = False,
+        terminal_swa: DeepseekSparseSWAMetadata | None = None,
     ) -> GroupedInt8AttentionOutput | None:
         """Attention input preparation followed by the sparse indexer and MLA.
 
@@ -1959,10 +1987,23 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 row_out=self.main_kv_rows if self.is_kv_sender else None,
             )
 
-        q = self._wq_b_proj(qr)
-        self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
-
-        index_q, index_weights_out = None, None
+        # A truncated Prefill producer publishes this layer's cache. Its query
+        # and scores have no consumer. Keep mixed batches and graph paths intact.
+        q = None
+        if terminal_swa is not None:
+            self._prefill_q_source = None
+            ixfops.kv_rope_fp8_pt_insert(
+                self.swa_cache_layer.kv_cache,
+                kv,
+                self._padded_insert_slots(terminal_swa.slot_mapping, kv.shape[0]),
+                positions,
+                self.cos_sin,
+                kv_scale=self.kv_scale,
+                backend="ixformer_native",
+            )
+        else:
+            q = self._wq_b_proj(qr)
+            self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
 
         if indexer is not None:
             index_q, _, index_weights_out = indexer(
@@ -1971,6 +2012,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 indexer_weights,
                 positions,
                 self.indexer_rotary_emb,
+                cache_only=terminal_swa is not None,
             )
 
         # Caches for this layer are written. The producer counts one call per
@@ -1982,7 +2024,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
 
         if cache_only:
             return None
-        assert out is not None
+        assert out is not None and q is not None
         return self._sparse_indexer_and_attn(
             hidden_states,
             index_q,
@@ -2663,6 +2705,13 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             )
             return
         if self.kv_cache_dtype == "fp8_e4m3":
+            if prefill:
+                use_fmhadsa = use_fmhadsa and _v41_prefill_fmhadsa()
+            elif self._use_decode_fmhadsa(
+                q, swa_indices, extra_indices, extra_cache, output
+            ):
+                use_fmhadsa = True
+                logger.info_once("Using FP8 FMHADSA for H64 dual-pool target decode.")
             inv_rope_done = self._sparse_fp8_pt_mla(
                 q,
                 swa_indices,
@@ -2752,27 +2801,31 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             output,
         )
 
-    def _sparse_fp8_pt_mla(
-        self,
-        q: torch.Tensor,
-        swa_indices: torch.Tensor,
-        swa_lens: torch.Tensor,
-        extra_cache: torch.Tensor | None,
-        extra_indices: torch.Tensor | None,
-        extra_lens: torch.Tensor | None,
-        output: torch.Tensor,
-        use_fmhadsa: bool = False,
-        positions: torch.Tensor | None = None,
-        cos_sin_cache: torch.Tensor | None = None,
-    ) -> bool:
-        """Return whether the reader applied inverse RoPE to the output."""
-        if q.shape[1] not in _PT_MLA_HEADS:
-            raise ValueError(f"Unsupported per-tensor FP8 MLA head count: {q.shape[1]}")
-        # FMHADSA has no 8-head bucket (V4.1 at TP8). The per-tensor FP8
-        # reader already accepts the local width, including for inverse RoPE.
-        use_fmhadsa = (
-            use_fmhadsa and q.shape[1] in _FMHADSA_HEADS and _v41_prefill_fmhadsa()
+    def _use_decode_fmhadsa(self, q, window, indices, extra, out):
+        return (
+            envs.VLLM_ILU_V41_DECODE_FMHADSA
+            and is_ivcore30()
+            and hasattr(ixfops, "fmhadsa")
+            and self.compressed_kv_format is None
+            and self.kv_cache_dtype == "fp8_e4m3"
+            and q.shape[1:] == (64, 512)
+            and 120 <= q.shape[0] <= 256
+            and self.scale == 512**-0.5
+            and out is not None
+            and out.is_contiguous()
+            and extra is not None
+            and indices is not None
+            and window is not None
+            and indices.shape[-1] == 512
+            and window.shape[-1] == 128
+            and all(
+                c.stride(0) % 512 == 0
+                and c.shape[0] * (c.stride(0) // 512) <= 2**31 - 1
+                for c in (self.swa_cache_layer.kv_cache, extra)
+            )
         )
+
+    def _fp8_query(self, q):
         source = getattr(self, "_prefill_q_source", None)
         start = 0
         ready = False
@@ -2798,6 +2851,27 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 self._q_quant_workspace_pt,
                 backend="ixformer_native",
             )
+        return q_fp8, q_scale
+
+    def _sparse_fp8_pt_mla(
+        self,
+        q: torch.Tensor,
+        swa_indices: torch.Tensor,
+        swa_lens: torch.Tensor,
+        extra_cache: torch.Tensor | None,
+        extra_indices: torch.Tensor | None,
+        extra_lens: torch.Tensor | None,
+        output: torch.Tensor,
+        use_fmhadsa: bool = False,
+        positions: torch.Tensor | None = None,
+        cos_sin_cache: torch.Tensor | None = None,
+    ) -> bool:
+        """Return whether the reader applied inverse RoPE to the output."""
+        if q.shape[1] not in _PT_MLA_HEADS:
+            raise ValueError(f"Unsupported per-tensor FP8 MLA head count: {q.shape[1]}")
+        # TP8 prefill has eight local heads; only the per-tensor MLA reader supports it.
+        use_fmhadsa = use_fmhadsa and q.shape[1] in _FMHADSA_HEADS
+        q_fp8, q_scale = self._fp8_query(q)
         apply_inverse_rope = (
             positions is not None
             and cos_sin_cache is not None
@@ -2896,6 +2970,56 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             is_valid = swa_metadata.is_valid_token[:num_decode_tokens]
             token_to_req = swa_metadata.token_to_req_indices
             assert token_to_req is not None
+            local = self.topk_indices_buffer[:num_decode_tokens]
+            table = attn_metadata.block_table[:num_decodes]
+            request = token_to_req[:num_decode_tokens]
+            window = swa_metadata.decode_swa_indices
+            if (
+                hasattr(ixfops, "fmhadsa_local_topk")
+                and not quantize_output
+                and swa_metadata.num_prefills == 0
+                and getattr(swa_metadata, "causal", True)
+                and getattr(self._sparse_mla, "__func__", None)
+                is IluDeepseekV41Attention._sparse_mla
+                and self._use_decode_fmhadsa(q, window, local, kv_cache, output)
+                and self.attn_sink is not None
+                and self.compress_ratio in (1, 2, 4, 128)
+                and q.shape[0] == num_decode_tokens == positions.numel()
+                and positions.ndim == 1
+                and positions.dtype == torch.int64
+                and positions.is_contiguous()
+                and request.dtype == torch.int32
+                and request.is_contiguous()
+                and is_valid.is_contiguous()
+                and kv_cache.shape[1] == block_size
+                and block_size & (block_size - 1) == 0
+                and self.swa_cache_layer.kv_cache.shape[1].bit_count() == 1
+                and table.shape[1] > 0
+                and table.stride(1) == 1
+            ):
+                q_fp8, scale = self._fp8_query(q)
+                ixfops.fmhadsa_local_topk(
+                    q_fp8,
+                    scale,
+                    self.swa_cache_layer.kv_cache,
+                    window.reshape(num_decode_tokens, -1),
+                    output,
+                    self.scale,
+                    self.kv_scale,
+                    swa_metadata.decode_swa_lens,
+                    self.attn_sink,
+                    kv_cache,
+                    local,
+                    request,
+                    table,
+                    is_valid,
+                    positions,
+                    self.compress_ratio,
+                )
+                logger.info_once(
+                    "Using FP8 FMHADSA with request-local Top-512 indices."
+                )
+                return None
             extra_indices, extra_lens = self._global_indices(
                 self.topk_indices_buffer[:num_decode_tokens],
                 token_to_req[:num_decode_tokens],
@@ -2992,8 +3116,6 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 f"Unsupported compress_ratio={self.compress_ratio}; expected 0, 1, or 2."
             )
 
-        n0 = swa_metadata.num_decode_tokens
-        n1 = n0 + swa_metadata.num_prefill_tokens
         if getattr(swa_metadata, "causal", True):
             swa_indices = swa_metadata.prefill_swa_indices
             swa_lens = swa_metadata.prefill_swa_lens

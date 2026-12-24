@@ -59,11 +59,45 @@ def test_dsa_indexer_prepare_env_reader_defaults_on(monkeypatch):
     assert reader() is True
 
 
+def test_compile_factors_distinguish_effective_ixformer_modes(monkeypatch):
+    from ixformer.core import config
+
+    name = "IXFORMER_USE_TORCH_OPS"
+    envs = importlib.import_module("vllm_iluvatar.envs")
+    monkeypatch.setattr(
+        vllm_envs, "environment_variables", dict(vllm_envs.environment_variables)
+    )
+    monkeypatch.setenv(name, "1")
+    envs.apply()
+
+    with config.enable_torch_ops(False):
+        without_torch_ops = vllm_envs.compile_factors()
+    with config.enable_torch_ops(True):
+        with_torch_ops = vllm_envs.compile_factors()
+    assert without_torch_ops[name] is False
+    assert with_torch_ops[name] is True
+
+
+def test_compile_factors_include_ixformer_backend_override(monkeypatch):
+    from ixformer.core import config
+
+    envs = importlib.import_module("vllm_iluvatar.envs")
+    monkeypatch.setattr(
+        vllm_envs, "environment_variables", dict(vllm_envs.environment_variables)
+    )
+    name = "IXFORMER_KERNEL_BACKEND"
+    monkeypatch.setattr(config, name, "fp8_per_channel_mm:torch")
+    envs.apply()
+    assert vllm_envs.compile_factors()[name] == "fp8_per_channel_mm:torch"
+
+
 @pytest.mark.parametrize(
     "name",
     [
         "VLLM_ILU_MOE_AG_SHARED_OVERLAP",
         "VLLM_ILU_MOE_SHARED_ROUTED_OVERLAP",
+        "VLLM_ILU_LINEAR_FP8",
+        "VLLM_ILU_LM_HEAD_FP8",
     ],
 )
 def test_moe_all_gather_env_readers_are_opt_in(monkeypatch, name):
@@ -122,7 +156,6 @@ def test_new_ilu_env_readers_are_registered(monkeypatch):
     )
     monkeypatch.delenv("VLLM_ILU_GDN_ATTN_BACKEND", raising=False)
     monkeypatch.delenv("VLLM_GDN_ATTN_BACKEND", raising=False)
-    monkeypatch.delenv("USE_DEFAULT_FLA_NORM", raising=False)
     monkeypatch.delenv("VLLM_ILU_GLM_DSA_RMS_ROPE_FP8_KV", raising=False)
     monkeypatch.delenv("VLLM_ILU_FUSE_NORM_QUANT", raising=False)
     monkeypatch.delenv("VLLM_ILU_FUSE_MOE_W13", raising=False)
@@ -133,8 +166,8 @@ def test_new_ilu_env_readers_are_registered(monkeypatch):
     assert (
         registered["VLLM_ILU_GDN_ATTN_BACKEND"] is registered["VLLM_GDN_ATTN_BACKEND"]
     )
-    assert "VLLM_ILU_USE_DEFAULT_FLA_NORM" not in registered
-    assert "VLLM_USE_DEFAULT_FLA_NORM" not in registered
+    # Upstream FLA/vLLM getenv; must not be registered into plugin envs.
+    assert "USE_DEFAULT_FLA_NORM" not in registered
 
     monkeypatch.setenv("VLLM_GDN_ATTN_BACKEND", "true")
     assert registered["VLLM_ILU_GDN_ATTN_BACKEND"]() is True
@@ -145,6 +178,15 @@ def test_new_ilu_env_readers_are_registered(monkeypatch):
     assert "VLLM_GLM52_RMS_ROPE_FP8_KV" not in registered
     assert "VLLM_FUSE_NORM_QUANT" not in registered
     assert "VLLM_FUSE_MOE_W13" not in registered
+    assert "VLLM_V41_PACKED_PREFILL_DISPATCH" not in registered
+
+    monkeypatch.delenv("VLLM_ILU_V41_PACKED_PREFILL_DISPATCH", raising=False)
+    packed_prefill_reader = registered["VLLM_ILU_V41_PACKED_PREFILL_DISPATCH"]
+    assert packed_prefill_reader() is False
+    monkeypatch.setenv("VLLM_ILU_V41_PACKED_PREFILL_DISPATCH", "1")
+    assert packed_prefill_reader() is True
+    monkeypatch.setenv("VLLM_ILU_V41_PACKED_PREFILL_DISPATCH", "0")
+    assert packed_prefill_reader() is False
 
     rms_rope_reader = registered["VLLM_ILU_GLM_DSA_RMS_ROPE_FP8_KV"]
     assert rms_rope_reader() is True
@@ -219,7 +261,6 @@ def test_v41_string_env_reader_prefers_canonical_name(monkeypatch):
 )
 def test_gdn_backend_default_follows_arch(monkeypatch, is_ivcore30, expected):
     envs = importlib.import_module("vllm_iluvatar.envs")
-    arch = importlib.import_module("vllm_iluvatar.ilu_util.arch")
     monkeypatch.setattr(
         vllm_envs,
         "environment_variables",
@@ -227,7 +268,8 @@ def test_gdn_backend_default_follows_arch(monkeypatch, is_ivcore30, expected):
     )
     monkeypatch.delenv("VLLM_ILU_GDN_ATTN_BACKEND", raising=False)
     monkeypatch.delenv("VLLM_GDN_ATTN_BACKEND", raising=False)
-    monkeypatch.setattr(arch, "is_ivcore30", lambda: is_ivcore30)
+    # Patch the name bound in envs (from-import), not ilu_util.arch.
+    monkeypatch.setattr(envs, "is_ivcore30", lambda: is_ivcore30)
 
     envs.apply()
 
@@ -309,3 +351,47 @@ def test_register_platform_applies_envs_before_attention_backends(monkeypatch):
     )
     assert os.environ[plugin.STARTUP_PATCH_ENV] == "1"
     assert calls == ["compat", "envs", "backends", "hooks"]
+
+
+def test_linear_fp8_gemm_min_m_env_reader(monkeypatch):
+    name = "VLLM_ILU_LINEAR_FP8_GEMM_MIN_M"
+    envs = importlib.import_module("vllm_iluvatar.envs")
+    monkeypatch.setattr(
+        vllm_envs, "environment_variables", dict(vllm_envs.environment_variables)
+    )
+    monkeypatch.delenv(name, raising=False)
+    envs.apply()
+    reader = vllm_envs.environment_variables[name]
+    assert reader() == 16
+    monkeypatch.setenv(name, "8")
+    assert reader() == 8
+    monkeypatch.setenv(name, "0")
+    assert reader() == 1
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "VLLM_ILU_MIX_QUANTIZATION_TYPE",
+        "VLLM_MIX_QUANTIZATION_TYPE",
+        "VLLM_ILU_DS4_MQA_QUANT_TYPE",
+        "VLLM_ILU_NIXL_HOST_DTYPE",
+        "VLLM_ILU_NIXL_WRITE_USE_HOST_BUFFER",
+        "VLLM_ILU_NIXL_DS32_QUANT_AFTER_TRANSFER",
+    ],
+)
+def test_removed_envs_are_unknown(monkeypatch, name):
+    from vllm_iluvatar import envs
+    from vllm_iluvatar.platforms.ilu_platform import IluPlatform
+
+    envs.apply()
+    assert name not in vllm_envs.environment_variables
+    assert not hasattr(envs, name)
+    for key in list(os.environ):
+        if key.startswith("VLLM_"):
+            monkeypatch.delenv(key)
+    IluPlatform.validate_environ(hard_fail=True)
+    monkeypatch.setenv(name, "1")
+    IluPlatform.validate_environ(hard_fail=False)
+    with pytest.raises(ValueError, match=name):
+        IluPlatform.validate_environ(hard_fail=True)

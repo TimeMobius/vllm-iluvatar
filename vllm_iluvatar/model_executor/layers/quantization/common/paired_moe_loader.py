@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Source-independent paired expert loading and final parameter ownership."""
 
+import inspect
 from functools import lru_cache
 
 import torch
@@ -23,6 +24,24 @@ def _native_converter(name):
             f"Expert loading requires native {name}; install the matching IxFormer build"
         )
     return getattr(ops, name)
+
+
+def require_quant_method_converter(op_name: str, *, converter_fn=None):
+    converter = converter_fn if converter_fn is not None else _native_converter(op_name)
+    try:
+        parameter = inspect.signature(converter).parameters.get("quant_method")
+    except (TypeError, ValueError):
+        parameter = None
+    if parameter is None or parameter.kind not in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        raise RuntimeError(
+            f"Non-legacy quantization requires an ixformer {op_name} "
+            "converter with a quant_method keyword; "
+            "upgrade ixformer before loading weights"
+        )
+    return converter
 
 
 class ExpertUploadBuffer:
@@ -144,7 +163,7 @@ class PairedMoEWeightLoader:
             offset = n if shard == "w3" else 0
             if self.weight_spec.layout == "TN":
                 target = target.narrow(0, offset, n)
-            elif self.weight_spec.scale_group_size == 256:
+            elif self.weight_spec.scale_group_size in (32, 256):
                 target = target.narrow(-1, offset, n)
             else:
                 target = target.narrow(-1, offset // 2, n // 2)
@@ -171,7 +190,11 @@ class PairedMoEWeightLoader:
                 self._layer.register_parameter(f"{group}_weight_scale", param)
         weights = MoEWeights.from_layer(self._layer, self.weight_spec)
         for scale in (weights.w13_weight_scale, weights.w2_weight_scale):
-            if not torch.isfinite(scale).all():
+            # UE8M0 block scales reserve byte 255 for NaN.
+            valid = (
+                scale != 255 if scale.dtype == torch.uint8 else torch.isfinite(scale)
+            )
+            if not valid.all():
                 self._failed = True
                 raise ValueError(f"Invalid or non-finite {self.source_name} weights")
         self._finalized = True

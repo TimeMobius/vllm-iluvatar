@@ -2,6 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Push scheduler with PP topology, Write-Once chunked-bulk, and hybrid Mamba split-cadence push."""
 
+import time
+import uuid
+from typing import Any
+
 from vllm import envs
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
     NixlPushConnectorScheduler,
@@ -23,8 +27,9 @@ from ..ilu_nixl_common.fp8_hetero.wire_layout import (
 )
 from ..ilu_nixl_common.pool_directory import PoolDirectory
 from .base_scheduler import IluNixlPushBaseConnectorScheduler
-from .metadata import ChunkPushReqMeta
+from .metadata import ChunkPushReqMeta, resolve_push_registration_timeout
 from .proxy_registration import ProxyRegistrationMixin
+from .recovery import recovery_config
 
 logger = init_logger(__name__)
 
@@ -197,8 +202,25 @@ class IluNixlPushConnectorScheduler(
                 "PD hardware heterogeneity must transfer through a host buffer"
             )
         self._pool_dir = PoolDirectory() if self._host_staging_producer else None
+        # Override upstream NixlPushConnectorScheduler's fallback to
+        # decoder_kv_blocks_ttl so only push_registration_timeout (default 480s)
+        # controls D-side registration timeout.
+        transfer_cfg = getattr(vllm_config, "kv_transfer_config", None)
+        self._push_registration_timeout = resolve_push_registration_timeout(
+            transfer_cfg
+        )
+
+        self._reg_retries, _ = recovery_config(transfer_cfg)
+        self._reg_seq = 0
+        self._reg_allocations = {}
+        self._producer_peers = {}
+        self._reg_isolated = {}
         self._requantize_pending: dict[str, tuple[tuple[int, ...], ...]] = {}
         self._hit_prefix: dict[str, tuple[int, ...]] = {}
+        self._immediate_failed_recv_reqs: set[str] = set()
+        self._aborted_recv_reqs: set[str] = set()
+        self._aborted_chunk_send_reqs: set[str] = set()
+        self._aborted_chunk_send_inflight: set[str] = set()
         self._init_proxy_registration()
 
     def on_new_request(self, request) -> None:
@@ -220,9 +242,13 @@ class IluNixlPushConnectorScheduler(
         super().shutdown()
 
     def _stage_release_only_registration(
-        self, request_id: str, params: dict | None
+        self,
+        request_id: str,
+        params: dict | None,
+        *,
+        cancel_active_recv: bool = False,
     ) -> None:
-        """Stage a release-only PUSH_REG when D needs 0 external blocks (full hit or abort)."""
+        """Stage a release-only or cancel PUSH_REG to P."""
         if not params:
             return
         remote_engine_id = params.get("remote_engine_id")
@@ -237,7 +263,7 @@ class IluNixlPushConnectorScheduler(
         ):
             return
         decode_pp_size = self.vllm_config.parallel_config.pipeline_parallel_size
-        self._push_pending_registrations[request_id] = {
+        reg: dict[str, Any] = {
             "request_id": request_id,
             "decode_engine_id": self.engine_id,
             "decode_host": self.side_channel_host,
@@ -258,13 +284,105 @@ class IluNixlPushConnectorScheduler(
             "remote_pp_size": int(params.get("pp_size", 1)),
             "remote_pp_split": params.get("pp_split", "") or "",
         }
+        if cancel_active_recv:
+            reg["cancel_active_recv"] = True
+            active = getattr(self, "_reg_allocations", {}).get(request_id)
+            if active:
+                reg["allocation_epoch"] = active[0]
+                reg["producer_request_id"] = params.get("remote_request_id")
+        self._push_pending_registrations[request_id] = reg
+        staged_map = getattr(self, "_pending_reg_staged_at", None)
+        if not isinstance(staged_map, dict):
+            staged_map = {}
+            self._pending_reg_staged_at = staged_map
+        staged_map[request_id] = time.monotonic()
+
+    def _stage_failed_decode_recv(
+        self,
+        request,
+        blocks,
+        params: dict,
+        missing_fields: list[str],
+        prefix_state,
+    ) -> None:
+        """Fail a decode recv immediately when remote P topology is unavailable.
+
+        This avoids crashing ``EngineCore`` with ``KeyError`` in upstream
+        ``NixlPushConnectorScheduler.update_state_after_alloc`` when an
+        in-flight decode request races with a producer disconnect that evicted
+        ``_proxy_meta_cache`` and removed the node from the PD proxy.
+        """
+        req_id = request.request_id
+        if prefix_state is not None:
+            prefix_state.requests.pop(req_id, None)
+        self._stop_heartbeat(req_id)
+
+        local_block_ids = blocks.get_unhashed_block_ids_all_groups()
+        local_block_ids = self.get_exchange_clipped_blocks(local_block_ids)
+
+        # Ensure ``add_new_req_to_recv`` can build ``RemoteMeta`` safely so the
+        # worker registers ``_recving_metadata[req_id]`` and reports
+        # ``failed_recving`` on the next step without stalling the request in
+        # ``WAITING_FOR_REMOTE_KVS``.
+        params["remote_block_ids"] = ()
+        params["remote_engine_id"] = str(params.get("remote_engine_id") or "")
+        params["remote_request_id"] = str(params.get("remote_request_id") or req_id)
+        params["remote_host"] = str(params.get("remote_host") or "")
+        raw_port = params.get("remote_port")
+        try:
+            params["remote_port"] = int(raw_port) if raw_port else 0
+        except (TypeError, ValueError):
+            params["remote_port"] = 0
+        if not params.get("tp_size"):
+            params.pop("tp_size", None)
+
+        # Mark ``awaiting_kvs=True`` so ``push_worker.start_load_kv`` never
+        # drops the request from ``reqs_to_recv`` (even if ``local_block_ids``
+        # is empty after clipping) before ``failed_recv_reqs`` settles it.
+        self._reqs_need_recv[req_id] = (request, local_block_ids, (), True)
+        params["do_remote_prefill"] = False
+
+        failed_reqs = getattr(self, "_immediate_failed_recv_reqs", None)
+        if not isinstance(failed_reqs, set):
+            failed_reqs = set()
+            self._immediate_failed_recv_reqs = failed_reqs
+        failed_reqs.add(req_id)
+
+        logger.warning(
+            "[push] D failing request %s immediately: missing remote producer "
+            "topology field(s) %s (remote_engine_id=%s); peer likely "
+            "disconnected before request reached scheduler.",
+            req_id,
+            missing_fields,
+            params.get("remote_engine_id"),
+        )
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens: int):
         prefix_state = getattr(self, "prefix_state", None)
         if prefix_state is not None:
             prefix_state.allocated(request, blocks, num_external_tokens)
         params = request.kv_transfer_params
+        if params and params.get("do_remote_decode") and params.get("remote_engine_id"):
+            if not hasattr(self, "_producer_peers"):
+                self._producer_peers = {}
+            self._producer_peers[request.request_id] = params["remote_engine_id"]
         is_decode_registration = params is not None and params.get("do_remote_prefill")
+        if is_decode_registration and num_external_tokens > 0:
+            missing_fields = [
+                key
+                for key in (
+                    "remote_engine_id",
+                    "remote_host",
+                    "remote_port",
+                    "tp_size",
+                )
+                if not params.get(key)
+            ]
+            if missing_fields:
+                self._stage_failed_decode_recv(
+                    request, blocks, params, missing_fields, prefix_state
+                )
+                return
         super().update_state_after_alloc(request, blocks, num_external_tokens)
         if (
             self._host_staging_producer
@@ -303,6 +421,38 @@ class IluNixlPushConnectorScheduler(
         block_starts = self.compute_remote_block_starts(blocks)
         self._remote_block_starts[request.request_id] = block_starts
         pending["remote_block_starts"] = block_starts
+        allocation_epoch = uuid.uuid4().hex
+        pending["allocation_epoch"] = allocation_epoch
+        # Legacy receives use the same local safety accounting. The allocation
+        # token goes on the wire only when the negotiated protocol supports it.
+        self._reg_allocations[request.request_id] = (
+            allocation_epoch,
+            tuple(
+                b
+                for group in blocks.blocks
+                for b in group
+                if not b.is_null and b.block_hash is None
+            ),
+        )
+        # A single sender per remote slice can account for its own writers.
+        # Shared-leader D slices retain the original wire until all followers
+        # can receive the same epoch and ACK state.
+        if (
+            getattr(self, "_reg_retries", 0)
+            and pending["decode_tp_size"] <= int(pending["remote_tp_size"])
+            and self.vllm_config.parallel_config.pipeline_parallel_size == 1
+        ):
+            # The random epoch identifies the allocation. The sequence orders
+            # retirements within this decoder engine, independent of peer clocks.
+            self._reg_seq += 1
+            pending["reg_seq"] = self._reg_seq
+            pending["reg_epoch"] = allocation_epoch
+            pending["producer_request_id"] = params.get("remote_request_id")
+        staged_map = getattr(self, "_pending_reg_staged_at", None)
+        if not isinstance(staged_map, dict):
+            staged_map = {}
+            self._pending_reg_staged_at = staged_map
+        staged_map[request.request_id] = time.monotonic()
         logger.info(
             "[push] D staged PUSH_REG %s: external_tokens=%d "
             "local_block_groups=%s remote_block_starts=%s",
@@ -669,8 +819,93 @@ class IluNixlPushConnectorScheduler(
             self._chunk_candidates.pop(request_id, None)
             self._chunk_blocks.pop(request_id, None)
 
+    def has_pending_push_work(self) -> bool:
+        return bool(
+            super().has_pending_push_work()
+            or getattr(self, "_aborted_chunk_send_reqs", None)
+            or getattr(self, "_aborted_chunk_send_inflight", None)
+            or getattr(self, "_aborted_recv_reqs", None)
+        )
+
+    def _apply_registration_safety(self, output):
+        meta = getattr(output, "kv_connector_worker_meta", None)
+        # If drain and timeout crossed on the same step, process drain last.
+        for rid, epoch, rank, safe in sorted(
+            getattr(meta, "events", ()), key=lambda event: event[3]
+        ):
+            key = (rid, epoch)
+            if safe:
+                if key in self._reg_isolated:
+                    blocks, waiting = self._reg_isolated[key]
+                    waiting.discard(rank)
+                    if not waiting:
+                        self._reg_block_pool.free_blocks(blocks)
+                        self._reg_isolated.pop(key)
+                        logger.info(
+                            "PUSH_REG released isolated KV req=%s epoch=%s", rid, epoch
+                        )
+                continue
+            if key not in self._reg_isolated:
+                token, blocks = self._reg_allocations[rid]
+                if token != epoch:
+                    raise RuntimeError("PUSH_REG stale isolation event")
+                # Hold one additional reference before the scheduler can free
+                # or reuse the failed request's destination pages.
+                self._reg_block_pool.touch(blocks)
+                self._reg_isolated[key] = (blocks, set())
+            self._reg_isolated[key][1].add(rank)
+        for rid in getattr(output, "finished_recving", None) or ():
+            self._reg_allocations.pop(rid, None)
+
+    def update_connector_output(self, connector_output) -> None:
+        if hasattr(self, "_reg_allocations"):
+            self._apply_registration_safety(connector_output)
+        super().update_connector_output(connector_output)
+        staged_map = getattr(self, "_pending_reg_staged_at", None)
+        for req_id in getattr(connector_output, "failed_recving", None) or ():
+            self._push_registration_deadlines.pop(req_id, None)
+            self._push_pending_registrations.pop(req_id, None)
+            if isinstance(staged_map, dict):
+                staged_map.pop(req_id, None)
+        inflight_chunks = getattr(self, "_aborted_chunk_send_inflight", None)
+        if isinstance(inflight_chunks, set):
+            for req_id in getattr(connector_output, "finished_sending", None) or ():
+                inflight_chunks.discard(req_id)
+
     def build_connector_meta(self, scheduler_output):
+        prev_deadlines = set(self._push_registration_deadlines)
         meta = super().build_connector_meta(scheduler_output)
+        producer_peers = getattr(self, "_producer_peers", None)
+        if producer_peers:
+            meta.producer_peers.update(producer_peers)
+            producer_peers.clear()
+        staged_map = getattr(self, "_pending_reg_staged_at", None)
+        if isinstance(staged_map, dict) and staged_map:
+            pending_regs = getattr(self, "_push_pending_registrations", None)
+            if isinstance(pending_regs, dict):
+                for req_id in list(staged_map):
+                    if req_id not in pending_regs:
+                        staged_map.pop(req_id, None)
+            else:
+                staged_map.clear()
+        expired_regs = prev_deadlines - set(self._push_registration_deadlines)
+        if expired_regs and hasattr(meta, "expired_recv_reqs"):
+            meta.expired_recv_reqs = tuple(sorted(expired_regs))
+        immediate_failed = getattr(self, "_immediate_failed_recv_reqs", None)
+        if isinstance(immediate_failed, set) and immediate_failed:
+            if hasattr(meta, "failed_recv_reqs"):
+                meta.failed_recv_reqs = tuple(sorted(immediate_failed))
+            immediate_failed.clear()
+        aborted_recv = getattr(self, "_aborted_recv_reqs", None)
+        if isinstance(aborted_recv, set) and aborted_recv:
+            if hasattr(meta, "aborted_recv_reqs"):
+                meta.aborted_recv_reqs = tuple(sorted(aborted_recv))
+            aborted_recv.clear()
+        aborted_chunks = getattr(self, "_aborted_chunk_send_reqs", None)
+        if isinstance(aborted_chunks, set) and aborted_chunks:
+            if hasattr(meta, "aborted_chunk_send_reqs"):
+                meta.aborted_chunk_send_reqs = tuple(sorted(aborted_chunks))
+            aborted_chunks.clear()
         if not self._chunk_candidates:
             return meta
 
@@ -710,14 +945,58 @@ class IluNixlPushConnectorScheduler(
         return meta
 
     def request_finished(self, request, block_ids):
+        from vllm.v1.request import RequestStatus
+
         req_params = request.kv_transfer_params
+        is_p_node = bool(req_params and req_params.get("do_remote_decode"))
         was_unallocated_remote_prefill = bool(
             req_params and req_params.get("do_remote_prefill")
         )
+        was_awaiting_remote_kv = (
+            not is_p_node and request.request_id in self._push_registration_deadlines
+        )
+        was_chunk_committed = request.request_id in self._chunk_committed
         delay_free_blocks, params = super().request_finished(request, block_ids)
         if was_unallocated_remote_prefill:
             self._reqs_need_recv.pop(request.request_id, None)
             self._stage_release_only_registration(request.request_id, req_params)
+        elif was_awaiting_remote_kv and request.status not in (
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_STOPPED,
+        ):
+            aborted_recv = getattr(self, "_aborted_recv_reqs", None)
+            if not isinstance(aborted_recv, set):
+                aborted_recv = set()
+                self._aborted_recv_reqs = aborted_recv
+            aborted_recv.add(request.request_id)
+            self._stage_release_only_registration(
+                request.request_id, req_params, cancel_active_recv=True
+            )
+        if (
+            is_p_node
+            and not delay_free_blocks
+            and was_chunk_committed
+            and any(len(group) > 0 for group in block_ids)
+        ):
+            # At least one prefill chunk was already handed to workers and may
+            # have an in-flight RDMA WRITE reading these source blocks. Hold
+            # block reclamation until workers confirm all active handles left
+            # the NIC/UCX layer (mirrors opt_nixl commit c0558773).
+            self._reqs_not_processed.discard(request.request_id)
+            self._reqs_need_send[request.request_id] = (
+                time.perf_counter() + self._kv_lease_duration
+            )
+            aborted_chunks = getattr(self, "_aborted_chunk_send_reqs", None)
+            if not isinstance(aborted_chunks, set):
+                aborted_chunks = set()
+                self._aborted_chunk_send_reqs = aborted_chunks
+            aborted_chunks.add(request.request_id)
+            inflight_chunks = getattr(self, "_aborted_chunk_send_inflight", None)
+            if not isinstance(inflight_chunks, set):
+                inflight_chunks = set()
+                self._aborted_chunk_send_inflight = inflight_chunks
+            inflight_chunks.add(request.request_id)
+            delay_free_blocks = True
         if params is not None:
             params["pp_size"] = self.vllm_config.parallel_config.pipeline_parallel_size
             params["pp_split"] = self._pp_split
@@ -731,4 +1010,7 @@ class IluNixlPushConnectorScheduler(
         self._requantize_pending.pop(request.request_id, None)
         self._hit_prefix.pop(request.request_id, None)
         self._remote_block_starts.pop(request.request_id, None)
+        immediate_failed = getattr(self, "_immediate_failed_recv_reqs", None)
+        if isinstance(immediate_failed, set):
+            immediate_failed.discard(request.request_id)
         return delay_free_blocks, params

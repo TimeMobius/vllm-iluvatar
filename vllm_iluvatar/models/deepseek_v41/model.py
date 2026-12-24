@@ -7,10 +7,9 @@ checkpoints reach this class through that wrapper with the tower stubbed out.
 
 from __future__ import annotations
 
-import os
 import re
 from collections.abc import Iterable
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from copy import copy
 from itertools import islice
 
@@ -26,7 +25,6 @@ from vllm.distributed import (
 from vllm.forward_context import get_forward_context, override_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
-from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
@@ -46,6 +44,7 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.skip_layers import (
     producer_kv_only_layer,
     producer_last_layer,
 )
+from vllm_iluvatar.ilu_util.arch import is_ivcore30
 from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (  # noqa: E501
     clear_activation_prequant,
     register_activation_prequant,
@@ -53,6 +52,14 @@ from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
     _DECODE_EP_BACKEND,
     IluFusedMoEEP,
+    decode_graph_token_capacities,
+)
+from vllm_iluvatar.model_executor.layers.fused_moe.ilu_int8_packed_prefill_dispatch import (
+    maybe_run_packed_prefill_experts,
+)
+from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
+    enable_ixmm_ll_decode,
+    is_target_backbone_moe_layer,
 )
 from vllm_iluvatar.models.deepseek_v4.model import (
     IluDeepseekV4Fp8ForCausalLM,
@@ -62,6 +69,7 @@ from vllm_iluvatar.models.deepseek_v4.model import (
 )
 from vllm_iluvatar.models.deepseek_v41 import mhc
 from vllm_iluvatar.models.deepseek_v41.attention import IluDeepseekV41Attention
+from vllm_iluvatar.models.deepseek_v41.common.moe import make_moe_gate
 from vllm_iluvatar.models.deepseek_v41.engram import (
     EngramLayout,
     IluEngram,
@@ -77,7 +85,7 @@ logger = init_logger(f"vllm.{__name__}")
 
 def _ll_shared_dispatch_overlap_enabled() -> bool:
     """Decode NVSM/LL: overlap shared MLP on the auxiliary stream. Default off."""
-    return bool(ilu_envs.VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP)
+    return ilu_envs.VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP
 
 
 def _allreduce_mhc_post_supported(config, tp_size: int) -> bool:
@@ -141,13 +149,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         parallel_config = vllm_config.parallel_config
         tp_size = get_tensor_model_parallel_world_size()
 
-        self.gate = GateLinear(
-            input_size=config.hidden_size,
-            output_size=config.n_routed_experts,
-            bias=False,
-            out_dtype=torch.float32,
-            prefix=f"{prefix}.gate",
-        )
+        self.gate = make_moe_gate(config, prefix)
         self.gate.tid2eid = None
         self.gate.e_score_correction_bias = None
         self.gate.bias_vl = None
@@ -228,15 +230,12 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         # FusedMoE runner alone does not dispatch/combine activations across
         # that group on Iluvatar; the platform mixin owns that collective.
         self.init_ep()
-        routed_experts = getattr(self.experts, "routed_experts", None)
-        if routed_experts is not None:
-            routed_experts._ilu_v41_skip_sort_supported = True
         quant = self.experts._quant_method
         quant = getattr(quant, "old_quant_method", quant)
         parallel = self.experts.moe_config.moe_parallel_config
         self._use_moe_runner = (
             isinstance(quant, IluW4A8NNMoEMethod)
-            and _DECODE_EP_BACKEND is None
+            and not _DECODE_EP_BACKEND
             and parallel.all2all_backend
             in ("allgather_reducescatter", "ag-rs", "ag_rs")
         )
@@ -251,6 +250,48 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 )
             )
         )
+        routed_experts = getattr(self.experts, "routed_experts", None)
+        if routed_experts is not None:
+            routed_experts._ilu_v41_skip_sort_supported = True
+            moe_cfg = self.experts.moe_config
+            if (
+                self._uses_forward_dp_ep()
+                and ilu_envs.VLLM_ILU_DISABLE_DEEPEP
+                and (
+                    _DECODE_EP_BACKEND == "deepep_low_latency"
+                    or (
+                        _DECODE_EP_BACKEND is None
+                        and moe_cfg.moe_parallel_config.all2all_backend
+                        == "deepep_low_latency"
+                    )
+                )
+                and parallel_config.enable_expert_parallel
+                and moe_cfg.ep_size in (2, 4, 8, 16)
+                and moe_cfg.pcp_size == 1
+                and parallel_config.expert_placement_strategy == "linear"
+                and not parallel_config.use_ubatching
+                and not parallel_config.enable_eplb
+                and is_target_backbone_moe_layer(prefix, config)
+                and self.shared_experts is not None
+            ):
+                enable_ixmm_ll_decode(
+                    routed_experts,
+                    decode_graph_token_capacities(vllm_config, tp_size),
+                )
+
+    def _uses_forward_dp_ep(self) -> bool:
+        return not self._use_moe_runner and self._should_use_forward_dp_ep()
+
+    def _agrs_routed_experts(self, hidden_states, input_ids, ctx, dist_group, sizes):
+        if envs.VLLM_ILU_V41_PACKED_PREFILL_DISPATCH:
+            output = maybe_run_packed_prefill_experts(
+                self, hidden_states, input_ids, ctx, dist_group, sizes
+            )
+            if output is not None:
+                return output
+        return super()._agrs_routed_experts(
+            hidden_states, input_ids, ctx, dist_group, sizes
+        )
 
     def forward(
         self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None = None
@@ -261,7 +302,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
             hidden_states[-1] if isinstance(hidden_states, tuple) else hidden_states
         )
         shape = router_input.shape
-        if not self._use_moe_runner and self._should_use_forward_dp_ep():
+        if self._uses_forward_dp_ep():
             return self.forward_dp_ep(hidden_states, input_ids).view(shape)
         return self.experts(
             hidden_states=hidden_states,
@@ -274,6 +315,7 @@ class IluDeepseekV41DecoderLayer(nn.Module):
     """Independent V4.1 decoder layer with optional Engram write."""
 
     _fuse_attn_allreduce_post = False
+    _fuse_ffn_post_pre = False
 
     def __init__(
         self,
@@ -344,6 +386,25 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         # Set by IluDeepseekV41Model for the engram layers only.
         self.engram: IluEngram | None = None
         self._hc_fn_io_cache: dict[str, torch.Tensor] = {}
+        self._fuse_ffn_post_pre = (
+            tp_size == 1
+            and is_ivcore30()
+            and self.hidden_size == 5120
+            and self.hc_mult == 4
+            and self.hc_sinkhorn_iters == 20
+            and self.hc_eps == 1e-6
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and vllm_config.model_config.quantization == "deepseek_v41_fp8"
+            and envs.VLLM_ILU_V41_MHC_FUSE_REDUCTIONS
+            and hasattr(torch.ops._ixformer_C, "mhc_post_pre_bf16")
+        )
+
+    def _hc_weights(self, name, weights, dtype):
+        cached = self._hc_fn_io_cache.get(name)
+        if cached is None or cached.dtype != dtype:
+            cached = weights.to(dtype).contiguous()
+            self._hc_fn_io_cache[name] = cached
+        return cached
 
     def _hc_pre_mixes(
         self,
@@ -365,10 +426,7 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         torch.Tensor | None,
         torch.Tensor | None,
     ]:
-        cached = self._hc_fn_io_cache.get(name)
-        if cached is None or cached.dtype != x.dtype:
-            cached = hc_fn.to(x.dtype).contiguous()
-            self._hc_fn_io_cache[name] = cached
+        cached = self._hc_weights(name, hc_fn, x.dtype)
         can_fold = norm is not None and sqrsum is not None and not want_int8
         post, comb, h, pre, h_fp8, h_scale = mhc.hc_pre_mixes(
             x,
@@ -411,6 +469,7 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         residual: torch.Tensor | None = None,
         *,
         ffn_rows: tuple[int, ...] | None = None,
+        cache_only: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """``(x, residual, post_mix, res_mix, ffn_pre)``; FFN post is delayed."""
         # Each post hands the pre that follows it the sum of squares of the
@@ -457,7 +516,7 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             self.attn_norm,
             want_fp8=self.attn.fused_wqa_wkv.weight.dtype == torch.float8_e4m3fn,
         )
-        if getattr(self, "producer_kv_only", False):
+        if cache_only or getattr(self, "producer_kv_only", False):
             # Only a discarded producer token consumes this placeholder. Keep
             # the delayed-post contract so PP/sampling/connector completion is
             # unchanged, without executing the terminal layer's FFN. Padded
@@ -498,6 +557,28 @@ class IluDeepseekV41DecoderLayer(nn.Module):
                     self.attn(positions[:valid_prefix], h[:valid_prefix], None)
                 )
             h[valid_prefix:].zero_()
+        if (
+            self._fuse_ffn_post_pre
+            and valid_prefix is None
+            and ffn_rows is None
+            and 96 <= h.shape[0] <= 128
+            and not getattr(self.ffn, "reuse_norm_quant", False)
+        ):
+            residual, post, comb, hidden, pre = mhc.ffn_post_pre(
+                h,
+                residual,
+                attn_post,
+                attn_comb,
+                attn_pre,
+                self._hc_weights("ffn", self.hc_ffn_fn, h.dtype),
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                self.ffn_norm.weight,
+                self.rms_norm_eps,
+            )
+            logger.info_once("Using fused BF16 attention post and FFN pre mHC.")
+            return self.ffn(hidden, input_ids), residual, post, comb, pre
+
         if self._fuse_attn_allreduce_post:
             residual, attn_sqrsum = mhc.allreduce_hc_post(
                 h,
@@ -648,6 +729,9 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
             )[0]
         else:
             self.embed_tokens = PPMissingLayer()
+            from ._prefill_pp_codec import configure_receiver
+
+            configure_receiver(pp)
 
         self._build_layers(vllm_config, prefix, pp)
         self._build_transfer_buffers(max_tokens)
@@ -659,7 +743,7 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
 
         self._bind_index_buffers(max_tokens)
 
-        disable_engram = os.getenv("VLLM_ILU_V41_DISABLE_ENGRAM", "0") != "0"
+        disable_engram = ilu_envs.VLLM_ILU_V41_DISABLE_ENGRAM
         self.engram_layer_ids = (
             []
             if disable_engram
@@ -1147,6 +1231,7 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
             # flag: ``_prepare_engram`` still ANDs ``input_ids != dead_id``.
             logger.debug("V4.1 image-token flag skipped: forward context is not set")
 
+    prefill_replay = None
     producer_prefix_state = None
     consumer_prefix_state = None
 
@@ -1234,10 +1319,56 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
             and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
         ):
             ffn_rows = self.producer_prefix_state.tail_ffn_rows(positions.shape[0])
-        for idx, layer in enumerate(
-            islice(self.layers, self.start_layer, self.end_layer), self.start_layer
-        ):
-            if idx == source_layer and ffn_rows is not None:
+        replay = self.prefill_replay
+        full_size = hidden_states.shape[0]
+        batch, tail_context = (
+            (None, None)
+            if replay is None
+            else replay.context(get_forward_context(), self.parallel_config, full_size)
+        )
+        with ExitStack() as stack:
+            for idx, layer in enumerate(
+                islice(self.layers, self.start_layer, self.end_layer), self.start_layer
+            ):
+                if tail_context is not None and idx == replay.cut:
+                    if batch is not None:
+                        # Write this source's KV for the whole chunk before narrowing
+                        # the attention queries, delayed mHC state, and routing IDs.
+                        layer(
+                            hidden_states,
+                            positions,
+                            input_ids,
+                            pre_mix,
+                            post_mix,
+                            res_mix,
+                            residual,
+                            cache_only=True,
+                        )
+                        (
+                            hidden_states,
+                            positions,
+                            input_ids,
+                            pre_mix,
+                            post_mix,
+                            res_mix,
+                            residual,
+                        ) = (
+                            t.index_select(0, batch.rows) if t is not None else None
+                            for t in (
+                                hidden_states,
+                                positions,
+                                input_ids,
+                                pre_mix,
+                                post_mix,
+                                res_mix,
+                                residual,
+                            )
+                        )
+                        workspace = self._compressed_kv_workspace()
+                        if workspace is not None:
+                            workspace.restore.invalidate()
+                        early_aux = len(aux_hidden_states)
+                    stack.enter_context(override_forward_context(tail_context))
                 hidden_states, residual, post_mix, res_mix, pre_mix = layer(
                     hidden_states,
                     positions,
@@ -1246,34 +1377,30 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                     post_mix,
                     res_mix,
                     residual,
-                    ffn_rows=ffn_rows,
+                    ffn_rows=ffn_rows if idx == source_layer else None,
                 )
-            else:
-                hidden_states, residual, post_mix, res_mix, pre_mix = layer(
-                    hidden_states,
-                    positions,
-                    input_ids,
-                    pre_mix,
-                    post_mix,
-                    res_mix,
-                    residual,
-                )
-            if (idx + 1) in self.aux_hidden_state_layers:
-                # ``hidden_states`` is this layer's delayed FFN output, not the
-                # hc stream, so folding it is what the next layer would do first.
-                # Mean-pool the hc_mult copies to the [T, H] the DSpark combiner
-                # wants -- a plain mean, not the learned ``pre_mix`` collapse.
-                aux_hidden_states.append(
-                    mhc.hc_post(hidden_states, residual, post_mix, res_mix).mean(dim=1)
-                )
+                if (idx + 1) in self.aux_hidden_state_layers:
+                    # ``hidden_states`` is this layer's delayed FFN output, not the
+                    # hc stream, so folding it is what the next layer would do first.
+                    # Mean-pool the hc_mult copies to the [T, H] the DSpark combiner
+                    # wants -- a plain mean, not the learned ``pre_mix`` collapse.
+                    aux_hidden_states.append(
+                        mhc.hc_post(hidden_states, residual, post_mix, res_mix).mean(
+                            dim=1
+                        )
+                    )
 
         hidden_states = mhc.hc_post(hidden_states, residual, post_mix, res_mix)
         if self.producer_prefix_state is not None:
             self.producer_prefix_state.capture(self, hidden_states, pre_mix, positions)
+        if batch is not None:
+            aux_hidden_states[early_aux:] = [
+                batch.restore(aux, full_size) for aux in aux_hidden_states[early_aux:]
+            ]
         pp_group = get_pp_group()
         if not pp_group.is_last_rank:
             tensors = {"hidden_states": hidden_states, "pre_mix": pre_mix}
-            num_tokens = positions.shape[0]
+            num_tokens = full_size
             if senders := envs.VLLM_ILU_V41_PREFILL_PP_QUANT_SENDERS:
                 from ._prefill_pp_codec import maybe_encode_hidden_states
 
@@ -1308,6 +1435,8 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
             return IntermediateTensors(tensors)
         hidden_states = mhc.hc_pre(hidden_states, pre_mix)
         hidden_states = self.norm(hidden_states)
+        if batch is not None:
+            hidden_states = batch.restore(hidden_states, full_size)
         aux_hidden_states = (
             self.collect_remote_aux_hidden_states(intermediate_tensors)
             + aux_hidden_states

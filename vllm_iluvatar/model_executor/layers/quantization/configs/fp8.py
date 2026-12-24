@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import sys
 from typing import Any
 
 import torch
@@ -13,6 +14,13 @@ from vllm.model_executor.layers.quantization import register_quantization_config
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
 
+from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.config.ilu_compute import (
+    compute_options,
+    reject_non_legacy_moe_quant_method,
+    select_four_bit_expert_compute,
+    validate_moe_quant_method,
+)
 from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.fp8_moe import (
     IluFp8MoEMethod,
 )
@@ -79,6 +87,13 @@ class IluFp8Config(Fp8Config):
             raise ValueError("Conflicting store_dtype and expert_dtype in FP8 config")
         if store_dtype is None:
             store_dtype = expert_dtype
+        if store_dtype == "w4a8_nn":
+            raise ValueError(
+                "FP8 quantization config with store_dtype='w4a8_nn' is no longer "
+                "supported; use standard compressed-tensors W4A8 checkpoints or "
+                "raw block-FP8 checkpoints with "
+                "additional_config.ilu_compute.moe.mode='ixmm_w4a8_nn'."
+            )
         gemm_format = cls.get_from_keys_or(config, ["gemm_format"], "TN")
         gemm_format = gemm_format.upper()
         # for models that not the all weights are fp8, those layer's name are passed with ignored_layers
@@ -122,10 +137,25 @@ class IluFp8Config(Fp8Config):
         still skip BF16 MTP layers (e.g. sliding-attn ``g_proj``).
         """
         prefixes = [prefix]
-        if prefix.startswith("model."):
-            prefixes.append(f"language_model.{prefix}")
-        elif prefix.startswith("language_model.model."):
-            prefixes.append(prefix[len("language_model.") :])
+        base = prefix
+        for head in ("draft.", "mtp."):
+            if base.startswith(head):
+                base = base[len(head) :]
+                prefixes.append(base)
+                break
+        if base.startswith("model.language_model."):
+            suffix = base[len("model.language_model.") :]
+            prefixes.extend((f"model.{suffix}", f"language_model.model.{suffix}"))
+        elif base.startswith("language_model.model."):
+            suffix = base[len("language_model.model.") :]
+            prefixes.extend((f"model.{suffix}", f"model.language_model.{suffix}"))
+        elif base.startswith("model."):
+            suffix = base[len("model.") :]
+            prefixes.extend(
+                (f"language_model.model.{suffix}", f"model.language_model.{suffix}")
+            )
+        elif base == "language_model.lm_head":
+            prefixes.append("lm_head")
 
         for candidate in prefixes:
             if is_layer_skipped(
@@ -159,23 +189,61 @@ class IluFp8Config(Fp8Config):
         if (
             isinstance(layer, RoutedExperts)
             and self.is_checkpoint_fp8_serialized
-            and self.store_dtype == "mxfp4"
             and not self._is_layer_skipped(prefix)
         ):
-            from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.mxfp4_moe import (
-                make_mxfp4_method,
-            )
+            if self.store_dtype == "mxfp4":
+                from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.mxfp4_moe import (
+                    make_mxfp4_method,
+                )
 
-            return make_mxfp4_method(layer), "quantized"
+                return make_mxfp4_method(layer), "quantized"
 
-        if (
-            isinstance(layer, RoutedExperts)
-            and self.is_checkpoint_fp8_serialized
-            and self.weight_block_size is not None
-            and self.store_dtype != "mxfp4"
-            and not self._is_layer_skipped(prefix)
-        ):
-            return IluFp8MoEMethod(self, layer), "quantized"
+            # Validate explicit quant_method before delegating to community
+            # per-tensor FP8, taking the native block-FP8 shortcut, or
+            # constructing IluFp8MoEMethod for an incompatible target mode.
+            moe_options = compute_options("moe")
+
+            if self.weight_block_size is None:
+                if moe_options:
+                    reject_non_legacy_moe_quant_method(source="FP8")
+            else:
+                moe_mode = moe_options.get("mode", "auto")
+                quant_method = moe_options.get("quant_method", "legacy")
+                if ilu_envs.VLLM_ILU_FP8_MOE_NATIVE and moe_mode == "auto":
+                    if quant_method != "legacy":
+                        reject_non_legacy_moe_quant_method(
+                            source="block-FP8", reason="VLLM_ILU_FP8_MOE_NATIVE"
+                        )
+                    from vllm_iluvatar.ilu_util.arch import is_ivcore30
+                    from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.block_scaled_moe import (
+                        IluFp8BlockScaledMoEMethod,
+                    )
+
+                    if not is_ivcore30():
+                        raise RuntimeError(
+                            "VLLM_ILU_FP8_MOE_NATIVE requires Iluvatar ivcore30 hardware"
+                        )
+                    return IluFp8BlockScaledMoEMethod(self, layer), "quantized"
+                if quant_method != "legacy":
+                    from vllm_iluvatar.ilu_util.arch import cuda_arch
+                    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+                        get_moe_backend,
+                    )
+
+                    device_arch = cuda_arch()
+                    selection = select_four_bit_expert_compute(
+                        device_arch, moe_mode, source="block-FP8"
+                    )
+                    weight_spec = get_moe_backend(selection).weight_specs[
+                        selection.layout
+                    ]
+                    validate_moe_quant_method(
+                        "block-FP8",
+                        weight_spec.format_id,
+                        quant_method,
+                        arch=device_arch,
+                    )
+                return IluFp8MoEMethod(self, layer), "quantized"
         return super().get_quant_method(layer, prefix), "quantized"
 
     # [ILU override] Fp8Config.get_quant_method — delta: first preserve the
@@ -205,7 +273,20 @@ class IluFp8Config(Fp8Config):
             select_fp8_method,
         )
 
-        if isinstance(original_method, IluFp8MoEMethod):
+        block_scaled_mod = sys.modules.get(
+            "vllm_iluvatar.model_executor.layers.quantization.backends.fp8.block_scaled_moe"
+        )
+        block_scaled_cls = (
+            getattr(block_scaled_mod, "IluFp8BlockScaledMoEMethod", None)
+            if block_scaled_mod is not None
+            else None
+        )
+        fp8_types: type | tuple[type, ...] = (
+            (IluFp8MoEMethod, block_scaled_cls)
+            if isinstance(block_scaled_cls, type)
+            else IluFp8MoEMethod
+        )
+        if isinstance(original_method, fp8_types):
             return select_fp8_method(original_method, runtime_method)
         return runtime_method if runtime_method is not None else original_method
 

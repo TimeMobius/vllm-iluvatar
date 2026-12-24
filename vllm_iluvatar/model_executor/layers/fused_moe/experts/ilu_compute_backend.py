@@ -10,6 +10,11 @@ from typing import ClassVar
 
 import torch
 
+from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
+
+# Tag carried by pre-packed EP FP8 tuples handed from IluMoERunner to compute backends.
+ROUTED_PACKED_TAG = "routed_packed"
+
 
 @dataclass(frozen=True)
 class MoEWeightSpec:
@@ -23,6 +28,8 @@ class MoEWeightSpec:
     alignment: int = 256
 
     def shapes(self, experts, n, k):
+        if self.scale_group_size == 32:
+            return (experts, k // 2, n), (experts, k // 32, n)
         if self.scale_group_size == 256:
             k = (k + 255) // 256 * 256
             return (experts, k // 2, n), (experts, k // 256, n)
@@ -70,6 +77,7 @@ class MoEComputeConfig:
     w2_k_padded: int | None = None
     w13_k_padded: int | None = None
     w2_n_padded: int | None = None
+    ep_size: int | None = None
 
     @property
     def w13_k(self):
@@ -137,6 +145,8 @@ class MoEComputeBackend(ABC):
     requires_activation_limit: ClassVar[bool] = True
     supports_prequantized_fp8: ClassVar[bool] = False
     supports_prequantized_int8: ClassVar[bool] = False
+    supports_packed_int8_prefill: ClassVar[bool] = False
+    supports_packed_int8_decode: ClassVar[bool] = False
 
     def __init__(self, config: MoEComputeConfig, selection):
         self.config = config
@@ -259,12 +269,14 @@ class MoEComputeBackend(ABC):
         )
 
     def local_range(self, expert_map):
-        start = (
-            self.config.ep_rank * self.local_num_experts
-            if expert_map is not None
-            else 0
+        if expert_map is None:
+            return 0, self.local_num_experts
+        return local_expert_range(
+            self.global_num_experts,
+            self.local_num_experts,
+            self.config.ep_rank,
+            self.config.ep_size,
         )
-        return start, start + self.local_num_experts
 
     @staticmethod
     def empty_standard_output(x, output, residual):
@@ -296,6 +308,32 @@ class MoEComputeBackend(ABC):
     @abstractmethod
     def run_batched(self, x, weights, scale, counts, *, output, workspace):
         """Write unweighted [E,capacity,H]; communication combine owns TopK."""
+
+    def ixmm_nn_support_error(self, weights: MoEWeights) -> str | None:
+        """Return why 3-column IXMM W4A8 NN grouped execution is unsupported, or None."""
+        return f"{self.name} does not support IXMM W4A8 NN grouped execution"
+
+    def prepare_ixmm_nn_weights(self, weights: MoEWeights) -> MoEWeights:
+        """Return non-owning W4A8 NN weights with IXMM-convention 2D FP32 scales."""
+        raise NotImplementedError(
+            f"{self.name} does not support IXMM W4A8 NN grouped execution"
+        )
+
+    def run_ixmm_fc1_act_quant(
+        self,
+        x: torch.Tensor,
+        scale_x: torch.Tensor,
+        weights: MoEWeights,
+        group_layout: torch.Tensor,
+        *,
+        fc1_out: torch.Tensor,
+        act_out: torch.Tensor,
+        act_scale_out: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run grouped W4A8 NN FC1 + SwiGLU INT8 quantization on a 3-column layout."""
+        raise NotImplementedError(
+            f"{self.name} does not support IXMM W4A8 NN grouped execution"
+        )
 
 
 @dataclass(frozen=True)

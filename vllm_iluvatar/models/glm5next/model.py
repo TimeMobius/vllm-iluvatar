@@ -79,6 +79,7 @@ from vllm_iluvatar.model_executor.layers.quantization.configs.fp8 import IluFp8C
 from . import mhc
 from .attention import (
     IluGlm5NextMLAAttention,
+    glm5next_index_group_builder,
     glm5next_topk_buffer_width,
     prepare_indexer_projection_weights,
 )
@@ -99,6 +100,7 @@ def _target_sequence_parallel(vllm_config: VllmConfig, *, is_mtp_layer=False):
     parallel = vllm_config.parallel_config
     return (
         vllm_config.model_config.hf_config.mhc
+        and envs.VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL
         and parallel.use_sequence_parallel_moe
         and parallel.all2all_backend == "allgather_reducescatter"
         and parallel.pipeline_parallel_size == 1
@@ -213,6 +215,7 @@ class IluGlm5NextMoE(Glm5NextMoE, IluFusedMoEEP):
             out_dtype=self.router_dtype,
             prefix=f"{prefix}.gate",
         )
+        self.gate.gather_before_gate_enabled = envs.VLLM_ILU_GLM5NEXT_GATHER_BEFORE_GATE
         if config.topk_method == "noaux_tc":
             bias_dtype = torch.float32 if is_ivcore30() else torch.bfloat16
             self.gate.e_score_correction_bias = nn.Parameter(
@@ -320,6 +323,7 @@ class IluGlm5NextDecoderLayer(Glm5NextDecoderLayer):
         prefix: str = "",
         topk_indices_buffer: torch.Tensor | None = None,
         is_mtp_layer: bool = False,
+        index_group_builder=None,
         **kwargs,
     ) -> None:
         super(Glm5NextDecoderLayer, self).__init__()
@@ -369,6 +373,7 @@ class IluGlm5NextDecoderLayer(Glm5NextDecoderLayer):
                 quant_config=mla_quant_config,
                 prefix=f"{prefix}.self_attn",
                 topk_indices_buffer=topk_indices_buffer,
+                index_group_builder=index_group_builder,
                 skip_rope=config.mla_nope,
             )
 
@@ -387,13 +392,8 @@ class IluGlm5NextDecoderLayer(Glm5NextDecoderLayer):
                     or (
                         is_mtp_layer
                         and _target_sequence_parallel(vllm_config, is_mtp_layer=False)
-                        and quant_config is not None
-                        and (
-                            quant_config.get_name() == "ilu_f4f8"
-                            or (
-                                is_ivcore30() and isinstance(quant_config, IluFp8Config)
-                            )
-                        )
+                        and is_ivcore30()
+                        and isinstance(quant_config, IluFp8Config)
                     )
                 ),
                 quant_config=quant_config,
@@ -704,6 +704,10 @@ class IluGlm5NextModel(Glm5NextModel, EagleModelMixin):
         else:
             self.embed_tokens = PPMissingLayer()
 
+        index_group_builder = glm5next_index_group_builder(
+            vllm_config, topk_indices_buffer
+        )
+
         def get_layer(prefix: str):
             layer_idx = int(prefix.rsplit(".", 1)[1])
             return IluGlm5NextDecoderLayer(
@@ -712,6 +716,7 @@ class IluGlm5NextModel(Glm5NextModel, EagleModelMixin):
                 layer_idx=layer_idx,
                 prefix=prefix,
                 topk_indices_buffer=topk_indices_buffer,
+                index_group_builder=index_group_builder,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
@@ -797,7 +802,7 @@ class IluGlm5NextModel(Glm5NextModel, EagleModelMixin):
         **kwargs,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         profile = envs.VLLM_ILU_GLM5_PROFILE
-        if profile is None:
+        if not profile:
             return self._forward_impl(
                 input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
             )

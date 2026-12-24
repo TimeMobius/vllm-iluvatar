@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import queue
+import sys
 import threading
 import time
 from collections import defaultdict
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -318,7 +320,59 @@ def test_dsv41_layout_pp_cut_handshake_and_replay_alignment(monkeypatch):
     assert conn.prefix_replay_alignment == 2
 
 
-def test_dsv41_packed_multi_ratio_registration_and_paired_scales(monkeypatch):
+@pytest.fixture
+def mock_nixl_bindings(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Inject mock nixl._bindings for unit tests running without NIXL installed."""
+    empty = object()
+    reg_dlist = MagicMock(return_value=empty)
+    bindings_mod = ModuleType("nixl._bindings")
+    bindings_mod.nixlRegDList = reg_dlist
+    nixl_mod = ModuleType("nixl")
+    nixl_mod.__path__ = []
+    nixl_mod._bindings = bindings_mod
+    monkeypatch.setitem(sys.modules, "nixl", nixl_mod)
+    monkeypatch.setitem(sys.modules, "nixl._bindings", bindings_mod)
+    return SimpleNamespace(empty=empty, nixlRegDList=reg_dlist)
+
+
+def _configure_producer_nixl_wrapper(
+    wrapper: MagicMock,
+    *,
+    agent_metadata: bytes,
+) -> MagicMock:
+    """Configure mock NIXL wrapper for pure kv_producer partial-metadata handshake."""
+    wrapper.nixl_mems = {"VRAM": object()}
+    wrapper.get_agent_metadata.return_value = agent_metadata
+    wrapper.get_partial_agent_metadata.return_value = agent_metadata
+    return wrapper
+
+
+def _assert_producer_connection_metadata(
+    worker: IluNixlPushConnectorWorker,
+    mock_nixl_bindings: SimpleNamespace,
+    expected_metadata: bytes,
+) -> IluNixlPushAgentMetadata:
+    """Verify pure kv_producer published empty VRAM descriptors with connection info."""
+    import msgspec
+
+    mock_nixl_bindings.nixlRegDList.assert_called_once_with(
+        worker.nixl_wrapper.nixl_mems["VRAM"], 0
+    )
+    worker.nixl_wrapper.get_partial_agent_metadata.assert_called_once_with(
+        mock_nixl_bindings.empty, inc_conn_info=True
+    )
+    worker.nixl_wrapper.get_agent_metadata.assert_not_called()
+    decoded = msgspec.msgpack.decode(
+        worker.xfer_handshake_metadata.agent_metadata_bytes,
+        type=IluNixlPushAgentMetadata,
+    )
+    assert decoded.agent_metadata == expected_metadata
+    return decoded
+
+
+def test_dsv41_packed_multi_ratio_registration_and_paired_scales(
+    monkeypatch, mock_nixl_bindings
+):
     from vllm_iluvatar.models.deepseek_v41 import compressed_kv
     from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
         PAYLOAD_PAGE_BYTES,
@@ -489,11 +543,14 @@ def test_dsv41_packed_multi_ratio_registration_and_paired_scales(monkeypatch):
     w._stack_descs = lambda addrs, length, dev: np.column_stack(
         [addrs, np.full(len(addrs), length), np.full(len(addrs), dev)]
     )
-    w.nixl_wrapper = MagicMock()
-    w.nixl_wrapper.get_agent_metadata.return_value = b"agent"
+    w.nixl_wrapper = _configure_producer_nixl_wrapper(
+        MagicMock(), agent_metadata=b"agent"
+    )
     w.nixl_wrapper.prep_xfer_dlist.return_value = 77
 
     w.register_kv_caches(kv_caches)
+
+    _assert_producer_connection_metadata(w, mock_nixl_bindings, b"agent")
 
     assert w.num_blocks == num_blocks
     assert w._physical_blocks_per_logical_kv_block == 1
@@ -517,8 +574,9 @@ def test_dsv41_packed_multi_ratio_registration_and_paired_scales(monkeypatch):
     assert w.xfer_handshake_metadata.indexer_kv_layout == "split"
 
 
-def test_dsv41_empty_producer_rank_handshakes_and_completes_notif_only(monkeypatch):
-    """Verify V4.1 PP stage with all layers skipped (e.g. stage [3,6) in 3,3,3,3,2,2,2,22)."""
+@pytest.fixture
+def empty_push_producer(monkeypatch, mock_nixl_bindings):
+    """V4.1 PP stage with all local layers skipped."""
     swa_only = "model.layers.3.attn.swa_cache"
     monkeypatch.setattr(skip_layers, "_SKIP_LAYERS", {swa_only})
     monkeypatch.delenv("VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", raising=False)
@@ -590,24 +648,29 @@ def test_dsv41_empty_producer_rank_handshakes_and_completes_notif_only(monkeypat
     p_worker._writer_done_sending = queue.Queue()
     p_worker._push_writer_thread = MagicMock()
     notifs = []
-    p_worker.nixl_wrapper = MagicMock()
-    p_worker.nixl_wrapper.get_agent_metadata.return_value = b"empty-agent"
+    p_worker.nixl_wrapper = _configure_producer_nixl_wrapper(
+        MagicMock(), agent_metadata=b"empty-agent"
+    )
     p_worker.nixl_wrapper.add_remote_agent.return_value = "d_agent_0"
     p_worker.nixl_wrapper.send_notif.side_effect = (
         lambda agent, notif_msg=None: notifs.append((agent, notif_msg))
     )
 
     p_worker.register_kv_caches({swa_only: torch.zeros((8, 64, 16), dtype=torch.uint8)})
+    return p_worker, notifs
+
+
+def test_dsv41_empty_producer_rank_handshakes_and_completes_notif_only(
+    empty_push_producer, mock_nixl_bindings
+):
+    p_worker, notifs = empty_push_producer
     assert p_worker._empty_producer_rank is True
     assert p_worker.num_regions == 0
     assert p_worker.block_len_per_layer == []
 
     # D-side _add_notif_only_remote_agent must accept empty block_lens without IndexError!
-    import msgspec
-
-    empty_meta = msgspec.msgpack.decode(
-        p_worker.xfer_handshake_metadata.agent_metadata_bytes,
-        type=IluNixlPushAgentMetadata,
+    empty_meta = _assert_producer_connection_metadata(
+        p_worker, mock_nixl_bindings, b"empty-agent"
     )
     d_worker = object.__new__(IluNixlPushConnectorWorker)
     d_worker.block_len_per_layer = [65536]
@@ -667,6 +730,81 @@ def test_dsv41_empty_producer_rank_handshakes_and_completes_notif_only(monkeypat
     assert notifs == []
     assert p_worker._writer_done_sending.get_nowait() == ("req-1", False)
     assert p_worker._effective_pp_producers_for_remote("decode", 0) == 4
+
+
+def test_push_non_mtp_speculation_has_zero_mtp_depth(empty_push_producer):
+    worker, _ = empty_push_producer
+    worker.vllm_config.speculative_config = SimpleNamespace(
+        method="ngram", num_speculative_tokens=5
+    )
+    worker._set_push_handshake_metadata()
+    assert worker.xfer_handshake_metadata.mtp_depth == 0
+
+
+@pytest.mark.parametrize("enforce_hash", [True, False])
+@pytest.mark.parametrize(
+    "local,remote", [(0, 0), (5, 5), (0, 5), (5, 0), (3, 5), (0, None)]
+)
+def test_push_mtp_depth_before_peer_install(
+    empty_push_producer, monkeypatch, local, remote, enforce_hash
+):
+    import msgspec
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push import (
+        handshake,
+    )
+
+    worker, _ = empty_push_producer
+    if local:
+        worker.vllm_config.speculative_config = SimpleNamespace(
+            method="mtp", num_speculative_tokens=local
+        )
+        worker._set_push_handshake_metadata()
+
+    # The first TP rank matches. A failure on the second must reject both,
+    # even when heterogeneous PP allows the compatibility hash to differ.
+    wire = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(worker.xfer_handshake_metadata)
+    )
+    agent = msgspec.msgpack.decode(wire["agent_metadata_bytes"])
+    agent.update(engine_id="decode", pp_split="40", pp_rank=0)
+    wire["compatibility_hash"] = "different"
+
+    def reply(rank, depth):
+        payload = dict(wire)
+        payload["agent_metadata_bytes"] = msgspec.msgpack.encode(
+            dict(agent, tp_rank=rank)
+        )
+        if depth is None:
+            payload.pop("mtp_depth", None)
+        else:
+            payload["mtp_depth"] = depth
+        return msgspec.msgpack.encode(payload)
+
+    sock = MagicMock()
+    sock.recv.side_effect = [reply(0, local), reply(1, remote)]
+    monkeypatch.setattr(handshake, "zmq_ctx", lambda *_: contextlib.nullcontext(sock))
+    worker.use_host_buffer = True
+    worker.pcp_size = worker.dcp_size = 1
+    worker._handshake_uses_pp_tuple_protocol = False
+    worker.enforce_compat_hash = enforce_hash
+    worker.transfer_topo = MagicMock()
+    worker.transfer_topo.handshake_target_ranks.return_value = [0, 1]
+    worker._install_fetched_handshake = MagicMock()
+    if local == remote:
+        worker._nixl_handshake("localhost", 1234, 2, "decode", remote_pp_split="40")
+        worker._install_fetched_handshake.assert_called_once()
+        assert wire["mtp_depth"] == local
+    else:
+        error = (
+            "mtp_depth"
+            if remote is None
+            else (f"MTP depth mismatch: local={local}, remote={remote}")
+        )
+        with pytest.raises(RuntimeError, match=error):
+            worker._nixl_handshake("localhost", 1234, 2, "decode", remote_pp_split="40")
+        worker._install_fetched_handshake.assert_not_called()
+    assert sock.recv.call_count == 2
 
 
 def test_native_nixl_vram_v41_push_write_end_to_end(monkeypatch):
@@ -976,6 +1114,7 @@ def test_native_nixl_vram_v41_push_write_end_to_end(monkeypatch):
         # -> D asks for 2 middle blocks starting at index 1 into D blocks [3,1] & [0,4].
         reg_data = {
             "request_id": "d-e2e-1",
+            "producer_request_id": "p-e2e-1",
             "decode_engine_id": d_worker.engine_id,
             "decode_host": "127.0.0.1",
             "decode_port": 0,
@@ -1462,6 +1601,7 @@ def test_native_nixl_vram_glm5_flash_push_write_end_to_end(monkeypatch):
 
         reg_data = {
             "request_id": "glm-d-req-1",
+            "producer_request_id": "glm-p-req-1",
             "decode_engine_id": d_engine_id,
             "decode_host": "127.0.0.1",
             "decode_port": 0,
@@ -1904,7 +2044,27 @@ def test_p0_v2_bitset_dedup_and_fast_err_circuit_breaker():
     assert dw._failed_recv_reqs.get_nowait() == "req-err"
 
 
-def test_p1_single_owner_handshake_executes_nixl_ops_on_writer_thread():
+@pytest.fixture
+def writer_device_bindings(monkeypatch):
+    """Run control-only tests on the real writer thread without GPU memory."""
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push import (
+        push_worker,
+    )
+
+    bindings = []
+
+    def bind_device(device):
+        bindings.append((threading.current_thread().name, device))
+
+    monkeypatch.setattr(
+        push_worker, "current_platform", SimpleNamespace(set_device=bind_device)
+    )
+    return bindings
+
+
+def test_p1_single_owner_handshake_executes_nixl_ops_on_writer_thread(
+    writer_device_bindings,
+):
     """P1-2: Initiator thread runs ZMQ only, while add_remote_agent & prep_xfer_dlist execute on nixl-push-writer."""
     w = object.__new__(IluNixlPushConnectorWorker)
     w.engine_id = "prefill"
@@ -1988,6 +2148,7 @@ def test_p1_single_owner_handshake_executes_nixl_ops_on_writer_thread():
         initiator.join(timeout=3.0)
         assert not initiator.is_alive()
         assert res["agents"] == {0: "installed-on-writer"}
+        assert writer_device_bindings == [("nixl-push-writer", 0)]
         assert caller_threads == ["nixl-push-writer"]
     finally:
         w._push_writer_stop.set()
@@ -2004,9 +2165,14 @@ def _lease_report_worker():
     w._writer_done_sending = queue.Queue()
     w._send_done_pending = {}
     w._send_done_pending_lock = threading.Lock()
-    w._lease_renewals = {}
     w._kv_lease_duration_cfg = 30
-    w._max_lease_renewals = 12
+    w._push_registration_timeout = 480.0
+    w._max_lease_duration = 510.0
+    w._lease_hard_deadlines = {}
+    w._lease_capped_reqs = set()
+    w._lease_err_notified_reqs = set()
+    w._source_retire_inbox = queue.Queue()
+    w._req_peer_targets = {}
     w._lease_extension = 20
     w._obs_stats = None
     w._chunk_lock = threading.Lock()
@@ -2198,7 +2364,11 @@ def test_opt_nixl_proxy_protocol_alignment(monkeypatch):
     decoded_hb = MsgpackDecoder(StockHeartbeatInfo).decode(raw_hb)
     assert decoded_hb.port == 8020
 
-    # Verify side-channel listener answers Router's 2-tuple disconnect message.
+    # Verify side-channel listener waits for all worker ACKs before replying to
+    # Router's 2-tuple disconnect message.
+    sched._teardown_timeout = 5.0
+    sched.vllm_config.parallel_config.pipeline_parallel_size = 2
+    sched.vllm_config.parallel_config.tensor_parallel_size = 1
     ready = threading.Event()
     stop = threading.Event()
     port = 39455
@@ -2211,22 +2381,39 @@ def test_opt_nixl_proxy_protocol_alignment(monkeypatch):
     assert ready.wait(timeout=2.0)
     try:
         ctx = zmq.Context()
-        sock = ctx.socket(zmq.REQ)
-        sock.connect(f"tcp://127.0.0.1:{port}")
-        sock.setsockopt(zmq.RCVTIMEO, 2000)
-        sock.send(msgspec.msgpack.encode(("disconnect", ["eng-p1", 99])))
-        reply = sock.recv()
+        router_sock = ctx.socket(zmq.REQ)
+        router_sock.connect(f"tcp://127.0.0.1:{port}")
+        router_sock.setsockopt(zmq.RCVTIMEO, 2000)
+        router_sock.send(msgspec.msgpack.encode(("disconnect", ["eng-p1", 99])))
+
+        # Send ACKs for all expected_workers (2) via side-channel socket.
+        for rank in range(2):
+            ack_sock = ctx.socket(zmq.REQ)
+            ack_sock.setsockopt(zmq.LINGER, 0)
+            ack_sock.setsockopt(zmq.RCVTIMEO, 2000)
+            ack_sock.connect(f"tcp://127.0.0.1:{port}")
+            ack_sock.send(
+                msgspec.msgpack.encode(
+                    ("teardown_complete", ("eng-p1", 1, 99, rank, "closed"))
+                )
+            )
+            assert ack_sock.recv() == b""
+            ack_sock.close(linger=0)
+
+        reply = router_sock.recv()
         assert reply == b"teardown_complete"
-        sock.close()
+        router_sock.close(linger=0)
         ctx.destroy(linger=0)
     finally:
         stop.set()
         t.join(timeout=2.0)
 
     meta = sched.build_connector_meta(SimpleNamespace())
-    assert meta.disconnected_engines == ("eng-p1",)
+    # Teardown already completed, so do not replay into worker metadata.
+    assert meta.disconnected_engines == ()
     assert "eng-p1" not in sched._proxy_meta_cache
     assert "eng-p1" not in sched._heartbeat_by_engine
+    assert "chatcmpl-test-1" not in sched._heartbeat_req_engine
 
 
 def test_send_completion_waits_for_last_chunk_before_reporting():
@@ -2259,17 +2446,79 @@ def test_send_completion_waits_for_inflight_write_after_last_chunk():
     assert w.get_transfer_results().finished_sending == {"req-inflight"}
 
 
-def test_heartbeat_renewals_are_capped_so_blocks_eventually_free():
-    """A decoder that keeps heartbeating must not pin producer KV forever."""
+def test_heartbeat_absolute_lease_duration_cap_clamps_and_notifies_err(monkeypatch):
+    """P-side KV lease is capped by absolute duration, clamps renewals, and emits :ERR."""
     w = _lease_report_worker()
-    w._reqs_to_send["req-pin"] = time.perf_counter() + 30.0
+    w._max_lease_duration = 510.0
+    w._lease_extension = 20
+    w._remote_agents = {"D-1": {0: "agent-d0"}}
+    w._req_peer_targets["req-pin"] = ("D-1", "req-pin")
+    sent_err_notifs: list[tuple[str, str, int]] = []
+    w._emit_fast_err_notif = lambda rem_req_id, dst_eid, rkey: sent_err_notifs.append(
+        (rem_req_id, dst_eid, rkey)
+    )
 
-    for _ in range(w._max_lease_renewals):
-        w._handle_heartbeat("req-pin")
-    assert w._reqs_to_send["req-pin"] > time.perf_counter()
+    clock = [100.0]
+    monkeypatch.setattr(
+        "vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.push_worker.time.perf_counter",
+        lambda: clock[0],
+    )
 
-    w._handle_heartbeat("req-pin")  # over the cap -> force expiry
-    assert w._reqs_to_send["req-pin"] <= time.perf_counter()
+    w._reqs_to_process.add("req-pin")
+    w._reqs_to_send["req-pin"] = clock[0] + 30.0
+    w._lease_hard_deadlines["req-pin"] = clock[0] + w._max_lease_duration  # 610.0
+
+    # Near the ceiling (t=605): extension (605+20=625) must be clamped to hard_deadline (610).
+    clock[0] = 605.0
+    w._handle_heartbeat("req-pin")
+    assert w._reqs_to_send["req-pin"] == 610.0
+
+    # At/past hard deadline (t=610): forces immediate expiry and triggers :ERR on writer.
+    clock[0] = 610.0
+    w._handle_heartbeat("req-pin")
+    assert w._reqs_to_send["req-pin"] <= 610.0
+    assert w.get_push_observability_stats()["lease_renewal_capped"] == 1
+
+    res = w.get_transfer_results()
+    assert res.finished_sending == {"req-pin"}
+    assert "req-pin" not in w._reqs_to_send
+    assert "req-pin" not in w._lease_hard_deadlines
+
+    # With no background writer the synchronous owner finishes the lease.
+    assert sent_err_notifs == [("req-pin", "D-1", 0)]
+
+
+def test_lease_expiry_defers_block_reclaim_while_proc_write_inflight(monkeypatch):
+    """P must not free KV blocks while an RDMA WRITE handle is still in PROC."""
+    w = _lease_report_worker()
+    w._max_lease_duration = 60.0
+    clock = [100.0]
+    monkeypatch.setattr(
+        "vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.push_worker.time.perf_counter",
+        lambda: clock[0],
+    )
+    w._reqs_to_process.add("req-proc")
+    w._reqs_to_send["req-proc"] = 130.0
+    w._lease_hard_deadlines["req-proc"] = 160.0
+    w._sending_transfers["req-proc"] = [777]
+
+    # Hard deadline reached while WRITE is still in PROC: keeps blocks pinned.
+    clock[0] = 165.0
+    res1 = w.get_transfer_results()
+    assert "req-proc" not in res1.finished_sending
+    assert "req-proc" in w._reqs_to_send
+    assert w._source_draining == {"req-proc": True}
+
+    # A second poll while still PROC keeps the original drain.
+    res2 = w.get_transfer_results()
+    assert "req-proc" not in res2.finished_sending
+    assert w._source_draining == {"req-proc": True}
+
+    # Once PROC handle exits, lease reclamation frees blocks immediately.
+    w._sending_transfers.pop("req-proc")
+    res3 = w.get_transfer_results()
+    assert res3.finished_sending == {"req-proc"}
+    assert "req-proc" not in w._reqs_to_send
 
 
 # ========================================================================= #
@@ -2708,8 +2957,21 @@ def test_push_handshake_listener_serves_e25_get_state_over_zmq(tmp_path, monkeyp
         assert unsupported_raw == b""
         sched.prefix_state = saved_state
 
-        # 3. Disconnect message still works alongside GET_STATE on the same socket.
+        # 3. Disconnect message still works alongside GET_STATE on the same socket
+        #    and waits for all expected worker ACKs (tp=2 * pp=4 = 8) before replying.
         sock.send(msgspec.msgpack.encode(("disconnect", ["eng-dead", 7])))
+        ack_sock = ctx.socket(zmq.REQ)
+        ack_sock.setsockopt(zmq.LINGER, 0)
+        ack_sock.setsockopt(zmq.RCVTIMEO, 2000)
+        ack_sock.connect(f"tcp://127.0.0.1:{port}")
+        for rank in range(8):
+            ack_sock.send(
+                msgspec.msgpack.encode(
+                    ("teardown_complete", ("eng-dead", 1, 7, rank, "closed"))
+                )
+            )
+            assert ack_sock.recv() == b""
+        ack_sock.close(linger=0)
         assert sock.recv() == b"teardown_complete"
         sock.close()
     finally:
@@ -2826,3 +3088,1643 @@ def test_push_worker_skips_nonzero_replicated_pcp_start_load_kv():
     w.start_load_kv(meta)
     assert w._chunk_current == set()
     assert w._chunk_pending == {}
+
+
+def test_push_scheduler_and_worker_timeout_puts_req_into_failed_recving(monkeypatch):
+    """D-side push registration expiration reaches Worker and emits failed_recving."""
+    import queue
+    from types import SimpleNamespace
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import RemoteMeta
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.metadata import (
+        ReqMeta,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.push_scheduler import (
+        IluNixlPushConnectorScheduler,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.push_worker import (
+        IluNixlPushConnectorWorker,
+    )
+
+    # --- Scheduler side: expired _push_registration_deadlines populates meta.expired_recv_reqs ---
+    sched = object.__new__(IluNixlPushConnectorScheduler)
+    sched._push_registration_deadlines = {"req-sched-exp": 5.0, "req-live": 100.0}
+    sched._push_pending_registrations = {
+        "req-sched-exp": {"dummy": 1},
+        "req-live": {"dummy": 2},
+    }
+    sched._reqs_need_recv = {}
+    sched._reqs_need_save = {}
+    sched._reqs_need_send = {}
+    sched._reqs_in_batch = set()
+    sched._reqs_not_processed = set()
+    sched._heartbeat_by_engine = {}
+    sched._heartbeat_req_engine = {}
+    sched._last_heartbeat_time = 0.0
+    sched.use_host_buffer = False
+    sched.fp8_wire_staging_enabled = False
+    sched._remote_block_starts = {}
+    sched._newly_finished_push_blocks = {}
+    sched._finished_request_blocks = {}
+    sched._push_registration_timeout = 10.0
+    sched._chunk_candidates = {}
+    sched.prefix_state = None
+
+    clock = [10.0]
+    monkeypatch.setattr(
+        "vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler.time.perf_counter",
+        lambda: clock[0],
+    )
+    monkeypatch.setattr(
+        "vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.base_scheduler.time.perf_counter",
+        lambda: clock[0],
+    )
+
+    sched_out = SimpleNamespace(
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[], resumed_req_ids=set()),
+        num_scheduled_tokens={},
+    )
+    meta = sched.build_connector_meta(sched_out)
+    assert meta.expired_recv_reqs == ("req-sched-exp",)
+    assert "req-sched-exp" not in sched._push_registration_deadlines
+    assert "req-sched-exp" not in sched._push_pending_registrations
+    assert "req-live" in sched._push_registration_deadlines
+
+    # update_connector_output also clears failed_recving from deadlines/pending.
+    sched.update_connector_output(
+        SimpleNamespace(
+            finished_sending=set(),
+            finished_recving=set(),
+            failed_recving={"req-live"},
+            invalid_block_ids=set(),
+        )
+    )
+    assert "req-live" not in sched._push_registration_deadlines
+
+    # --- Worker side: both scheduler-expired and worker-deadline-expired emit failed_recving ---
+    expired_recorded = []
+    w = object.__new__(IluNixlPushConnectorWorker)
+    w.transfer_topo = object()
+    w.kv_transfer_config = SimpleNamespace(
+        get_from_extra_config=lambda k, d=None: 5.0
+        if k == "push_registration_timeout"
+        else d
+    )
+    w._push_registration_timeout = 5.0
+    w._recv_deadlines = {}
+    w._scheduler_expired_recv_reqs = set()
+    w._recving_metadata = {
+        "req-sched-exp": ReqMeta(
+            local_block_ids=([1, 2], [3]),
+            local_physical_block_ids=([1, 2], [3]),
+            tp_size=1,
+            remote=RemoteMeta(
+                block_ids=(), engine_id="P", request_id="p-sched-exp", host="h", port=1
+            ),
+            awaiting_kvs=True,
+        ),
+        "req-worker-exp": ReqMeta(
+            local_block_ids=([4, 5], [6]),
+            local_physical_block_ids=([4, 5], [6]),
+            tp_size=1,
+            remote=RemoteMeta(
+                block_ids=(), engine_id="P", request_id="p-worker-exp", host="h", port=1
+            ),
+            awaiting_kvs=True,
+        ),
+        "req-done-race": ReqMeta(
+            local_block_ids=([7], [8]),
+            local_physical_block_ids=([7], [8]),
+            tp_size=1,
+            remote=RemoteMeta(
+                block_ids=(), engine_id="P", request_id="p-done-race", host="h", port=1
+            ),
+            awaiting_kvs=True,
+        ),
+    }
+    w._recving_transfers = {"req-done-race": []}
+    w._recv_failures = set()
+    w._failed_recv_reqs = queue.Queue()
+    w._pending_recv_notifs = {}
+    w._recv_notif_bitsets = {
+        "recv:req-sched-exp": {(0, 0)},
+        "recv:p-worker-exp": {(0, 0)},
+    }
+    w.consumer_notification_counts_by_req = {"recv:req-sched-exp": 1}
+    w.pre_recvs = {"p-worker-exp"}
+    w._invalid_block_ids = queue.Queue()
+    w._is_hma_required = True
+    w.kv_cache_config = SimpleNamespace(kv_cache_groups=[object(), object()])
+    w.use_host_buffer = False
+    w.xfer_stats = SimpleNamespace(
+        record_kv_expired_req=lambda: expired_recorded.append(1)
+    )
+    w._get_new_notifs = lambda: set()
+    w._pop_done_transfers = lambda transfers: ({"req-done-race"}, set())
+    w._send_pending_recv_notifs = lambda req_id: None
+    w._sync_device_after_direct_recv = lambda reqs: None
+    w._reap_expired_send_leases = lambda done_sending: None
+    w._cleanup_replaced_remote_engines = lambda: None
+
+    w._scheduler_expired_recv_reqs.update({"req-sched-exp", "req-done-race"})
+    w._recv_deadlines["req-worker-exp"] = 8.0
+    w._recv_deadlines["req-done-race"] = 8.0
+
+    monkeypatch.setattr(
+        "vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.base_worker.time.perf_counter",
+        lambda: clock[0],
+    )
+    res = w._base_push_transfer_results()
+    assert res.finished_recving == {"req-sched-exp", "req-worker-exp", "req-done-race"}
+    assert res.failed_recving == {"req-sched-exp", "req-worker-exp"}
+    assert expired_recorded == [1, 1]
+    assert not w._recving_metadata
+    assert not w._recv_deadlines
+    assert "recv:req-sched-exp" not in w._recv_notif_bitsets
+    assert "recv:p-worker-exp" not in w._recv_notif_bitsets
+    assert "p-worker-exp" not in w.pre_recvs
+    assert w._invalid_block_ids.empty()
+
+
+def test_push_registration_timeout_single_config_key_ignores_legacy_aliases(
+    tmp_path, monkeypatch
+):
+    """Only ``push_registration_timeout`` is honoured (default 480s); legacy aliases are ignored."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.metadata import (
+        DEFAULT_PUSH_REGISTRATION_TIMEOUT_S,
+        resolve_push_registration_timeout,
+    )
+
+    monkeypatch.delenv("VLLM_ILU_NIXL_PROXY_ADDR", raising=False)
+    monkeypatch.delenv("IXLLM_ADDR_PD", raising=False)
+
+    def _make_cfg(extra: dict):
+        cfg = _e25_vllm_config(tmp_path, role="kv_consumer", tp=1, pp=1)
+        cfg.kv_transfer_config.kv_connector_extra_config = dict(extra)
+        cfg.kv_transfer_config.get_from_extra_config = (
+            lambda k,
+            d=None,
+            _e=cfg.kv_transfer_config.kv_connector_extra_config: _e.get(k, d)
+        )
+        return cfg
+
+    kv_cfg = _e25_kv_cache_config()
+
+    # 1. Default when unset -> 480.0
+    cfg_default = _make_cfg({})
+    conn_default = IluNixlPushConnector(cfg_default, KVConnectorRole.SCHEDULER, kv_cfg)
+    try:
+        assert conn_default.connector_scheduler._push_registration_timeout == 480.0
+    finally:
+        conn_default.shutdown()
+    assert resolve_push_registration_timeout(cfg_default.kv_transfer_config) == 480.0
+
+    # 2. Legacy aliases (recv_timeout, decoder_kv_blocks_ttl) must be completely ignored!
+    cfg_legacy = _make_cfg({"recv_timeout": 15, "decoder_kv_blocks_ttl": 25})
+    conn_legacy = IluNixlPushConnector(cfg_legacy, KVConnectorRole.SCHEDULER, kv_cfg)
+    try:
+        assert (
+            conn_legacy.connector_scheduler._push_registration_timeout
+            == DEFAULT_PUSH_REGISTRATION_TIMEOUT_S
+        )
+    finally:
+        conn_legacy.shutdown()
+
+    w_legacy = object.__new__(IluNixlPushConnectorWorker)
+    w_legacy.kv_transfer_config = cfg_legacy.kv_transfer_config
+    assert w_legacy._get_push_recv_timeout() == 480.0
+
+    # 3. Explicit push_registration_timeout takes effect on both Scheduler and Worker.
+    cfg_explicit = _make_cfg(
+        {
+            "push_registration_timeout": 120,
+            "recv_timeout": 15,
+            "decoder_kv_blocks_ttl": 25,
+        }
+    )
+    conn_explicit = IluNixlPushConnector(
+        cfg_explicit, KVConnectorRole.SCHEDULER, kv_cfg
+    )
+    try:
+        assert conn_explicit.connector_scheduler._push_registration_timeout == 120.0
+    finally:
+        conn_explicit.shutdown()
+
+    w_explicit = object.__new__(IluNixlPushConnectorWorker)
+    w_explicit.kv_transfer_config = cfg_explicit.kv_transfer_config
+    assert w_explicit._get_push_recv_timeout() == 120.0
+
+    # 4. Non-positive values are rejected.
+    cfg_bad = _make_cfg({"push_registration_timeout": 0})
+    with pytest.raises(ValueError, match="push_registration_timeout"):
+        resolve_push_registration_timeout(cfg_bad.kv_transfer_config)
+
+
+@pytest.mark.usefixtures("writer_device_bindings")
+def test_push_disconnect_idle_workers_end_to_end_teardown_ack():
+    """Idle workers receive disconnect over ROUTER<->DEALER and ACK without engine steps."""
+    import socket
+
+    import msgspec
+    import zmq
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    port = _free_port()
+    sched = object.__new__(IluNixlPushConnectorScheduler)
+    sched.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1, tensor_parallel_size=2
+        )
+    )
+    sched._init_proxy_registration()
+    sched._teardown_timeout = 5.0
+    sched._proxy_meta_cache["eng-dead"] = {"tp_size": 1}
+
+    ready = threading.Event()
+    stop = threading.Event()
+    encoded_data = {(0, 0): b"m0", (0, 1): b"m1"}
+    listener = threading.Thread(
+        target=sched._nixl_handshake_listener,
+        args=(encoded_data, ready, stop, "127.0.0.1", port),
+        daemon=True,
+    )
+    listener.start()
+    assert ready.wait(timeout=2.0)
+
+    workers: list[IluNixlPushConnectorWorker] = []
+    cleaned: list[tuple[int, str]] = []
+    try:
+        for rank in range(2):
+            w = _lease_report_worker()
+            w.tp_rank = rank
+            w._worker_global_rank = rank
+            w.device_id = 0
+            w._cuda_device_id = 0
+            w._is_consumer_role = True
+            w._session_role = "consumer"
+            w._consumer_disconnect_grace = 0.0
+            w._producer_disconnect_drain_timeout = 5.0
+            w._scheduler_side_channel_addr = f"tcp://127.0.0.1:{port}"
+            w._session_lock = threading.Lock()
+            w._remote_sessions = {}
+            w._engine_generations = {}
+            w._disconnect_inbox = queue.Queue()
+            w._teardown_report_outbox = queue.Queue()
+            w._ctrl_listener_stop = threading.Event()
+            w._ctrl_listener_thread = None
+            w._push_writer_stop = threading.Event()
+            w._push_writer_thread = None
+            w._recv_state_lock = threading.Lock()
+            w._recving_engine_by_req = {}
+            w._disconnect_failed_recv_reqs = set()
+            w._reg_send_inbox = queue.Queue()
+            w._deferred_push_inbox = queue.Queue()
+            w._finished_blocks_inbox = queue.Queue()
+            w._handshake_install_inbox = queue.Queue()
+            w._hb_send_inbox = queue.Queue()
+            w._raw_notif_send_inbox = queue.Queue()
+            w._evict_engine_inbox = queue.Queue()
+            w._pending_engine_evictions = set()
+            w._handshake_lock = threading.Lock()
+            w._remote_agents = {"eng-dead": {0: f"agent-{rank}"}}
+            w.nixl_wrapper = SimpleNamespace(get_new_notifs=lambda: {})
+            w._cleanup_remote_engine = lambda eid, log_eviction=False, _r=rank, _w=w: (
+                _w._remote_agents.pop(eid, None),
+                cleaned.append((_r, eid)),
+            )
+            w._start_push_writer()
+            workers.append(w)
+
+        # Wait briefly so both DEALER control sockets finish registration.
+        time.sleep(0.35)
+
+        ctx = zmq.Context()
+        router_sock = ctx.socket(zmq.REQ)
+        router_sock.setsockopt(zmq.LINGER, 0)
+        router_sock.setsockopt(zmq.RCVTIMEO, 3000)
+        router_sock.connect(f"tcp://127.0.0.1:{port}")
+        try:
+            router_sock.send(msgspec.msgpack.encode(("disconnect", ["eng-dead", 101])))
+            assert router_sock.recv() == b"teardown_complete"
+            # Idempotent replay of completed teardown_id returns cached result immediately.
+            router_sock.send(msgspec.msgpack.encode(("disconnect", ["eng-dead", 101])))
+            assert router_sock.recv() == b"teardown_complete"
+        finally:
+            router_sock.close(linger=0)
+            ctx.destroy(linger=0)
+
+        assert sorted(cleaned) == [(0, "eng-dead"), (1, "eng-dead")]
+        assert "eng-dead" not in sched._proxy_meta_cache
+    finally:
+        for w in workers:
+            w._ctrl_listener_stop.set()
+            w._push_writer_stop.set()
+            w._push_writer_wake.set()
+        for w in workers:
+            if w._ctrl_listener_thread is not None:
+                w._ctrl_listener_thread.join(timeout=2.0)
+            if w._push_writer_thread is not None:
+                w._push_writer_thread.join(timeout=2.0)
+        stop.set()
+        listener.join(timeout=2.0)
+
+
+class _ResettableTcpProxy:
+    """Minimal loopback TCP proxy that can hard-RST active sockets on demand."""
+
+    def __init__(self, target_port: int) -> None:
+        import socket
+
+        self._target_port = target_port
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._paused = False
+        self._pairs: list[tuple[socket.socket, socket.socket]] = []
+        self.accept_count = 0
+
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._srv.bind(("127.0.0.1", 0))
+        self._srv.listen(16)
+        self._srv.settimeout(0.1)
+        self.port = int(self._srv.getsockname()[1])
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def _rst_close(sock) -> None:
+        import socket
+        import struct
+
+        linger_rst = struct.pack("ii", 1, 0)
+        with contextlib.suppress(OSError):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger_rst)
+        with contextlib.suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            sock.close()
+
+    @staticmethod
+    def _pipe(src, dst) -> None:
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    break
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                dst.shutdown(1)
+
+    def _accept_loop(self) -> None:
+        import socket
+
+        while not self._stop.is_set():
+            with self._cond:
+                while self._paused and not self._stop.is_set():
+                    self._cond.wait()
+                if self._stop.is_set():
+                    break
+            try:
+                client, _ = self._srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with self._cond:
+                if self._stop.is_set() or self._paused:
+                    self._rst_close(client)
+                    continue
+            try:
+                upstream = socket.create_connection(
+                    ("127.0.0.1", self._target_port), timeout=2.0
+                )
+            except OSError:
+                client.close()
+                continue
+            client.settimeout(None)
+            upstream.settimeout(None)
+            with self._cond:
+                if self._stop.is_set() or self._paused:
+                    self._rst_close(client)
+                    self._rst_close(upstream)
+                    continue
+                self._pairs.append((client, upstream))
+                self.accept_count += 1
+            threading.Thread(
+                target=self._pipe, args=(client, upstream), daemon=True
+            ).start()
+            threading.Thread(
+                target=self._pipe, args=(upstream, client), daemon=True
+            ).start()
+
+    def reset_active(self, *, pause_reconnect: bool = False) -> None:
+        with self._cond:
+            if pause_reconnect:
+                self._paused = True
+            pairs = list(self._pairs)
+            self._pairs.clear()
+        for c, u in pairs:
+            self._rst_close(c)
+            self._rst_close(u)
+
+    def resume_accept(self) -> None:
+        with self._cond:
+            self._paused = False
+            self._cond.notify_all()
+
+    def close(self) -> None:
+        with self._cond:
+            self._stop.set()
+            self._paused = False
+            self._cond.notify_all()
+        self.reset_active()
+        with contextlib.suppress(OSError):
+            self._srv.close()
+        self._thread.join(timeout=2.0)
+
+
+def _make_idle_ctrl_worker(
+    rank: int, addr: str, dead_eid: str, cleaned: list[tuple[int, str]]
+) -> IluNixlPushConnectorWorker:
+    w = _lease_report_worker()
+    w.engine_id = "eng-p2-ctrl-test"
+    w.tp_rank = rank
+    w._worker_global_rank = rank
+    w.device_id = 0
+    w._cuda_device_id = 0
+    w._is_consumer_role = False
+    w._session_role = "producer"
+    w._consumer_disconnect_grace = 0.0
+    w._producer_disconnect_drain_timeout = 5.0
+    w._scheduler_side_channel_addr = addr
+    w._session_lock = threading.Lock()
+    w._remote_sessions = {}
+    w._engine_generations = {}
+    w._disconnect_inbox = queue.Queue()
+    w._teardown_report_outbox = queue.Queue()
+    w._ctrl_listener_stop = threading.Event()
+    w._ctrl_listener_thread = None
+    w._push_writer_stop = threading.Event()
+    w._push_writer_thread = None
+    w._recv_state_lock = threading.Lock()
+    w._recving_engine_by_req = {}
+    w._disconnect_failed_recv_reqs = set()
+    w._reg_send_inbox = queue.Queue()
+    w._deferred_push_inbox = queue.Queue()
+    w._finished_blocks_inbox = queue.Queue()
+    w._handshake_install_inbox = queue.Queue()
+    w._hb_send_inbox = queue.Queue()
+    w._raw_notif_send_inbox = queue.Queue()
+    w._evict_engine_inbox = queue.Queue()
+    w._pending_engine_evictions = set()
+    w._handshake_lock = threading.Lock()
+    w._remote_agents = {dead_eid: {0: f"agent-{rank}"}}
+    w.nixl_wrapper = SimpleNamespace(get_new_notifs=lambda: {})
+    w._cleanup_remote_engine = lambda eid, log_eviction=False, _r=rank, _w=w: (
+        _w._remote_agents.pop(eid, None),
+        cleaned.append((_r, eid)),
+    )
+    w._start_push_writer()
+    return w
+
+
+@pytest.mark.usefixtures("writer_device_bindings")
+@pytest.mark.parametrize("disconnect_during_outage", [False, True])
+def test_worker_ctrl_channel_recovers_after_tcp_reset_and_completes_teardown(
+    disconnect_during_outage: bool,
+):
+    """Worker ctrl DEALER->ROUTER recovers after TCP RST and completes teardown.
+
+    Covers both:
+    - RST followed by reconnect, then peer disconnect while workers are idle;
+    - Peer disconnect arriving during the brief outage before reconnect completes.
+    """
+    import socket
+
+    import msgspec
+    import zmq
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        sched_port = int(s.getsockname()[1])
+
+    dead_eid = "eng-dead-window" if disconnect_during_outage else "eng-dead-after-rst"
+    teardown_id = 203 if disconnect_during_outage else 202
+
+    sched = object.__new__(IluNixlPushConnectorScheduler)
+    sched.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1, tensor_parallel_size=2
+        )
+    )
+    sched._init_proxy_registration()
+    sched._teardown_timeout = 5.0
+    sched._teardown_retry_interval_s = 0.25
+    sched._proxy_meta_cache[dead_eid] = {"tp_size": 1}
+
+    ready = threading.Event()
+    stop = threading.Event()
+    encoded_data = {(0, 0): b"m0", (0, 1): b"m1"}
+    listener = threading.Thread(
+        target=sched._nixl_handshake_listener,
+        args=(encoded_data, ready, stop, "127.0.0.1", sched_port),
+        daemon=True,
+    )
+    listener.start()
+    assert ready.wait(timeout=2.0)
+
+    proxy = _ResettableTcpProxy(sched_port)
+    workers: list[IluNixlPushConnectorWorker] = []
+    cleaned: list[tuple[int, str]] = []
+    try:
+        workers.append(
+            _make_idle_ctrl_worker(
+                0, f"tcp://127.0.0.1:{sched_port}", dead_eid, cleaned
+            )
+        )
+        # Rank 1 connects via the resettable TCP proxy to simulate SOCK_DESTROY / RST.
+        workers.append(
+            _make_idle_ctrl_worker(
+                1, f"tcp://127.0.0.1:{proxy.port}", dead_eid, cleaned
+            )
+        )
+
+        # Wait until rank 1 has connected and completed initial registration.
+        deadline = time.monotonic() + 2.0
+        while proxy.accept_count < 1 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert proxy.accept_count >= 1
+        time.sleep(0.35)
+
+        before_accepts = proxy.accept_count
+        if disconnect_during_outage:
+            # Drop rank 1's TCP link and hold it down while disconnect is issued.
+            proxy.reset_active(pause_reconnect=True)
+            time.sleep(0.2)
+
+        ctx = zmq.Context()
+        router_sock = ctx.socket(zmq.REQ)
+        router_sock.setsockopt(zmq.LINGER, 0)
+        router_sock.setsockopt(zmq.RCVTIMEO, 5000)
+        router_sock.connect(f"tcp://127.0.0.1:{sched_port}")
+        try:
+            if not disconnect_during_outage:
+                # Hard-RST rank 1's control TCP link and allow libzmq to reconnect.
+                proxy.reset_active(pause_reconnect=False)
+                deadline = time.monotonic() + 3.0
+                while (
+                    proxy.accept_count <= before_accepts and time.monotonic() < deadline
+                ):
+                    time.sleep(0.05)
+                assert proxy.accept_count > before_accepts
+                time.sleep(0.35)
+                router_sock.send(
+                    msgspec.msgpack.encode(("disconnect", [dead_eid, teardown_id]))
+                )
+            else:
+                router_sock.send(
+                    msgspec.msgpack.encode(("disconnect", [dead_eid, teardown_id]))
+                )
+                # Let rank 0 ACK while rank 1 is disconnected, then heal rank 1.
+                time.sleep(0.4)
+                assert (0, dead_eid) in cleaned
+                assert (1, dead_eid) not in cleaned
+                proxy.resume_accept()
+
+            assert router_sock.recv() == b"teardown_complete"
+        finally:
+            router_sock.close(linger=0)
+            ctx.destroy(linger=0)
+
+        assert sorted(cleaned) == [(0, dead_eid), (1, dead_eid)]
+    finally:
+        proxy.close()
+        for w in workers:
+            w._ctrl_listener_stop.set()
+            w._push_writer_stop.set()
+            w._push_writer_wake.set()
+        for w in workers:
+            if w._ctrl_listener_thread is not None:
+                w._ctrl_listener_thread.join(timeout=2.0)
+            if w._push_writer_thread is not None:
+                w._push_writer_thread.join(timeout=2.0)
+        stop.set()
+        listener.join(timeout=2.0)
+
+
+@pytest.mark.usefixtures("writer_device_bindings")
+def test_worker_ctrl_replays_cached_teardown_ack_after_report_drop():
+    """Cached teardown ACK is replayed on disconnect retry if initial REQ report drops."""
+    import socket
+
+    import msgspec
+    import zmq
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        sched_port = int(s.getsockname()[1])
+
+    dead_eid = "eng-dead-ack-drop"
+    teardown_id = 204
+
+    sched = object.__new__(IluNixlPushConnectorScheduler)
+    sched.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1, tensor_parallel_size=2
+        )
+    )
+    sched._init_proxy_registration()
+    sched._teardown_timeout = 5.0
+    sched._teardown_retry_interval_s = 0.25
+    sched._proxy_meta_cache[dead_eid] = {"tp_size": 1}
+
+    ready = threading.Event()
+    stop = threading.Event()
+    encoded_data = {(0, 0): b"m0", (0, 1): b"m1"}
+    listener = threading.Thread(
+        target=sched._nixl_handshake_listener,
+        args=(encoded_data, ready, stop, "127.0.0.1", sched_port),
+        daemon=True,
+    )
+    listener.start()
+    assert ready.wait(timeout=2.0)
+
+    proxy = _ResettableTcpProxy(sched_port)
+    workers: list[IluNixlPushConnectorWorker] = []
+    cleaned: list[tuple[int, str]] = []
+    reports: queue.Queue[tuple[str, int, int, int, str]] = queue.Queue()
+    try:
+        workers.append(
+            _make_idle_ctrl_worker(
+                0, f"tcp://127.0.0.1:{sched_port}", dead_eid, cleaned
+            )
+        )
+        w1 = _make_idle_ctrl_worker(
+            1, f"tcp://127.0.0.1:{proxy.port}", dead_eid, cleaned
+        )
+        w1._teardown_report_max_attempts = 2
+        w1._teardown_report_timeout_ms = 120
+        w1._teardown_report_retry_delay_s = 0.02
+
+        orig_cleanup = w1._cleanup_remote_engine
+
+        def _cleanup_then_drop_link(eid, log_eviction=False):
+            orig_cleanup(eid, log_eviction=log_eviction)
+            # Sever the link right after cleanup finishes so the first ACK fails.
+            proxy.reset_active(pause_reconnect=True)
+
+        w1._cleanup_remote_engine = _cleanup_then_drop_link
+
+        orig_send_report = w1._send_teardown_report_req
+
+        def _spy_send_report(ctx, report):
+            orig_send_report(ctx, report)
+            reports.put(report)
+
+        w1._send_teardown_report_req = _spy_send_report
+        workers.append(w1)
+
+        deadline = time.monotonic() + 2.0
+        while proxy.accept_count < 1 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert proxy.accept_count >= 1
+        time.sleep(0.35)
+
+        ctx = zmq.Context()
+        router_sock = ctx.socket(zmq.REQ)
+        router_sock.setsockopt(zmq.LINGER, 0)
+        router_sock.setsockopt(zmq.RCVTIMEO, 5000)
+        router_sock.connect(f"tcp://127.0.0.1:{sched_port}")
+        try:
+            router_sock.send(
+                msgspec.msgpack.encode(("disconnect", [dead_eid, teardown_id]))
+            )
+            first_report = reports.get(timeout=3.0)
+            assert (0, dead_eid) in cleaned
+            assert (1, dead_eid) in cleaned
+            assert w1._acked_teardown_ids.get(teardown_id) == dead_eid
+            # Initial ACK was dropped while link was paused, so teardown is still pending.
+            with pytest.raises(zmq.Again):
+                router_sock.recv(zmq.NOBLOCK)
+
+            proxy.resume_accept()
+            assert router_sock.recv() == b"teardown_complete"
+        finally:
+            router_sock.close(linger=0)
+            ctx.destroy(linger=0)
+
+        assert sorted(cleaned) == [(0, dead_eid), (1, dead_eid)]
+        # The router can receive completion before the worker's send returns.
+        assert reports.get(timeout=3.0) == first_report
+    finally:
+        proxy.close()
+        for w in workers:
+            w._ctrl_listener_stop.set()
+            w._push_writer_stop.set()
+            w._push_writer_wake.set()
+        for w in workers:
+            if w._ctrl_listener_thread is not None:
+                w._ctrl_listener_thread.join(timeout=2.0)
+            if w._push_writer_thread is not None:
+                w._push_writer_thread.join(timeout=2.0)
+        stop.set()
+        listener.join(timeout=2.0)
+
+
+def test_push_consumer_disconnect_fast_fails_pending_recvs_immediately():
+    """D-side worker with grace=0 fails pending recvs for dead P immediately without waiting 480s."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import RemoteMeta
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.lifecycle import (
+        RemoteSessionState,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.metadata import (
+        ReqMeta,
+    )
+
+    w = _lease_report_worker()
+    w._is_consumer_role = True
+    w._session_role = "consumer"
+    w._consumer_disconnect_grace = 0.0
+    w._worker_global_rank = 0
+    w._session_lock = threading.Lock()
+    w._remote_sessions = {}
+    w._engine_generations = {}
+    w._teardown_report_outbox = queue.Queue()
+    w._recv_state_lock = threading.Lock()
+    w._recving_engine_by_req = {"req-dead-1": "P-dead", "req-alive-1": "P-alive"}
+    w._disconnect_failed_recv_reqs = set()
+    w._recv_deadlines = {
+        "req-dead-1": time.perf_counter() + 480.0,
+        "req-alive-1": time.perf_counter() + 480.0,
+    }
+    w._scheduler_expired_recv_reqs = set()
+    w._recving_metadata = {
+        "req-dead-1": ReqMeta(
+            local_block_ids=([1, 2],),
+            local_physical_block_ids=([1, 2],),
+            tp_size=1,
+            remote=RemoteMeta(
+                block_ids=(), engine_id="P-dead", request_id="p-req-1", host="h", port=1
+            ),
+            awaiting_kvs=True,
+        ),
+        "req-alive-1": ReqMeta(
+            local_block_ids=([3, 4],),
+            local_physical_block_ids=([3, 4],),
+            tp_size=1,
+            remote=RemoteMeta(
+                block_ids=(),
+                engine_id="P-alive",
+                request_id="p-req-2",
+                host="h",
+                port=2,
+            ),
+            awaiting_kvs=True,
+        ),
+    }
+    w._pending_recv_notifs = {}
+    w._recv_notif_bitsets = {"recv:req-dead-1": {(0, 0)}, "recv:req-alive-1": {(0, 0)}}
+    w.pre_recvs = {"p-req-1"}
+    w._failed_pre_recvs = set()
+    w._invalid_block_ids = queue.Queue()
+    w._is_hma_required = True
+    w.kv_cache_config = SimpleNamespace(kv_cache_groups=[object(), object()])
+    w.use_host_buffer = False
+    w._pop_done_transfers = lambda transfers: (set(), set())
+    w._send_pending_recv_notifs = lambda req_id: None
+    w._handshake_lock = threading.Lock()
+    w._remote_agents = {"P-dead": {0: "agent-p-dead"}, "P-alive": {0: "agent-p-alive"}}
+    removed_agents: list[str] = []
+    w._cleanup_remote_engine = lambda eid, log_eviction=False: (
+        w._remote_agents.pop(eid, None),
+        removed_agents.append(eid),
+    )
+
+    w._mark_engine_disconnected("P-dead", teardown_id=202)
+    assert removed_agents == ["P-dead"]
+    assert w._remote_sessions["P-dead"].state == RemoteSessionState.CLOSED
+    report = w._teardown_report_outbox.get_nowait()
+    assert report == ("P-dead", 1, 202, 0, "closed")
+
+    res = w._base_push_transfer_results()
+    assert res.failed_recving == {"req-dead-1"}
+    assert res.finished_recving == {"req-dead-1"}
+    assert "req-dead-1" not in w._recving_metadata
+    assert "req-dead-1" not in w._recving_engine_by_req
+    assert "recv:req-dead-1" not in w._recv_notif_bitsets
+    assert "p-req-1" not in w.pre_recvs
+    # Healthy peer remains completely unaffected.
+    assert "req-alive-1" in w._recving_metadata
+    assert "P-alive" in w._remote_agents
+
+
+def test_push_producer_disconnect_aborts_pending_drains_proc_and_handles_stuck():
+    """P-side aborts non-PROC sends, drains PROC handles, enters STUCK on timeout, and blocks stale reconnects."""
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.lifecycle import (
+        RemoteSessionState,
+    )
+
+    w = _lease_report_worker()
+    w._is_consumer_role = False
+    w._session_role = "producer"
+    w._producer_disconnect_drain_timeout = 0.05
+    w._worker_global_rank = 0
+    w._session_lock = threading.Lock()
+    w._remote_sessions = {}
+    w._engine_generations = {}
+    w._handshake_lock = threading.Lock()
+    w._handshake_futures = {}
+    w._handshake_future_gens = {}
+    w._teardown_report_outbox = queue.Queue()
+    w._inflight_send_engines = {"req-proc": "D-dead"}
+    w._inflight_send_targets = {"req-proc": ("D-dead", "req-proc", [0])}
+    w._sending_transfers["req-proc"] = [9001]
+    w._remote_agents = {"D-dead": {0: "agent-d-dead"}}
+    w._evict_stale_engines = lambda: None
+
+    # Pending non-PROC chunk request targeting D-dead
+    w._chunk_pending[("req-pending", 0)] = ChunkPushReqMeta(
+        local_block_ids=([1, 2],),
+        decode_engine_id="D-dead",
+        prefill_tokens=128,
+        block_offsets=(0,),
+        chunk_index=0,
+        is_last_chunk=True,
+    )
+    w._chunk_inc_pending_locked("req-pending")
+    w._mark_chunk_open_locked("req-pending")
+
+    cleaned: list[str] = []
+    w._cleanup_remote_engine = lambda eid, log_eviction=False: (
+        w._remote_agents.pop(eid, None),
+        cleaned.append(eid),
+    )
+
+    # Disconnect D-dead: pending chunk is aborted & released immediately; PROC keeps session DRAINING.
+    w._mark_engine_disconnected("D-dead", teardown_id=301)
+    assert ("req-pending", 0) not in w._chunk_pending
+    assert "req-pending" not in w._chunk_open
+    assert w._writer_done_sending.get_nowait() == ("req-pending", False)
+    assert w._remote_sessions["D-dead"].state == RemoteSessionState.DRAINING
+    assert cleaned == []
+    assert w._teardown_report_outbox.empty()
+
+    # While DRAINING, new handshake for D-dead is rejected!
+    rej_fut = w._ensure_handshake("D-dead", "127.0.0.1", 9999, 1)
+    assert rej_fut is not None
+    with pytest.raises(RuntimeError, match="DRAINING"):
+        rej_fut.result()
+
+    # Advance past producer_disconnect_drain_timeout with PROC still active -> STUCK.
+    future_now = time.perf_counter() + 1.0
+    w._progress_remote_sessions(future_now)
+    assert w._remote_sessions["D-dead"].state == RemoteSessionState.STUCK
+    assert cleaned == []  # dlist & remote agent retained to prevent DMA segfault!
+    assert w._teardown_report_outbox.get_nowait() == ("D-dead", 1, 301, 0, "stuck")
+
+    # While STUCK, stale Phase-2 handshake install with generation=1 must be rejected.
+    with pytest.raises(RuntimeError, match="Aborted stale handshake install"):
+        w._install_fetched_handshake(
+            engine_id="D-dead",
+            host="127.0.0.1",
+            port=9999,
+            remote_tp_size=1,
+            remote_pp_size=1,
+            notif_agents_only=False,
+            fetched_ranks=[],
+            generation=1,
+        )
+
+    # Late recovery: once PROC handle finally finishes, STUCK transitions to CLOSED & cleans up.
+    w._sending_transfers.pop("req-proc")
+    w._inflight_send_engines.pop("req-proc")
+    w._progress_remote_sessions(future_now + 0.1)
+    assert w._remote_sessions["D-dead"].state == RemoteSessionState.CLOSED
+    assert cleaned == ["D-dead"]
+
+    # After CLOSED, reconnect creates a fresh generation (2).
+    submitted: list[int] = []
+    w._handshake_initiation_executor = SimpleNamespace(
+        submit=lambda fn, *a, **kw: (
+            submitted.append(a[-1]),
+            SimpleNamespace(add_done_callback=lambda cb: None),
+        )[1]
+    )
+    w._ensure_handshake("D-dead", "127.0.0.1", 9999, 1)
+    assert w._remote_sessions["D-dead"].generation == 2
+    assert submitted == [2]
+
+
+def test_push_scheduler_teardown_timeout_and_stuck_ack_return_failed():
+    """Scheduler replies teardown_failed on missing worker ACK timeout or any stuck worker."""
+    import socket
+
+    import msgspec
+    import zmq
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+
+    sched = object.__new__(IluNixlPushConnectorScheduler)
+    sched.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1, tensor_parallel_size=2
+        )
+    )
+    sched._init_proxy_registration()
+    sched._teardown_timeout = 0.25
+
+    ready = threading.Event()
+    stop = threading.Event()
+    listener = threading.Thread(
+        target=sched._nixl_handshake_listener,
+        args=({(0, 0): b"m0", (0, 1): b"m1"}, ready, stop, "127.0.0.1", port),
+        daemon=True,
+    )
+    listener.start()
+    assert ready.wait(timeout=2.0)
+
+    ctx = zmq.Context()
+    try:
+        # Case 1: Only 1 of 2 workers ACKs -> expires -> teardown_failed.
+        r1 = ctx.socket(zmq.REQ)
+        r1.setsockopt(zmq.LINGER, 0)
+        r1.setsockopt(zmq.RCVTIMEO, 2000)
+        r1.connect(f"tcp://127.0.0.1:{port}")
+        r1.send(msgspec.msgpack.encode(("disconnect", ["eng-timeout", 401])))
+
+        a1 = ctx.socket(zmq.REQ)
+        a1.setsockopt(zmq.LINGER, 0)
+        a1.setsockopt(zmq.RCVTIMEO, 2000)
+        a1.connect(f"tcp://127.0.0.1:{port}")
+        a1.send(
+            msgspec.msgpack.encode(
+                ("teardown_complete", ("eng-timeout", 1, 401, 0, "closed"))
+            )
+        )
+        assert a1.recv() == b""
+        assert r1.recv() == b"teardown_failed"
+        r1.close(linger=0)
+
+        # Case 2: Both workers ACK, one reports "stuck" -> teardown_failed.
+        r2 = ctx.socket(zmq.REQ)
+        r2.setsockopt(zmq.LINGER, 0)
+        r2.setsockopt(zmq.RCVTIMEO, 2000)
+        r2.connect(f"tcp://127.0.0.1:{port}")
+        r2.send(msgspec.msgpack.encode(("disconnect", ["eng-stuck", 402])))
+
+        for rank, status in ((0, "closed"), (1, "stuck")):
+            a1.send(
+                msgspec.msgpack.encode(
+                    ("teardown_complete", ("eng-stuck", 1, 402, rank, status))
+                )
+            )
+            assert a1.recv() == b""
+        assert r2.recv() == b"teardown_failed"
+        r2.close(linger=0)
+        a1.close(linger=0)
+    finally:
+        stop.set()
+        listener.join(timeout=2.0)
+        ctx.destroy(linger=0)
+
+
+def test_disconnect_completed_teardown_replay_skips_side_effects():
+    """Proxy retry of completed (E, T) must not re-queue disconnect side effects."""
+    import msgspec
+    import zmq
+
+    sched = object.__new__(IluNixlPushConnectorScheduler)
+    sched.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1,
+            tensor_parallel_size=1,
+            data_parallel_rank=0,
+        ),
+        kv_transfer_config=SimpleNamespace(kv_role="kv_consumer"),
+    )
+    sched.engine_id = "eng-d0"
+    sched._teardown_timeout = 5.0
+    sched._proxy_meta_cache = {"eng-p": {"tp_size": 1}}
+    sched._disconnected_peer_engines = queue.Queue()
+    sched._completed_teardown_ids = {}
+    sched._completed_teardown_lock = threading.Lock()
+
+    ready = threading.Event()
+    stop = threading.Event()
+    port = 39457
+    t = threading.Thread(
+        target=sched._nixl_handshake_listener,
+        args=({}, ready, stop, "127.0.0.1", port),
+        daemon=True,
+    )
+    t.start()
+    assert ready.wait(timeout=2.0)
+    try:
+        ctx = zmq.Context()
+        # First disconnect + ACK completes teardown 77.
+        r = ctx.socket(zmq.REQ)
+        r.setsockopt(zmq.LINGER, 0)
+        r.setsockopt(zmq.RCVTIMEO, 2000)
+        r.connect(f"tcp://127.0.0.1:{port}")
+        r.send(msgspec.msgpack.encode(("disconnect", ["eng-p", 77])))
+        a = ctx.socket(zmq.REQ)
+        a.setsockopt(zmq.LINGER, 0)
+        a.setsockopt(zmq.RCVTIMEO, 2000)
+        a.connect(f"tcp://127.0.0.1:{port}")
+        a.send(
+            msgspec.msgpack.encode(("teardown_complete", ("eng-p", 1, 77, 0, "closed")))
+        )
+        assert a.recv() == b""
+        assert r.recv() == b"teardown_complete"
+        # Drain the first disconnect side-effect.
+        assert sched._disconnected_peer_engines.get(timeout=1.0)[0] == "eng-p"
+        sched._proxy_meta_cache["eng-p"] = {"tp_size": 1}
+
+        # Replay completed teardown: must ACK history without new side effects.
+        r.send(msgspec.msgpack.encode(("disconnect", ["eng-p", 77])))
+        assert r.recv() == b"teardown_complete"
+        with pytest.raises(queue.Empty):
+            sched._disconnected_peer_engines.get_nowait()
+        assert "eng-p" in sched._proxy_meta_cache
+
+        r.close(linger=0)
+        a.close(linger=0)
+        ctx.destroy(linger=0)
+    finally:
+        stop.set()
+        t.join(timeout=2.0)
+
+
+def test_disconnected_engines_metadata_keeps_teardown_id_and_worker_dedupes():
+    """Metadata carries teardown_id; worker ignores stale T after reconnect."""
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.lifecycle import (
+        RemoteEngineSession,
+        RemoteSessionState,
+    )
+
+    sched = object.__new__(IluNixlPushConnectorScheduler)
+    sched._disconnected_peer_engines = queue.Queue()
+    sched._proxy_meta_cache = {}
+    sched._proxy_meta_cache_lock = threading.Lock()
+    sched._push_pending_registrations = {}
+    sched._pending_reg_staged_at = {}
+    sched._completed_teardown_ids = {}
+    sched._completed_teardown_lock = threading.Lock()
+    sched._heartbeat_by_engine = {}
+    sched._heartbeat_req_engine = {}
+    sched._reqs_need_recv = {}
+    sched._reqs_need_send = {}
+    sched._reqs_in_batch = set()
+    sched._reqs_not_processed = set()
+    sched._remote_block_starts = {}
+    sched._last_heartbeat_time = 0.0
+    sched._heartbeat_interval = 5
+    sched.use_host_buffer = False
+    sched._push_registration_deadlines = {}
+    sched._newly_finished_push_blocks = {}
+    sched._chunk_candidates = {}
+
+    sched._disconnected_peer_engines.put(("eng-p1", 88, time.monotonic()))
+    meta = sched.build_connector_meta(SimpleNamespace())
+    assert meta.disconnected_engines == (("eng-p1", 88),)
+
+    w = _lease_report_worker()
+    w._is_consumer_role = True
+    w._session_role = "consumer"
+    w._consumer_disconnect_grace = 0.01
+    w._worker_global_rank = 0
+    w._session_lock = threading.Lock()
+    w._remote_sessions = {}
+    w._engine_generations = {}
+    w._acked_teardown_ids = {}
+    w._teardown_report_outbox = queue.Queue()
+    w._handshake_lock = threading.Lock()
+    w._remote_agents = {"eng-p1": {0: "agent"}}
+    w._recving_engine_by_req = {}
+    w._recv_state_lock = threading.Lock()
+    w._writer_is_live = lambda: False
+    cleaned: list[str] = []
+    w._cleanup_remote_engine = lambda eid, log_eviction=False: (
+        w._remote_agents.pop(eid, None),
+        cleaned.append(eid),
+    )
+    w._cleanup_remote_engine_aux_state = lambda eid: None
+    w._has_pending_recvs_for_engine = lambda eid: False
+
+    # First metadata disconnect closes generation 1 for teardown 88.
+    for item in meta.disconnected_engines:
+        w._enqueue_disconnect(item[0], item[1])
+    assert w._remote_sessions["eng-p1"].state == RemoteSessionState.CLOSED
+    assert w._acked_teardown_ids[88] == "eng-p1"
+    assert cleaned == ["eng-p1"]
+
+    # Simulate reconnect: new ACTIVE generation, then stale metadata replay.
+    w._engine_generations["eng-p1"] = 2
+    w._remote_sessions["eng-p1"] = RemoteEngineSession(
+        engine_id="eng-p1", generation=2, role="consumer"
+    )
+    w._remote_sessions["eng-p1"].activate()
+    w._remote_agents["eng-p1"] = {0: "agent"}
+    cleaned.clear()
+
+    w._enqueue_disconnect("eng-p1", 88)
+    assert w._remote_sessions["eng-p1"].state == RemoteSessionState.ACTIVE
+    assert cleaned == []
+
+
+def _make_minimal_push_scheduler():
+    sched = object.__new__(IluNixlPushConnectorScheduler)
+    sched.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1,
+            tensor_parallel_size=1,
+            decode_context_parallel_size=1,
+            data_parallel_rank=9,
+        ),
+        kv_transfer_config=SimpleNamespace(kv_role="kv_consumer"),
+    )
+    sched.engine_id = "eng-d9"
+    sched.side_channel_host = "172.18.31.6"
+    sched.side_channel_port = 6619
+    sched.block_size = 64
+    sched._pp_split = ""
+    sched._ilu_group_clips = ()
+    sched._has_mamba = False
+    sched._host_staging_producer = False
+    sched._pool_dir = None
+    sched.use_host_buffer = False
+    sched._init_proxy_registration()
+    sched._reqs_need_recv = {}
+    sched._remote_block_starts = {}
+    sched._reqs_need_send = {}
+    sched._reqs_in_batch = set()
+    sched._reqs_not_processed = set()
+    sched._heartbeat_by_engine = {}
+    sched._heartbeat_req_engine = {}
+    sched._last_heartbeat_time = 0.0
+    sched._heartbeat_interval = 5
+    sched._push_registration_deadlines = {}
+    sched._push_pending_registrations = {}
+    sched._newly_finished_push_blocks = {}
+    sched._chunk_candidates = {}
+    sched._immediate_failed_recv_reqs = set()
+    sched.get_exchange_clipped_blocks = lambda block_ids, clip_ssm=True: block_ids
+    return sched
+
+
+def _make_minimal_d_worker():
+    w = _lease_report_worker()
+    w.pcp_rank = 0
+    w.pcp_dcp_sharded = False
+    w.use_host_buffer = False
+    w._is_hma_required = True
+    w._physical_blocks_per_logical_kv_block = 1
+    w._logical_to_kernel_block_ids = lambda block_ids, ratio: block_ids
+    w.kv_cache_config = SimpleNamespace(kv_cache_groups=(object(), object()))
+    w._remote_agents = {}
+    w._engine_last_active = {}
+    w._recving_metadata = {}
+    w._recving_transfers = {}
+    w._recv_failures = set()
+    w._failed_recv_reqs = queue.Queue()
+    w._pending_recv_notifs = {}
+    w._recv_deadlines = {}
+    w._scheduler_expired_recv_reqs = set()
+    w._recving_engine_by_req = {}
+    w._disconnect_failed_recv_reqs = set()
+    w._recv_state_lock = threading.Lock()
+    w._recv_meta_index = set()
+    w._is_consumer_role = True
+    w._session_lock = threading.Lock()
+    w._remote_sessions = {}
+    w._failed_pre_recvs = set()
+    w.pre_recvs = set()
+    w._arm_chunk_requests = lambda metadata: None
+    w._sync_device_after_direct_recv = lambda reqs: None
+    w._cleanup_replaced_remote_engines = lambda: None
+    w._get_new_notifs = lambda: set()
+    w._pop_done_transfers = lambda transfers: (set(), set())
+    w._handle_failed_transfer = (
+        lambda req_id, handle, failures, record_failed_transfer=True: failures.add(
+            req_id
+        )
+    )
+    w.transfer_topo = SimpleNamespace()
+    w.xfer_stats = SimpleNamespace(
+        expired_count=0,
+        record_kv_expired_req=lambda: setattr(
+            w.xfer_stats, "expired_count", w.xfer_stats.expired_count + 1
+        ),
+    )
+    return w
+
+
+def test_missing_remote_topology_fails_decode_recv_without_keyerror():
+    """In-flight decode request racing with P disconnect must fail cleanly, not KeyError."""
+    sched = _make_minimal_push_scheduler()
+    # Simulate P1 already evicted from _proxy_meta_cache and gone from PD proxy.
+    sched._query_proxy_node_meta = lambda engine_id: None
+
+    prefix_state = SimpleNamespace(
+        requests={},
+        allocated=lambda req, blocks, ext: prefix_state.requests.__setitem__(
+            req.request_id, {"remote_engine_id": "eng-p1", "request": req}
+        ),
+        add_metadata=lambda meta, sched_out, peers: None,
+    )
+    sched.prefix_state = prefix_state
+
+    req = SimpleNamespace(
+        request_id="req-missing-tp",
+        num_prompt_tokens=128,
+        kv_transfer_params={
+            "do_remote_prefill": True,
+            "remote_engine_id": "eng-p1",
+            "remote_host": "172.18.31.5",
+            "remote_port": "6600",
+        },
+    )
+    blocks = SimpleNamespace(get_unhashed_block_ids_all_groups=lambda: ((1, 2), (3,)))
+
+    sched.on_new_request(req)
+    assert "tp_size" not in req.kv_transfer_params
+
+    # Must not raise KeyError: 'tp_size'.
+    sched.update_state_after_alloc(req, blocks, num_external_tokens=10)
+    assert req.kv_transfer_params["do_remote_prefill"] is False
+    assert "req-missing-tp" not in sched._push_pending_registrations
+    assert "req-missing-tp" not in sched._push_registration_deadlines
+    assert "req-missing-tp" not in prefix_state.requests
+
+    meta = sched.build_connector_meta(SimpleNamespace())
+    assert "req-missing-tp" in meta.reqs_to_recv
+    assert not meta.push_registrations
+    assert meta.failed_recv_reqs == ("req-missing-tp",)
+    assert meta.expired_recv_reqs == ()
+
+    # Cold worker (never connected to eng-p1) must still fail the request on the next step.
+    w = _make_minimal_d_worker()
+    w.start_load_kv(meta)
+    res = w.get_transfer_results()
+    assert res.failed_recving == {"req-missing-tp"}
+    assert res.finished_recving == {"req-missing-tp"}
+    assert "req-missing-tp" not in w._recving_metadata
+    assert w.xfer_stats.expired_count == 0
+
+
+def test_missing_remote_host_port_and_full_hit_fallback():
+    """Missing host/port/None tp_size fails safely; full D hit (ext=0) still succeeds."""
+    sched = _make_minimal_push_scheduler()
+    sched._query_proxy_node_meta = lambda engine_id: None
+
+    # Case 1: remote_host/remote_port/remote_engine_id missing and tp_size=None.
+    req_bad = SimpleNamespace(
+        request_id="req-missing-all",
+        num_prompt_tokens=64,
+        kv_transfer_params={
+            "do_remote_prefill": True,
+            "tp_size": None,
+        },
+    )
+    blocks = SimpleNamespace(get_unhashed_block_ids_all_groups=lambda: ((4,),))
+    sched.on_new_request(req_bad)
+    sched.update_state_after_alloc(req_bad, blocks, num_external_tokens=16)
+
+    meta = sched.build_connector_meta(SimpleNamespace())
+    assert meta.failed_recv_reqs == ("req-missing-all",)
+    recv_meta = meta.reqs_to_recv["req-missing-all"]
+    assert recv_meta.tp_size == 1
+    assert recv_meta.remote.host == ""
+    assert recv_meta.remote.port == 0
+
+    w = _make_minimal_d_worker()
+    w.start_load_kv(meta)
+    res = w.get_transfer_results()
+    assert res.failed_recving == {"req-missing-all"}
+    assert res.finished_recving == {"req-missing-all"}
+
+    # Case 2: full prefix-cache hit on D (num_external_tokens == 0) with missing tp_size
+    # does not need remote KV and must not be marked failed.
+    req_hit = SimpleNamespace(
+        request_id="req-full-hit",
+        num_prompt_tokens=64,
+        kv_transfer_params={
+            "do_remote_prefill": True,
+            "remote_engine_id": "eng-p1",
+            "remote_host": "172.18.31.5",
+            "remote_port": 6600,
+        },
+    )
+    sched.on_new_request(req_hit)
+    sched.update_state_after_alloc(req_hit, blocks, num_external_tokens=0)
+    meta_hit = sched.build_connector_meta(SimpleNamespace())
+    assert req_hit.kv_transfer_params["do_remote_prefill"] is False
+    assert meta_hit.failed_recv_reqs == ()
+    assert "req-full-hit" not in meta_hit.reqs_to_recv
+
+    # Case 3: clipped/empty local_block_ids with missing topology still reports
+    # failed_recving instead of being dropped as a release-only recv.
+    req_empty_blks = SimpleNamespace(
+        request_id="req-empty-blks",
+        num_prompt_tokens=64,
+        kv_transfer_params={
+            "do_remote_prefill": True,
+            "remote_engine_id": "eng-p1",
+            "remote_host": "172.18.31.5",
+            "remote_port": 6600,
+        },
+    )
+    empty_blocks = SimpleNamespace(get_unhashed_block_ids_all_groups=lambda: ((),))
+    sched.on_new_request(req_empty_blks)
+    sched.update_state_after_alloc(req_empty_blks, empty_blocks, num_external_tokens=8)
+    meta_empty = sched.build_connector_meta(SimpleNamespace())
+    assert meta_empty.failed_recv_reqs == ("req-empty-blks",)
+    w2 = _make_minimal_d_worker()
+    w2.start_load_kv(meta_empty)
+    res_empty = w2.get_transfer_results()
+    assert res_empty.failed_recving == {"req-empty-blks"}
+    assert res_empty.finished_recving == {"req-empty-blks"}
+
+
+def _make_push_compat_cfg(
+    *,
+    model: str = "MiniMax-M3.1-Flash",
+    dtype: Any = torch.bfloat16,
+    cache_dtype: str = "bfloat16",
+    disable_hma: bool = True,
+    spec: Any = None,
+) -> SimpleNamespace:
+    model_cfg = SimpleNamespace(
+        model=model,
+        dtype=dtype,
+        get_total_num_kv_heads=lambda: 4,
+        get_head_size=lambda: 128,
+        get_total_num_hidden_layers=lambda: 60,
+    )
+    return SimpleNamespace(
+        model_config=model_cfg,
+        cache_config=SimpleNamespace(cache_dtype=cache_dtype),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=disable_hma),
+        speculative_config=spec,
+    )
+
+
+def _make_spec_cfg(
+    *,
+    method: str,
+    draft_model: str = "draft-v1",
+    revision: str | None = "rev1",
+    code_revision: str | None = None,
+    parallel_drafting: bool = False,
+    kv_cache_dtype: str | None = None,
+    aux_layers: list[int] | None = None,
+    num_speculative_tokens: int = 5,
+) -> SimpleNamespace:
+    hf_cfg = SimpleNamespace()
+    if aux_layers is not None:
+        hf_cfg.eagle_aux_hidden_state_layer_ids = aux_layers
+    return SimpleNamespace(
+        method=method,
+        num_speculative_tokens=num_speculative_tokens,
+        use_eagle=lambda: method in ("eagle", "eagle3", "mtp", "dflash", "dspark"),
+        parallel_drafting=parallel_drafting,
+        kv_cache_dtype=kv_cache_dtype,
+        draft_model_config=SimpleNamespace(
+            model=draft_model,
+            revision=revision,
+            code_revision=code_revision,
+            hf_config=hf_cfg,
+        ),
+    )
+
+
+def _make_push_reg_worker(
+    cfg: SimpleNamespace,
+    backend_name: str = "FLASH_ATTN",
+    *,
+    has_mamba: bool = False,
+):
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.registration import (
+        RegistrationMixin,
+    )
+
+    w = object.__new__(RegistrationMixin)
+    w.vllm_config = cfg
+    w.backend_name = backend_name
+    w.dsv41_layout = None
+    w._has_mamba = has_mamba
+    w._TRANSFER_MODE = "push"
+    return w
+
+
+def test_push_compat_hash_preserves_rolling_upgrade_and_dspark_interop():
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        compute_nixl_compatibility_hash,
+    )
+
+    base_cfg = _make_push_compat_cfg(spec=None)
+    legacy_main_hash = compute_nixl_compatibility_hash(
+        base_cfg,
+        "FLASH_ATTN",
+        transfer_mode="push",
+    )
+    prefill_w = _make_push_reg_worker(base_cfg, "FLASH_ATTN")
+    decode_dspark_w = _make_push_reg_worker(
+        _make_push_compat_cfg(
+            spec=_make_spec_cfg(method="dspark", aux_layers=[2, 30, 58])
+        ),
+        "FLASH_ATTN",
+    )
+    # Non-speculative hash matches main's upstream NIXL push hash bit-for-bit,
+    # and decode-only DSpark matches both new and pre-upgrade non-spec peers.
+    assert prefill_w._compute_push_compat_hash() == legacy_main_hash
+    assert decode_dspark_w._compute_push_compat_hash() == legacy_main_hash
+
+    assert (
+        prefill_w._compute_push_compat_hash()
+        != _make_push_reg_worker(base_cfg, "TRITON_ATTN")._compute_push_compat_hash()
+    )
+    assert (
+        prefill_w._compute_push_compat_hash()
+        != _make_push_reg_worker(
+            _make_push_compat_cfg(cache_dtype="fp8"), "FLASH_ATTN"
+        )._compute_push_compat_hash()
+    )
+
+
+@pytest.mark.parametrize("has_mamba", [False, True])
+def test_push_compat_hash_rejects_incompatible_eagle_with_identical_shapes(
+    has_mamba: bool,
+):
+    base_eagle = _make_push_reg_worker(
+        _make_push_compat_cfg(
+            disable_hma=not has_mamba,
+            spec=_make_spec_cfg(
+                method="eagle3",
+                draft_model="eagle-v1",
+                revision="r1",
+                aux_layers=[2, 16, 30],
+                kv_cache_dtype=None,
+            ),
+        ),
+        has_mamba=has_mamba,
+    )
+    base_hash = base_eagle._compute_push_compat_hash()
+
+    # Explicit draft kv_cache_dtype matching target cache_dtype stays compatible.
+    same_eff_dtype = _make_push_reg_worker(
+        _make_push_compat_cfg(
+            disable_hma=not has_mamba,
+            spec=_make_spec_cfg(
+                method="eagle3",
+                draft_model="eagle-v1",
+                revision="r1",
+                aux_layers=[2, 16, 30],
+                kv_cache_dtype="bfloat16",
+            ),
+        ),
+        has_mamba=has_mamba,
+    )
+    assert same_eff_dtype._compute_push_compat_hash() == base_hash
+
+    incompatible_specs = [
+        None,
+        _make_spec_cfg(
+            method="eagle3",
+            draft_model="eagle-v2",
+            revision="r1",
+            aux_layers=[2, 16, 30],
+        ),
+        _make_spec_cfg(
+            method="eagle3",
+            draft_model="eagle-v1",
+            revision="r2",
+            aux_layers=[2, 16, 30],
+        ),
+        _make_spec_cfg(
+            method="eagle3",
+            draft_model="eagle-v1",
+            revision="r1",
+            aux_layers=[4, 20, 40],
+        ),
+        _make_spec_cfg(
+            method="eagle3",
+            draft_model="eagle-v1",
+            revision="r1",
+            aux_layers=[2, 16, 30],
+            parallel_drafting=True,
+        ),
+        _make_spec_cfg(
+            method="eagle3",
+            draft_model="eagle-v1",
+            revision="r1",
+            aux_layers=[2, 16, 30],
+            kv_cache_dtype="fp8",
+        ),
+    ]
+    for bad_spec in incompatible_specs:
+        peer = _make_push_reg_worker(
+            _make_push_compat_cfg(disable_hma=not has_mamba, spec=bad_spec),
+            has_mamba=has_mamba,
+        )
+        assert peer._compute_push_compat_hash() != base_hash
+
+
+def test_dspark_draft_layers_excluded_from_push_pairing_unlike_eagle():
+    import numpy as np
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.semantic_pairing import (
+        select_pp_regions_and_pairings,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.base_worker import (
+        IluNixlPushWorkerMixin,
+    )
+
+    layer_region_ids = {
+        "model.layers.0.self_attn.attn": [0],
+        "model.layers.1.self_attn.attn": [1],
+        "draft_model.model.layers.0.self_attn.attn": [2],
+        "draft_model.model.layers.2.self_attn.attn": [3],
+    }
+    group_region_ids = [
+        np.array([0, 1], dtype=np.int64),
+        np.array([2, 3], dtype=np.int64),
+    ]
+    kv_groups = [
+        SimpleNamespace(
+            is_eagle_group=False,
+            layer_names=[
+                "model.layers.0.self_attn.attn",
+                "model.layers.1.self_attn.attn",
+            ],
+        ),
+        SimpleNamespace(
+            is_eagle_group=True,
+            layer_names=[
+                "draft_model.model.layers.0.self_attn.attn",
+                "draft_model.model.layers.2.self_attn.attn",
+            ],
+        ),
+    ]
+
+    def _worker_with_method(method: str):
+        w = object.__new__(IluNixlPushWorkerMixin)
+        w.vllm_config = SimpleNamespace(
+            speculative_config=_make_spec_cfg(method=method)
+        )
+        w.kv_cache_config = SimpleNamespace(kv_cache_groups=kv_groups)
+        return w
+
+    dspark_w = _worker_with_method("dspark")
+    eagle_w = _worker_with_method("eagle3")
+    assert dspark_w._mtp_enabled() is False
+    assert eagle_w._mtp_enabled() is True
+
+    _, _, dspark_local, dspark_remote, _, _ = select_pp_regions_and_pairings(
+        local_pp_split="2",
+        local_pp_rank=0,
+        local_layer_region_ids=layer_region_ids,
+        local_region_ids_by_group=group_region_ids,
+        local_transfer_regions=None,
+        remote_pp_split="2",
+        remote_pp_rank=0,
+        remote_layer_region_ids=layer_region_ids,
+        remote_region_ids_by_group=group_region_ids,
+        remote_transfer_regions=None,
+        is_hma_required=False,
+        include_final_stage_extra_layers=dspark_w._mtp_enabled(),
+    )
+    assert dspark_local == [0, 1]
+    assert dspark_remote == [0, 1]
+
+    _, _, eagle_local, eagle_remote, _, _ = select_pp_regions_and_pairings(
+        local_pp_split="2",
+        local_pp_rank=0,
+        local_layer_region_ids=layer_region_ids,
+        local_region_ids_by_group=group_region_ids,
+        local_transfer_regions=None,
+        remote_pp_split="2",
+        remote_pp_rank=0,
+        remote_layer_region_ids=layer_region_ids,
+        remote_region_ids_by_group=group_region_ids,
+        remote_transfer_regions=None,
+        is_hma_required=False,
+        include_final_stage_extra_layers=eagle_w._mtp_enabled(),
+    )
+    assert eagle_local == [0, 1, 2, 3]
+    assert eagle_remote == [0, 1, 2, 3]
