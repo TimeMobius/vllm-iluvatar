@@ -5,13 +5,17 @@
 vLLM 0.31 / CoreX 5.1 镜像完成了 CPU、GPU 内核、CUDA Graph、前端、13B 服务、
 量化 checkpoint 与 PPL 验证。
 
+> **合并状态（2026-12-24）**：fork 默认分支 `rwkv7-xiaoke` 已合并
+> `upd/main-v0.31.0`（merge commit `db8e2f79`），当前默认分支即本报告验证过的
+> vLLM 0.31.0 + upstream main 版本；旧 `c19d6f1` 历史与 0.27.1 镜像保留。
+
 ## 1. 上游基线与依赖
 
 | 项目 | 取值 |
 | --- | --- |
 | 上游仓库 | `Deep-Spark/vllm-iluvatar` |
 | 基线分支/提交 | `origin/release/v0.31.0`，`e4cf1cf`（tag `v0.31.0` = `4abbacc`） |
-| fork 工作分支 | `TimeMobius/vllm-iluvatar:upd/v0.31.0` |
+| fork 分支 | 验证分支 `upd/v0.31.0` / `upd/main-v0.31.0`；默认分支 `rwkv7-xiaoke` 已合并 `upd/main-v0.31.0`（`db8e2f79`） |
 | 上游 `version.json` | `vllm>=0.31.0,<0.32.0`；`torch>=2.10.0`；`triton>=3.6.0`；`ixformer>=0.7.0`；CoreX runtime/driver `>=5.0.0` |
 | 测试镜像 | `registry.iluvatar.com.cn:10443/vllm_plugin/vllm:0.31.0_py3.12-corex.5.1.0-ubuntu24.04-x86_64_20261122-0` |
 | 镜像 digest | `sha256:9cb56a26db11ce26e1d50e651ee3428e537bff3cb91d05cbd7bf7513b311ffd2` |
@@ -245,10 +249,10 @@ RWKV7 的测试与 13B TP1 服务，未逐一验证这些新模型。
   服务、更长上下文压力、量化模型在 v0.31 的 PPL 复测、正式镜像打包；
   上游 `main` 新增模型（pixtral/glm_loop 等）只完成了构建和 RWKV7 侧测试，
   未逐模型验收。
-- **建议**：`upd/main-v0.31.0` 为包含上游最新 main 的验证分支，
-  `upd/v0.31.0` 为 release/v0.31.0 基线分支；两者均不覆盖旧默认分支
-  `rwkv7-xiaoke`。确认质量/性能可接受后再决定是否切 fork 默认分支或向
-  Deep-Spark 提 PR；正式替换前建议再做 quiet 性能对照和正式镜像打包。
+- **合并状态**：`rwkv7-xiaoke` 已合并 `upd/main-v0.31.0`（merge commit
+  `db8e2f79`，tree 与 `upd/main-v0.31.0` 完全一致）；旧 `c19d6f1` 及 0.27.1
+  镜像保留。后续仍建议做 quiet 性能对照、正式镜像/驱动组合确认，以及向
+  Deep-Spark 提 PR 前的新模型验收。
 
 ## 5. 复现要点
 
