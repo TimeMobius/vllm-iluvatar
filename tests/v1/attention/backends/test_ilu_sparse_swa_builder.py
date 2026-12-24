@@ -11,6 +11,9 @@ import torch
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import CommonAttentionMetadata
 
+from vllm_iluvatar.models.deepseek_v41.sparse_mla import (
+    IluDeepseekV41SparseSWAMetadataBuilder,
+)
 from vllm_iluvatar.v1.attention.backends.mla.ilu_sparse_swa import (
     IluDeepseekSparseSWAMetadataBuilder,
     build_dspark_noncausal_swa_indices,
@@ -104,7 +107,12 @@ def _make_builder(
     )
     builder.prefill_swa_lens = torch.zeros(max_tokens, dtype=torch.int32)
     builder.is_valid_token = torch.zeros(max_tokens, dtype=torch.bool)
-    builder._decode_swa_indices_noncausal = None
+    builder.no_replay_start = torch.zeros(max_tokens + 1, dtype=torch.int32)
+    builder._replay_start_buffer = torch.zeros(max_tokens + 1, dtype=torch.int32)
+    width = builder.noncausal_index_width if is_dspark else 1
+    builder.decode_swa_indices_noncausal = torch.empty(
+        max_tokens, 1, width, dtype=torch.int32
+    )
     builder._build_ilu_deepseek_v4_metadata = MagicMock(return_value={})
     builder.build_tile_scheduler = MagicMock(
         return_value={"swaonly": None, "c4a": None, "c128a": None}
@@ -189,11 +197,34 @@ def test_noncausal_dspark_uses_python_indices_not_ixformer():
         device=torch.device("cpu"),
     )
     assert torch.equal(md.decode_swa_indices, expected_indices)
+    assert md.decode_swa_indices.data_ptr() == (
+        builder.decode_swa_indices_noncausal.data_ptr()
+    )
     assert torch.equal(md.decode_swa_lens, expected_lens)
     # All queries in the block share the same non-causal key set.
     first = md.decode_swa_indices[0, 0, : md.decode_swa_lens[0]].tolist()
     for q in range(1, num_spec):
         assert md.decode_swa_indices[q, 0, : md.decode_swa_lens[q]].tolist() == first
+
+
+def test_noncausal_dspark_ignores_queries_past_max_model_len():
+    block_size = 4
+    is_valid = torch.tensor([True, True, False, False, False, False])
+    indices, lens = build_dspark_noncausal_swa_indices(
+        seq_lens=torch.tensor([16], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 6], dtype=torch.int32),
+        block_table=torch.arange(4, dtype=torch.int32).unsqueeze(0),
+        is_valid_token=is_valid,
+        block_size=block_size,
+        window_size=4,
+        index_width=8,
+        num_decode_tokens=6,
+        device=torch.device("cpu"),
+    )
+
+    assert lens.tolist() == [6, 6, 0, 0, 0, 0]
+    assert indices[0, 0, :6].tolist() == [10, 11, 12, 13, 14, 15]
+    assert torch.equal(indices[0], indices[1])
 
 
 def test_noncausal_without_dspark_raises():
@@ -209,3 +240,106 @@ def test_noncausal_without_dspark_raises():
         pytest.raises(AssertionError, match="only supported for the DSpark"),
     ):
         builder.build(0, cad)
+
+
+def test_decode_forwards_replay_start_to_ixformer_and_metadata():
+    builder = _make_builder(is_dspark=False)
+    cad = _make_cad(query_lens=[1], seq_lens=[12], causal=True)
+    replay_start = torch.tensor([8], dtype=torch.int32)
+
+    with (
+        patch(
+            "vllm_iluvatar.v1.attention.backends.mla.ilu_sparse_swa.ixfops."
+            "ds4_compute_swa_decode_indices_and_lens"
+        ) as mock_ix,
+        patch(
+            "vllm_iluvatar.v1.attention.backends.mla.ilu_sparse_swa.envs."
+            "VLLM_ILU_DS4_PREFILL_AS_DECODE",
+            False,
+        ),
+    ):
+        metadata = builder.build(0, cad, replay_start=replay_start)
+
+    assert mock_ix.call_args.kwargs["replay_start"] is replay_start
+    assert metadata.replay_start is replay_start
+
+
+def test_decode_pads_replay_start_for_graph_padded_seq_lens():
+    builder = _make_builder(is_dspark=False)
+    cad = _make_cad(query_lens=[1], seq_lens=[12], causal=True)
+    cad.seq_lens = torch.tensor([12, 0], dtype=torch.int32)
+    cad.seq_lens_cpu_upper_bound = cad.seq_lens.clone()
+    cad.block_table_tensor = torch.cat(
+        [cad.block_table_tensor, torch.zeros_like(cad.block_table_tensor)], dim=0
+    )
+    replay_start = torch.tensor([8], dtype=torch.int32)
+
+    with (
+        patch(
+            "vllm_iluvatar.v1.attention.backends.mla.ilu_sparse_swa.ixfops."
+            "ds4_compute_swa_decode_indices_and_lens"
+        ) as mock_ix,
+        patch(
+            "vllm_iluvatar.v1.attention.backends.mla.ilu_sparse_swa.envs."
+            "VLLM_ILU_DS4_PREFILL_AS_DECODE",
+            False,
+        ),
+    ):
+        metadata = builder.build(0, cad, replay_start=replay_start)
+
+    padded = mock_ix.call_args.kwargs["replay_start"]
+    assert padded.shape == builder.no_replay_start.shape
+    assert padded[:2].tolist() == [8, 0]
+    assert metadata.replay_start is padded
+
+
+def test_prefill_forwards_replay_start_to_gather_kernel():
+    from types import MethodType
+
+    builder = _make_builder(is_dspark=False)
+    builder._build_ilu_deepseek_v4_metadata = MethodType(
+        IluDeepseekSparseSWAMetadataBuilder._build_ilu_deepseek_v4_metadata,
+        builder,
+    )
+    cad = _make_cad(query_lens=[4], seq_lens=[12], causal=True)
+    replay_start = torch.tensor([8], dtype=torch.int32)
+
+    def _fake_gather(**kwargs):
+        kwargs["prefill_gather_lens"].fill_(4)
+
+    with (
+        patch(
+            "vllm_iluvatar.v1.attention.backends.mla.ilu_sparse_swa.ixfops."
+            "ds4_compute_swa_prefill_gather_lens",
+            side_effect=_fake_gather,
+        ) as mock_gather,
+        patch(
+            "vllm_iluvatar.v1.attention.backends.mla.ilu_sparse_swa.envs."
+            "VLLM_ILU_DS4_PREFILL_AS_DECODE",
+            False,
+        ),
+    ):
+        metadata = builder.build(0, cad, replay_start=replay_start)
+
+    assert mock_gather.call_args.kwargs["replay_start"] is replay_start
+    assert metadata.replay_start is replay_start
+    assert metadata.prefill_gather_lens.tolist() == [4]
+
+
+def test_wrapper_forwards_replay_start_to_shared_builder():
+    builder = object.__new__(IluDeepseekV41SparseSWAMetadataBuilder)
+    builder.block_size = 4
+    builder._valid_slots = torch.empty(64, dtype=torch.int64)
+    cad = _make_cad(query_lens=[1], seq_lens=[12], causal=True)
+    replay_start = torch.tensor([8], dtype=torch.int32)
+    metadata = SimpleNamespace(causal=True, num_prefill_tokens=0)
+
+    with patch.object(
+        IluDeepseekSparseSWAMetadataBuilder,
+        "build",
+        return_value=metadata,
+    ) as mock_build:
+        result = builder.build(0, cad, replay_start=replay_start)
+
+    assert result is metadata
+    assert mock_build.call_args.kwargs["replay_start"] is replay_start

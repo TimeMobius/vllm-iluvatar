@@ -5,10 +5,17 @@
 # Serve XiaoKe-5 RWKV7 with the vllm-iluvatar plugin (optimized defaults).
 #
 # Run inside the SDK 5.0.0 development container (see
-# /mnt/data/Codes/env/start_ilu_dev.sh):
+# /mnt/data/Codes/env/start_ilu_dev.sh) or the vLLM 0.31.0 + CoreX 5.1.0
+# image (vllm_plugin/vllm:0.31.0_py3.12-corex.5.1.0-ubuntu24.04-x86_64_20261122-0)
+# for the vLLM 0.31 port; see docs/rwkv7_v0.31_upgrade.md.
 #
 #   docker exec -it ilu-dev bash -lc \
 #       '/mnt/data/Codes/vllm-iluvatar/scripts/serve_xiaoke.sh 3b'
+#
+# vLLM 0.31 note: the plugin keeps the RWKV7 native Linear backend at
+# "original" (BF16/FP16) by default.  To opt into vLLM-iluvatar 0.31's online
+# W8A8 INT8 native Linear path (ivcore11 auto default; validate quality first)
+# pass: RWKV7_EXTRA_ARGS='--additional-config {"ilu_compute":{"linear":{"native_backend":"w8a8_int8"}}}'
 #
 # Defaults (tuned on 6x BI-V150 32GB):
 #   * Model Runner V2 (VLLM_USE_V2_MODEL_RUNNER=1)

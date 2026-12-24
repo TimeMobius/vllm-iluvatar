@@ -5,7 +5,7 @@ Corresponds to: vllm/model_executor/layers/minimax_rms_norm/rms_norm_tp.py
 
 Target   : vllm.model_executor.layers.minimax_rms_norm.rms_norm_tp
            .MiniMaxText01RMSNormTP.forward_qkv
-Baseline : main_4cd213ead42e
+Baseline : v0.31.0 (db9527a468)
 Why      : the community ``forward_qkv`` sends the TP>1 case through
            ``torch.ops.vllm.minimax_qk_norm_fusion``, whose three tiers all fail
            or are risky on Iluvatar corex: the Lamport fused op
@@ -15,7 +15,7 @@ Why      : the community ``forward_qkv`` sends the TP>1 case through
 How      : ``forward_qkv`` dispatches to ixformer ``rms_norm_qk`` when TP==1,
            and to the two-stage plugin ops ``torch.ops._C.minimax_qk_var`` +
            all-reduce + ``torch.ops._C.minimax_qk_rms_apply`` when TP>1.
-           Installed by ``ilu_patch.general_patches.patch_minimax_qk_norm`` via
+           Installed by ``ilu_patch.general_patches.models.minimax_m2.patch_minimax_qk_norm`` via
            ``setattr(MiniMaxText01RMSNormTP, "forward_qkv", staticmethod(...))``.
            ``forward_qkv_torch`` keeps the pure-torch reference for tests /
            debugging and is not used at runtime.

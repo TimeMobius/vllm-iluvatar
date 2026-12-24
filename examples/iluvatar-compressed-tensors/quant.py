@@ -28,9 +28,21 @@ from safetensors.torch import load_file, save_file
 from tqdm import tqdm
 
 if __package__:
-    from .methods import DEQUANT_METHODS, QUANT_METHODS
+    from .methods import DEQUANT_METHODS, DEQUANT_QUANT_METHODS, QUANT_METHODS
+    from .recipes import (
+        available_recipes,
+        canonical_recipe_name,
+        legacy_profile_path,
+        recipe_paths,
+    )
 else:  # Allow ``python examples/iluvatar-compressed-tensors/quant.py``.
-    from methods import DEQUANT_METHODS, QUANT_METHODS
+    from methods import DEQUANT_METHODS, DEQUANT_QUANT_METHODS, QUANT_METHODS
+    from recipes import (
+        available_recipes,
+        canonical_recipe_name,
+        legacy_profile_path,
+        recipe_paths,
+    )
 
 _SAFETENSORS_DTYPE_BYTES = {
     "BOOL": 1,
@@ -228,7 +240,28 @@ def _resolve_config(value: Any, rules_doc: Mapping[str, Any]) -> Any:
         raise ProfileError(
             "$config is reversed; put concrete values in rules and use $rules in configs"
         )
-    return {key: _resolve_config(item, rules_doc) for key, item in value.items()}
+    return {
+        key: _resolve_config(item, rules_doc)
+        for key, item in value.items()
+        if not str(key).startswith("_")
+    }
+
+
+def _parse_work_device(raw: object, field: str) -> str:
+    """Parse a rule's ``work_device`` flag.
+
+    ``"cuda"`` (or JSON ``true``) moves the dequantized tensor onto the CLI
+    ``--device`` before quantization; ``"cpu"`` forces CPU quantization.
+    """
+    if raw in (None, "", False):
+        return ""
+    if raw is True:
+        return "cuda"
+    if isinstance(raw, str) and raw.lower() in ("cuda", "cpu"):
+        return raw.lower()
+    raise ProfileError(
+        f'{field} must be omitted, false, true, "cuda", or "cpu", got {raw!r}'
+    )
 
 
 def _contains_config_ref(value: Any) -> bool:
@@ -296,16 +329,24 @@ class RuleSet:
                     raise ProfileError(
                         f"rules[{index}] unknown dequant method {dequant_method!r}"
                     )
-                if quant_method not in QUANT_METHODS:
+                if (
+                    quant_method not in QUANT_METHODS
+                    and quant_method not in DEQUANT_QUANT_METHODS
+                ):
                     raise ProfileError(
                         f"rules[{index}] unknown quant method {quant_method!r}"
                     )
             scale = item.get("scale")
+            allowed_scale_keys = {"from_suffix", "to_suffix", "global_to_suffix"}
             if scale is not None and (
                 not isinstance(scale, dict)
-                or set(scale) != {"from_suffix", "to_suffix"}
+                or set(scale) - allowed_scale_keys
+                or not {"from_suffix", "to_suffix"} <= set(scale)
             ):
-                raise ProfileError(f"rules[{index}].scale needs from_suffix/to_suffix")
+                raise ProfileError(
+                    f"rules[{index}].scale needs from_suffix/to_suffix "
+                    "(and optional global_to_suffix)"
+                )
             dequant_options = dequant.get("options", {})
             quant_options = quant.get("options", {})
             if not isinstance(dequant_options, dict) or not isinstance(
@@ -337,7 +378,9 @@ class RuleSet:
                         quant_method=quant_method,
                         quant_options=quant_options,
                         outputs=item.get("outputs", {}),
-                        work_device=bool(item.get("work_device", "")),
+                        work_device=_parse_work_device(
+                            item.get("work_device"), f"rules[{index}].work_device"
+                        ),
                     ),
                 )
             )
@@ -435,17 +478,49 @@ def _convert_tensor(
         return {name: tensor}
 
     scale = None
+    dequant_options = rule.dequant_options
     if rule.scale is not None:
         scale_name = _replace_suffix(
             name, rule.scale["from_suffix"], rule.scale["to_suffix"]
         )
         scale = store.get(scale_name)
-    value = DEQUANT_METHODS[rule.dequant_method](  # type: ignore[index]
-        tensor, scale, rule.dequant_options
+        global_to_suffix = rule.scale.get("global_to_suffix")
+        if global_to_suffix:
+            # A per-tensor global scale companion (e.g. CT NVFP4
+            # ``weight_global_scale``) cannot live in static rule options, so
+            # fetch it here and inject it into the dequant options.
+            global_name = _replace_suffix(
+                name, rule.scale["from_suffix"], global_to_suffix
+            )
+            dequant_options = {
+                **rule.dequant_options,
+                "global_scale": store.get(global_name).to(tensor.device),
+            }
+
+    target_device = (
+        work_device
+        if rule.work_device == "cuda"
+        else ("cpu" if rule.work_device == "cpu" else str(tensor.device))
     )
-    if rule.work_device:
-        value = value.to(work_device)
-    result = QUANT_METHODS[rule.quant_method](value, rule.quant_options)  # type: ignore[index]
+    dequant_quant = DEQUANT_QUANT_METHODS.get(rule.quant_method or "")
+    if dequant_quant is not None:
+        # The method runs dequant and quant itself, e.g. one expert at a time
+        # instead of materializing the whole dequantized pack.
+        result = dequant_quant(
+            tensor,
+            scale,
+            dequant_method=rule.dequant_method,
+            dequant_options=dequant_options,
+            quant_options=rule.quant_options,
+            work_device=target_device,
+        )
+    else:
+        value = DEQUANT_METHODS[rule.dequant_method](  # type: ignore[index]
+            tensor, scale, dequant_options
+        )
+        if rule.work_device:
+            value = value.to(target_device)
+        result = QUANT_METHODS[rule.quant_method](value, rule.quant_options)  # type: ignore[index]
     weight_name = (
         name
         if "weight" not in rule.outputs
@@ -504,7 +579,7 @@ def _load_checkpoint_index(input_dir: Path) -> tuple[dict[str, Any], bool]:
     if shards != [single_path]:
         raise FileNotFoundError(f"missing {index_path}")
     with safe_open(str(single_path), framework="pt") as file:
-        weight_map = {key: "model.safetensors" for key in file.keys()}
+        weight_map = {key: "model.safetensors" for key in file.keys()}  # noqa: SIM118
     return {"metadata": {}, "weight_map": weight_map}, False
 
 
@@ -534,7 +609,14 @@ def _write_model_config(
             target.pop(key, None)
         else:
             target[key] = value
-    model_config["quantization_config"] = quant_config
+    if quant_config:
+        model_config["quantization_config"] = quant_config
+    else:
+        # A falsy (empty) configs document means the output must NOT declare
+        # any quantization method, so vllm builds every projection
+        # unquantized. Writing an empty ``quantization_config`` dict instead
+        # would crash ModelConfig's quant_method lookup with a KeyError.
+        model_config.pop("quantization_config", None)
     with (output_path / "config.json").open("w", encoding="utf-8") as file:
         json.dump(model_config, file, indent=2)
 
@@ -603,12 +685,19 @@ def convert(
         save_file(output, str(output_dir / shard_path.name))
 
     for source in input_dir.iterdir():
-        if (
-            source.is_file()
-            and source.suffix != ".safetensors"
-            and source.name not in {"model.safetensors.index.json", "config.json"}
-        ):
-            shutil.copy(source, output_dir / source.name)
+        if source.is_file():
+            if source.suffix != ".safetensors" and source.name not in {
+                "model.safetensors.index.json",
+                "config.json",
+            }:
+                shutil.copy(source, output_dir / source.name)
+        else:
+            # Carry companion directories verbatim, e.g. the dspark draft
+            # model (``dspark/`` with its own config, safetensors shard and
+            # index). Top-level ``*.safetensors`` and the model index are the
+            # converted outputs and stay excluded; nested drafts must ship
+            # with the quantized model for speculative decoding to work.
+            shutil.copytree(source, output_dir / source.name, dirs_exist_ok=True)
 
     # Rebuild only after a complete conversion. Partial jobs can be merged and
     # finalized by rerunning with the complete output directory.
@@ -696,8 +785,14 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", required=True)
     parser.add_argument("--output")
-    parser.add_argument("--configs", required=True)
-    parser.add_argument("--rules", required=True)
+    parser.add_argument(
+        "--recipe",
+        type=canonical_recipe_name,
+        choices=available_recipes(),
+        help="built-in vendor/name selecting a matching configs/rules pair",
+    )
+    parser.add_argument("--configs", help="explicit configs JSON (requires --rules)")
+    parser.add_argument("--rules", help="explicit rules JSON (requires --configs)")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--shard-start", type=int)
     parser.add_argument("--shard-end", type=int)
@@ -716,6 +811,18 @@ def _build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     parser = _build_parser()
     args = parser.parse_args()
+    if args.recipe:
+        if args.configs is not None or args.rules is not None:
+            parser.error("--recipe cannot be combined with --configs or --rules")
+        args.configs, args.rules = map(str, recipe_paths(args.recipe))
+    else:
+        if args.configs is None or args.rules is None:
+            parser.error("use --recipe or provide both --configs and --rules")
+        try:
+            args.configs = str(legacy_profile_path(args.configs, "configs"))
+            args.rules = str(legacy_profile_path(args.rules, "rules"))
+        except ValueError as error:
+            parser.error(str(error))
     if args.match_only:
         if not args.match_report:
             parser.error("--match-only requires --match-report")

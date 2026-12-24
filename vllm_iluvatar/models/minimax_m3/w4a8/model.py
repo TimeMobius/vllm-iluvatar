@@ -1,8 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Upstream reference: vLLM v0.27.1 (6e448d0),
-# vllm/models/minimax_m3/nvidia/model.py.
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 """Iluvatar MiniMax-M3 compressed-tensors (W4A8) implementation.
 
 Registers ``IluMiniMaxM3SparseFor*``. MiniMax ``mxfp8`` lives in ``mxfp8/``.
@@ -125,7 +121,13 @@ def _assert_m3_parameters_loaded(
     kv_cache_dtype: str = "auto",
 ) -> None:
     """Strict reverse check for compressed-tensors (IluQuantConfig) loads."""
-    skip_runtime_attn_quant = kv_cache_dtype in ("auto", "", None)
+    skip_runtime_attn_quant = kv_cache_dtype in (
+        "auto",
+        "",
+        None,
+        "float16",
+        "bfloat16",
+    )
     expected: set[str] = set()
     for name, _ in model.named_parameters():
         if any(s in name for s in skip_substrs):
@@ -668,6 +670,9 @@ class IluMiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={"language_model.": ""},
+        # vLLM v0.31.0 (db9527a468) removed AutoWeightsLoader.skip_substrs; drop ``mtp.*``
+        # here instead (the MTP module is not modeled yet).
+        orig_to_new_substr={"mtp.": None},
     )
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -714,7 +719,7 @@ class IluMiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
         return self.model.get_expert_mapping()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        loader = AutoWeightsLoader(self, skip_substrs=list(_LOAD_SKIP_SUBSTRS))
+        loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
 
@@ -736,6 +741,9 @@ class IluMiniMaxM3SparseForConditionalGeneration(
         orig_to_new_substr={
             ".mlp.fc1.": ".fc1.",
             ".mlp.fc2.": ".fc2.",
+            # vLLM v0.31.0 (db9527a468) removed AutoWeightsLoader.skip_substrs; drop ``mtp.*``
+            # here instead (the MTP module is not modeled yet).
+            "mtp.": None,
         },
     )
 
@@ -909,7 +917,7 @@ class IluMiniMaxM3SparseForConditionalGeneration(
         return self.language_model.get_expert_mapping()
 
     def load_weights(self, weights):
-        loader = AutoWeightsLoader(self, skip_substrs=list(_LOAD_SKIP_SUBSTRS))
+        loader = AutoWeightsLoader(self)
         loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
         if _is_ilu_quant_config(self.quant_config):
             kv_dtype = getattr(self.language_model, "kv_cache_dtype", "auto")

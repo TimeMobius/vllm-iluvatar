@@ -33,7 +33,7 @@ CONSUMER_MODULE = "vllm.model_executor.layers.fused_moe.router.fused_topk_bias_r
 SYMBOL = "can_use_dsv4_topk"
 
 IMPL_MODULE = "vllm_iluvatar.model_executor.layers.fused_moe.router.ilu_dsv4_topk"
-PATCH_MODULE = "vllm_iluvatar.ilu_patch.general_patches.patch_dsv4_topk"
+PATCH_MODULE = "vllm_iluvatar.ilu_patch.general_patches.moe.patch_dsv4_topk"
 
 FACTORY = "make_can_use_dsv4_topk"
 
@@ -259,14 +259,11 @@ def test_wrapper_keeps_the_community_identity_metadata():
         *[
             object()
             for p in community.parameters.values()
-            if p.kind
-            in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
             and p.default is p.empty
         ]
     )
-    assert any(
-        p.kind is p.VAR_POSITIONAL for p in raw.parameters.values()
-    ), (
+    assert any(p.kind is p.VAR_POSITIONAL for p in raw.parameters.values()), (
         "the wrapper reads none of its arguments, so it should take "
         "*args/**kwargs and survive upstream adding a parameter"
     )

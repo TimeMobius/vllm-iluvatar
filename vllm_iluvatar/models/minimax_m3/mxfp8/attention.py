@@ -1,8 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Upstream reference: vLLM v0.27.1 (6e448d0),
-# vllm/models/minimax_m3/nvidia/model.py.
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 """MiniMax-M3 mxfp8 attention layers (dense + block-sparse).
 
 Indexer / sparse backends live alongside this file. W4A8 token-major
@@ -121,13 +117,7 @@ class MiniMAXGemmaRMSNorm(nn.Module):
             eps=self.variance_epsilon,
             residual=residual,
         )
-        if residual is None:
-            return result
-
-        output, residual_output = result
-        x.copy_(output)
-        residual.copy_(residual_output)
-        return x, residual
+        return result
 
 
 def _require_unquantized_m3_caches(
@@ -382,8 +372,11 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         self.calculate_kv_scales = False
         set_default_quant_scales(self, register_buffer=True)
         # Indexer side-cache dtype, mirroring --kv-cache-dtype for the main
-        # cache (--attention-config '{"indexer_kv_dtype": ...}').
-        self.indexer_kv_dtype = vllm_config.attention_config.indexer_kv_dtype
+        # cache (--attention-config '{"indexer_kv_dtype": ...}'). Resolve
+        # "auto" to the only dtype the ILU native index kernels support.
+        self.indexer_kv_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype(
+            "bf16"
+        )
         _require_unquantized_m3_caches(
             self.kv_cache_dtype,
             self.kv_cache_torch_dtype,

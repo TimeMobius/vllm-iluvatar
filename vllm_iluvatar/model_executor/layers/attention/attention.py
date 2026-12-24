@@ -1,29 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright (c) 2026 Shanghai Iluvatar CoreX Semiconductor Co., Ltd.
 """CoreX compatibility wrappers for :mod:`vllm` attention layers.
 
 Corresponds to: vllm/model_executor/layers/attention/attention.py
-Baseline     : main_6e448d0
+Baseline     : v0.31.0 (db9527a468)
 """
 
 from __future__ import annotations
 
-import importlib
 import os
 from collections.abc import Callable
 from functools import wraps
 from typing import Any
 
-
-def _ixformer_torch_ops_enabled() -> bool:
-    """Read the same torch-op switch used by the legacy attention path."""
-    if os.environ.get("IXFORMER_USE_TORCH_OPS") == "1":
-        return True
-    try:
-        ixf_config = importlib.import_module("ixformer.core.config")
-        return bool(ixf_config.IXFORMER_USE_TORCH_OPS)
-    except Exception:
-        return False
+from vllm_iluvatar import envs
+from vllm_iluvatar.envs import ixformer_torch_ops_enabled
 
 
 def make_init(original_init: Callable[..., Any]) -> Callable[..., Any]:
@@ -32,7 +22,7 @@ def make_init(original_init: Callable[..., Any]) -> Callable[..., Any]:
     @wraps(original_init)
     def _ilu_init(self: Any, *args: Any, **kwargs: Any) -> None:
         original_init(self, *args, **kwargs)
-        if _ixformer_torch_ops_enabled():
+        if ixformer_torch_ops_enabled():
             # [ILU override] Attention.__init__ - delta: do not trace the
             # mutable ixformer attention path inside a piecewise FX graph.
             # The registered unified_attention_with_output custom op is the
@@ -85,7 +75,7 @@ def make_process_weights_after_loading(
 
     @wraps(original_process_weights_after_loading)
     def _ilu_process_weights_after_loading(self: Any, act_dtype: Any) -> None:
-        scale_path = os.environ.get("VLLM_ILU_FLASH_ATTN_FP8_SCALE_PATH", "")
+        scale_path = envs.VLLM_ILU_FLASH_ATTN_FP8_SCALE_PATH
         if (
             scale_path
             and os.path.isfile(scale_path)

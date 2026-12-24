@@ -4,11 +4,11 @@
 ILU override implementation for ``PunicaWrapperGPU.add_lora_linear``. This
 module holds ONLY the override implementation; the wiring (register/_apply,
 signature guard, fallback binding, and class-level replacement) lives in the
-centralized ``ilu_patch.general_patches.patch_punica_gpu`` module and is
+centralized ``ilu_patch.general_patches.lora.patch_punica_gpu`` module and is
 auto-discovered during ``register_general``.
 
 Target   : vllm.lora.punica_wrapper.punica_gpu.PunicaWrapperGPU.add_lora_linear
-Baseline : main_6e448d0
+Baseline : v0.31.0 (db9527a468)
 Why      : use ixformer fused LoRA GEMV on Iluvatar when
            VLLM_ILU_USE_LORA_FUSION / legacy VLLM_USE_LORA_FUSION is enabled
            and the request shape satisfies ixformer's optimized condition.
@@ -76,7 +76,7 @@ def add_lora_linear(
         if len(lora_a_stacked) == 1 and ixf_ops.lora_gemv_optim_condition(
             num_token, m, k, n
         ):
-            ixf_ops.add_lora_linear(
+            ixf_ops.add_lora_gemv_fusion(
                 y,
                 x,
                 lora_a_stacked,

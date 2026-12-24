@@ -13,14 +13,16 @@ from vllm.model_executor import parameter as parameter_module
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.parameter import ModelWeightParameter
 
-from vllm_iluvatar.model_executor.layers.quantization import IluvatarQuantRegistry
-from vllm_iluvatar.model_executor.layers.quantization.ilu_fp8 import (
-    IluFp8Config,
-    IluFp8PerChannelOnlineLinearMethod,
+import vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.linear.native_to_fp8 as ilu_fp8
+from vllm_iluvatar.model_executor.layers.quantization import (
+    IluvatarQuantRegistry,
 )
-from vllm_iluvatar.model_executor.layers.quantization import ilu_fp8
-from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime_quant_config import (
+from vllm_iluvatar.model_executor.layers.quantization.configs.fp8 import IluFp8Config
+from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.config import (
     parse_ilu_runtime_quant_config,
+)
+from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.linear.native_to_fp8 import (
+    IluFp8PerChannelOnlineLinearMethod,
 )
 
 PREFIX = "model.layers.0.mlp.shared_expert.gate_proj"
@@ -248,6 +250,17 @@ def test_priority_tie_and_target_coverage_are_rejected():
         config.select_group(_linear(), PREFIX, {})
 
 
+def test_pp_stage_may_miss_targets_owned_by_another_stage(monkeypatch):
+    import vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.config as mod
+
+    payload = _payload(targets=[PREFIX, "re:.*\\.mlp\\.(?:gate_up_proj|down_proj)$"])
+    config = _parse(payload)
+    group = config.select_group(_linear(), PREFIX, {})
+    assert group is not None
+    monkeypatch.setattr(mod, "_pipeline_parallel_size", lambda: 2)
+    config.record_shape_result(group.group_id, transformed=True)
+
+
 def test_fp8_dispatch_overlays_ignored_linear_and_records_transform():
     config = _vllm_config(_payload())
     fp8_config = _fp8_config()
@@ -357,9 +370,11 @@ def test_global_ignore_and_unmatched_target_preserve_original_method():
 def test_fp8_factory_rejects_unknown_options():
     payload = _payload()
     payload["config_groups"]["online_fp8"]["iluvatar"]["typo"] = True
-    with set_current_vllm_config(_vllm_config(payload)):
-        with pytest.raises(ValueError, match="unsupported options"):
-            _fp8_config().get_quant_method(_linear(), PREFIX)
+    with (
+        set_current_vllm_config(_vllm_config(payload)),
+        pytest.raises(ValueError, match="unsupported options"),
+    ):
+        _fp8_config().get_quant_method(_linear(), PREFIX)
 
 
 def test_registry_rejects_methods_without_runtime_factory():

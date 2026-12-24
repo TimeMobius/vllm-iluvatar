@@ -190,6 +190,7 @@ class _MockModelConfig:
     skip_tokenizer_init: bool = False
     is_encoder_decoder: bool = False
     is_multimodal_model: bool = False
+    supports_multimodal_inputs: bool = False
     renderer_num_workers: int = 1
 
 
@@ -256,6 +257,8 @@ def test_general_plugin_registers_frontend_in_fresh_process() -> None:
     """``vllm.plugins.load_general_plugins()`` must register the ``rwkv`` frontend."""
     code = textwrap.dedent(
         """
+        from vllm.platforms import current_platform
+        current_platform  # activate the platform plugin first (vLLM 0.31+)
         from vllm.plugins import load_general_plugins
         load_general_plugins()
 
@@ -273,7 +276,13 @@ def test_general_plugin_registers_frontend_in_fresh_process() -> None:
     )
     repo_root = Path(__file__).resolve().parents[3]
     env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join([str(repo_root), env.get("PYTHONPATH", "")])
+    # Reuse the source tree only when it has an in-place extension build;
+    # otherwise let the subprocess import the installed wheel (the entry point
+    # it is checking belongs to the installed package).
+    if any((repo_root / "vllm_iluvatar").glob("_C*.so")):
+        env["PYTHONPATH"] = os.pathsep.join(
+            [str(repo_root), env.get("PYTHONPATH", "")]
+        )
     result = subprocess.run(
         [sys.executable, "-c", code],
         capture_output=True,

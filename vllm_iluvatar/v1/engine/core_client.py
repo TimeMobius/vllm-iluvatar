@@ -1,18 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Upstream reference: vLLM v0.27.1 (6e448d0), vllm/v1/engine/core_client.py.
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 """Corresponds to: vllm/v1/engine/core_client.py
 
 ILU override implementation for
 DPLBAsyncMPClient.get_core_engine_for_request.  This module holds ONLY the
 override implementation; the wiring (register/_apply, fingerprint + signature
 guards, binding) lives in
-``ilu_patch.general_patches.patch_core_client`` and is auto-discovered during
+``ilu_patch.general_patches.engine.patch_core_client`` and is auto-discovered during
 ``register_general``.
 
 Target   : vllm.v1.engine.core_client.DPLBAsyncMPClient.get_core_engine_for_request
-Baseline : main_6e448d0
+Baseline : v0.31.0 (db9527a468)
 Why      : The community LB relies on coordinator-reported (waiting, running)
            counts that lag ~100 ms.  Exact-inflight removes that lag for one
            client; global round-robin gives stable request distribution across
@@ -112,10 +109,16 @@ def _next_global_rr_engine_index(
         return eng_index, (eng_index + 1) % num_engines
 
 
-# [ILU override] get_core_engine_for_request — delta: exact-inflight LB
-# branch (env-gated).  Full-method copy of the baseline; only the lines
-# inside the MODIFICATION blocks differ from community.
+# [ILU override] get_core_engine_for_request — delta: stream ownership and
+# env-gated global RR / exact-inflight LB. Behavioral changes from the
+# community baseline are marked inside the method.
 def _ilu_get_core_engine_for_request(self, request):
+    # >>> ILU MODIFICATION — keep streamed inputs on their owning engine >>>
+    # A stream reuses its live internal ID for both continuations and its
+    # end marker. Route them to the owning rank and count the session once.
+    if (owner := self.reqs_in_flight.get(request.request_id)) is not None:
+        return owner
+    # <<< ILU MODIFICATION <<<
     if (eng_index := request.data_parallel_rank) is None and (
         eng_index := get_late_interaction_engine_index(
             request.pooling_params, len(self.core_engines)

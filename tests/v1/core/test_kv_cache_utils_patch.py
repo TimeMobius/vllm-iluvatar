@@ -3,68 +3,31 @@
 
 from __future__ import annotations
 
-import sys
-from types import ModuleType, SimpleNamespace
-
 import pytest
 
-from vllm_iluvatar.ilu_patch.general_patches import patch_kv_cache_utils
+from tests.kv_cache_patch_utils import setup_kv_cache_modules
+from vllm_iluvatar.ilu_patch.general_patches.kv_cache import patch_kv_cache_utils
 
 
-def _setup_modules(monkeypatch, *, flash_quant_type: str, mla_quant_type: str):
-    import vllm.envs as envs
-    from vllm.v1 import core
-
-    monkeypatch.setattr(
-        envs, "VLLM_ILU_FLASH_ATTN_QUANT_TYPE", flash_quant_type, raising=False
+def test_patch_wraps_community_planners_when_quantization_is_disabled(monkeypatch):
+    modules = setup_kv_cache_modules(
+        monkeypatch, flash_quant_type="", mla_quant_type=""
     )
-    monkeypatch.setattr(
-        envs, "VLLM_ILU_MLA_ATTN_QUANT_TYPE", mla_quant_type, raising=False
-    )
-
-    def original_from_groups(*args, **kwargs):
-        return args, kwargs
-
-    def original_configs(*args, **kwargs):
-        return args, kwargs
-
-    community = ModuleType("vllm.v1.core.kv_cache_utils")
-    community.get_kv_cache_config_from_groups = original_from_groups
-    community.get_kv_cache_configs = original_configs
-
-    def replacement_from_groups(*args, **kwargs):
-        return args, kwargs
-
-    def replacement_configs(*args, **kwargs):
-        return args, kwargs
-
-    implementation = ModuleType("vllm_iluvatar.v1.core.kv_cache_utils")
-    implementation.get_kv_cache_config_from_groups = replacement_from_groups
-    implementation.get_kv_cache_configs = replacement_configs
-
-    monkeypatch.setattr(core, "kv_cache_utils", community, raising=False)
-    monkeypatch.setitem(sys.modules, community.__name__, community)
-    monkeypatch.setitem(sys.modules, implementation.__name__, implementation)
-
-    return SimpleNamespace(
-        community=community,
-        original_from_groups=original_from_groups,
-        original_configs=original_configs,
-        replacement_from_groups=replacement_from_groups,
-        replacement_configs=replacement_configs,
-    )
-
-
-def test_patch_is_noop_when_quantization_is_disabled(monkeypatch):
-    modules = _setup_modules(monkeypatch, flash_quant_type="", mla_quant_type="")
 
     patch_kv_cache_utils._apply()
 
     assert (
-        modules.community.get_kv_cache_config_from_groups
+        modules.community.get_kv_cache_config_from_groups.base
         is modules.original_from_groups
     )
-    assert modules.community.get_kv_cache_configs is modules.original_configs
+    assert (
+        modules.community._pool_bytes_per_block is modules.original_pool_bytes_per_block
+    )
+    assert modules.community.get_kv_cache_configs.base is modules.original_configs
+    assert (
+        modules.community.generate_scheduler_kv_cache_config.base
+        is modules.original_scheduler
+    )
 
 
 @pytest.mark.parametrize(
@@ -80,7 +43,7 @@ def test_patch_is_noop_when_quantization_is_disabled(monkeypatch):
 def test_patch_replaces_functions_when_quantization_is_enabled(
     monkeypatch, flash_quant_type, mla_quant_type
 ):
-    modules = _setup_modules(
+    modules = setup_kv_cache_modules(
         monkeypatch,
         flash_quant_type=flash_quant_type,
         mla_quant_type=mla_quant_type,
@@ -89,7 +52,63 @@ def test_patch_replaces_functions_when_quantization_is_enabled(
     patch_kv_cache_utils._apply()
 
     assert (
-        modules.community.get_kv_cache_config_from_groups
+        modules.community.get_kv_cache_config_from_groups.base
         is modules.replacement_from_groups
     )
-    assert modules.community.get_kv_cache_configs is modules.replacement_configs
+    assert (
+        modules.community._pool_bytes_per_block
+        is modules.replacement_pool_bytes_per_block
+    )
+    assert modules.community.get_kv_cache_configs.base is modules.original_configs
+    assert (
+        modules.community.generate_scheduler_kv_cache_config.base
+        is modules.original_scheduler
+    )
+
+
+@pytest.mark.parametrize(
+    "key", ["VLLM_ILU_FLASH_ATTN_QUANT_TYPE", "VLLM_ILU_MLA_ATTN_QUANT_TYPE"]
+)
+def test_quantization_override_restores_dynamic_reader(monkeypatch, key):
+    from vllm import envs
+
+    monkeypatch.delitem(vars(envs), key, raising=False)
+    with monkeypatch.context() as scoped:
+        setup_kv_cache_modules(scoped, flash_quant_type="KVINT8", mla_quant_type="INT8")
+        assert key in vars(envs)
+    assert key not in vars(envs)
+
+
+def test_no_model_policy_uses_generic_planner(monkeypatch):
+    from vllm_iluvatar import ilu_patch
+    from vllm_iluvatar.ilu_patch import general_patch
+
+    modules = setup_kv_cache_modules(
+        monkeypatch, flash_quant_type="", mla_quant_type=""
+    )
+    monkeypatch.setattr(general_patch, "_APPLIED", set())
+    monkeypatch.setattr(
+        ilu_patch, "_iter_patch_modules", lambda: [("base", patch_kv_cache_utils)]
+    )
+    ilu_patch._discover_and_apply()
+    installed = modules.community.get_kv_cache_configs
+    assert installed.base is modules.original_configs
+    assert installed(None, [], [100]) == (None, [], [100])
+
+
+@pytest.mark.parametrize(
+    "slot,register",
+    [("_budget", "register_budget"), ("_after_plan", "register_finalizer")],
+)
+def test_conflicting_callbacks(monkeypatch, slot, register):
+    from vllm_iluvatar.ilu_patch.general_patches.kv_cache import (
+        patch_kv_cache_utils as patch,
+    )
+
+    monkeypatch.setattr(patch, slot, None)
+    bind = getattr(patch, register)
+    bind(len)
+    bind(len)
+    with pytest.raises(RuntimeError, match="Conflicting"):
+        bind(sum)
+    assert getattr(patch, slot) is len

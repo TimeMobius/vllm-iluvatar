@@ -4,14 +4,8 @@
 Corresponds to: vllm/v1/spec_decode/llm_base_proposer.py ::
 ``SpecDecodeBaseProposer.model_returns_tuple``
 
-The community method returns ``True`` (draft forward yields the
-``(logit_hidden, recycle_hidden)`` tuple) only for ``DeepSeekMTPModel``. The
-ilu GLM-5.2 MTP draft ``IluGlmMoeDsaMTPModel`` and the plugin DeepSeek V3.2
-draft ``DeepseekV32MTPModel`` follow the same tuple contract, so this wrapper
-returns ``True`` for them and otherwise delegates to the community implementation
-unchanged.
-
-Baseline : main_6e448d0
+Extend the tuple contract for plugin GLM and HYV4 drafts. Delegate native
+architectures, including DeepSeek V3.2, to the community implementation.
 """
 
 from __future__ import annotations
@@ -25,7 +19,8 @@ _ILU_TUPLE_MTP_ARCHS = (
     "IluGlmMoeDsaMTPModel",
     # Subclasses IluGlmMoeDsaMTP, so same forward contract.
     "IluGlmMoeDsaFp8MTPModel",
-    "DeepseekV32MTPModel",
+    "GlmLoopMTPModel",
+    "HYV4MTPModel",
 )
 
 

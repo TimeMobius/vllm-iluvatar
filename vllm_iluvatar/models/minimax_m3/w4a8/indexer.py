@@ -1,8 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Upstream reference: vLLM v0.27.1 (6e448d0),
-# vllm/models/minimax_m3/common/indexer.py.
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 """Iluvatar MiniMax-M3 W4A8 lightning indexer.
 
 Indexer kernels via ``ixformer.inference.functions`` (same pattern as
@@ -70,30 +66,14 @@ class IluMiniMaxM3IndexerBackend(AttentionBackend):
         return [128]
 
     @staticmethod
-    def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
+    def get_supported_kernel_block_sizes(
+        kv_cache_spec: "KVCacheSpec | None" = None,
+    ) -> list[int | MultipleOf]:
         return [128]
 
     @classmethod
     def is_sparse(cls) -> bool:
         return True
-
-    @staticmethod
-    def get_kv_cache_shape(
-        num_blocks: int,
-        block_size: int,
-        num_kv_heads: int,
-        head_size: int,
-        cache_dtype_str: str = "auto",
-    ) -> tuple[int, ...]:
-        return (num_blocks, block_size, head_size)
-
-    @staticmethod
-    def get_kv_cache_stride_order(
-        include_num_layers_dimension: bool = False,
-    ) -> tuple[int, ...]:
-        if include_num_layers_dimension:
-            raise NotImplementedError
-        return (0, 1, 2)
 
 
 class IluMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
@@ -140,6 +120,10 @@ class IluMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
             head_size=self.head_dim,
             dtype=self.dtype,
         )
+
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        # [B, H=1, N, C] -> [B, N, C]
+        self.kv_cache = kv_cache.squeeze(1)
 
     def forward(self) -> None: ...
 

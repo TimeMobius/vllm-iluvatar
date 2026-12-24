@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""GPU-resident Qwen4Exp position-learning enhancement layers."""
+"""Qwen4Exp position-learning enhancement layers."""
 
 import math
 from collections.abc import Iterable
@@ -9,13 +9,13 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 from torch import nn
-
 from vllm.config import CacheConfig, ModelConfig, VllmConfig
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
+from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -25,8 +25,16 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     is_layer_skipped,
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader
+
+from vllm_iluvatar.config.ilu_compute import native_ple_backend
+from vllm_iluvatar.model_executor.layers.quantization.configs.native import (
+    IluNativeQuantConfig,
+)
+
 from .config import Qwen4ExpTextConfig
 from .ple_utils import copy_ple_embedding_shard_
+
+logger = init_logger(__name__)
 
 _MASK64 = (1 << 64) - 1
 _SPLITMIX_GAMMA = 0x9E3779B97F4A7C15
@@ -39,9 +47,7 @@ def _require_ple_ops(*names: str):
     try:
         import ixformer._C as ixf_c_ops
     except Exception as exc:
-        raise RuntimeError(
-            "Qwen4Exp PLE requires the ixformer CUDA extension on CoreX30"
-        ) from exc
+        raise RuntimeError("Qwen4Exp PLE requires the ixformer CUDA extension") from exc
     infer = getattr(ixf_c_ops, "infer", None)
     missing = [name for name in names if infer is None or not hasattr(infer, name)]
     if missing:
@@ -150,6 +156,26 @@ class PLEVocabShard:
     org_vocab_end_index: int
 
 
+def _table_parameter(
+    shape: tuple[int, ...], dtype: torch.dtype, cpu_offload: bool
+) -> nn.Parameter:
+    if cpu_offload:
+        from ixformer.inference.functions import get_cuda_view_from_cpu_tensor
+
+        host = torch.zeros(shape, dtype=dtype, device="cpu", pin_memory=True)
+        param = nn.Parameter(get_cuda_view_from_cpu_tensor(host), requires_grad=False)
+        # Load and reload quantized rows on the CPU. Forward sees a stable GPU
+        # alias, including during decode graph replay.
+        param._ple_host_data = host
+        param._vllm_is_uva_offloaded = True
+        return param
+
+    data = torch.empty(shape, dtype=dtype)
+    # Some FP8 backends only implement zero_ on the underlying bytes.
+    (data.view(torch.uint8) if data.element_size() == 1 else data).zero_()
+    return nn.Parameter(data, requires_grad=False)
+
+
 class Qwen4ExpNGramTable(nn.Module):
     """TP-sharded n-gram lookup table, FP8 / INT8 / unquantized.
 
@@ -170,6 +196,7 @@ class Qwen4ExpNGramTable(nn.Module):
         quant_kind: str | None,
         params_dtype: torch.dtype,
         divisible_by: int,
+        cpu_offload: bool = False,
     ) -> None:
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -199,19 +226,16 @@ class Qwen4ExpNGramTable(nn.Module):
         else:
             raise ValueError(f"unknown PLE embedding quant kind: {quant_kind}")
 
-        weight = torch.empty(rows, embedding_dim, dtype=weight_dtype)
-        # zero_() has no FP8 kernel on every backend; go through the raw bytes.
-        (weight.view(torch.uint8) if weight.element_size() == 1 else weight).zero_()
-        self.register_parameter("weight", nn.Parameter(weight, requires_grad=False))
-        if scale_shape is None:
-            self.weight_scale = None
-        else:
-            self.register_parameter(
-                "weight_scale",
-                nn.Parameter(
-                    torch.zeros(scale_shape, dtype=torch.bfloat16),
-                    requires_grad=False,
-                ),
+        self.weight = _table_parameter((rows, embedding_dim), weight_dtype, cpu_offload)
+        self.weight_scale = None
+        if scale_shape is not None:
+            scale_dtype = torch.float32 if quant_kind == "int8" else torch.bfloat16
+            self.weight_scale = _table_parameter(scale_shape, scale_dtype, cpu_offload)
+        if cpu_offload:
+            logger.info(
+                "Qwen4 PLE n-gram table on mapped CPU memory: %d rows, %.2f GiB",
+                rows,
+                sum(param.nbytes for param in self.parameters()) / 2**30,
             )
 
     def forward(self, ids: torch.Tensor) -> torch.Tensor:
@@ -224,7 +248,7 @@ class Qwen4ExpNGramTable(nn.Module):
         rows = F.embedding(local_ids, self.weight)
         if self.quant_kind == "int8":
             scale = F.embedding(local_ids, self.weight_scale)
-            output = rows.to(self.params_dtype) * scale.to(self.params_dtype)
+            output = (rows.float() * scale.float()).to(self.params_dtype)
         elif self.quant_kind == "fp8":
             output = rows.to(self.params_dtype) * self.weight_scale.to(
                 self.params_dtype
@@ -342,14 +366,25 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             persistent=True,
         )
         divisor = int(config.make_ngram_vocab_size_divisible_by)
+        backend = (
+            native_ple_backend()
+            if isinstance(quant_config, IluNativeQuantConfig)
+            else None
+        )
+        self.quantize_ngram_at_load = backend in ("int8", "int8_cpu")
         self.ngram_embedding = Qwen4ExpNGramTable(
             ((offset + divisor - 1) // divisor) * divisor,
             self.head_dim,
-            quant_kind=_ple_embedding_quant_kind(
-                quant_config, f"{prefix}.ngram_embedding"
+            quant_kind=(
+                "int8"
+                if self.quantize_ngram_at_load
+                else _ple_embedding_quant_kind(
+                    quant_config, f"{prefix}.ngram_embedding"
+                )
             ),
             params_dtype=params_dtype or torch.get_default_dtype(),
             divisible_by=divisor,
+            cpu_offload=backend == "int8_cpu",
         )
 
     def _cuda_ngram_hash(
@@ -395,13 +430,20 @@ class Qwen4ExpNGramEmbedding(nn.Module):
 
     def _cuda_ngram_lookup(self, ngram_ids: torch.Tensor) -> torch.Tensor:
         table = self.ngram_embedding
+        if not ngram_ids.is_cuda:
+            raise RuntimeError("Qwen4Exp PLE n-gram lookup requires a CUDA tensor")
+        if table.quant_kind in ("int8", None):
+            if table.quant_kind == "int8" and table.weight_scale is None:
+                raise RuntimeError("PLE INT8 table requires per-row weight_scale")
+            # Gather before dequantizing: the full table is tens of GiB and
+            # must remain INT8. Table.forward also applies the TP ownership
+            # mask and all-reduce, exactly once.
+            return table(ngram_ids).flatten(-2)
         ops = _require_ple_ops("qwen_ple_ngram_lookup")
         if table.quant_kind != "fp8" or table.weight_scale is None:
             raise RuntimeError(
                 "ixformer PLE n-gram lookup requires an FP8 table with a scale"
             )
-        if not ngram_ids.is_cuda:
-            raise RuntimeError("Qwen4Exp PLE n-gram lookup requires a CUDA tensor")
         if not table.weight.is_contiguous():
             raise ValueError("ple n-gram table weight must be contiguous")
         _require_contiguous(ngram_ids, "ple ngram_ids")
@@ -477,6 +519,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             checkpoint_start=checkpoint_start,
             tp_start=embedding.shard_indices.org_vocab_start_index,
             tp_end=embedding.shard_indices.org_vocab_end_index,
+            destination_scale=(
+                embedding.weight_scale if self.quantize_ngram_at_load else None
+            ),
         )
         return True
 
@@ -506,21 +551,51 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 buffer.copy_(loaded_weight.to(device=buffer.device, dtype=buffer.dtype))
                 loaded.add(name)
                 continue
+            if self.quantize_ngram_at_load and name == "ngram_embedding.weight":
+                if loaded_weight.shape != (
+                    embedding.org_vocab_size,
+                    embedding.embedding_dim,
+                ):
+                    raise ValueError(
+                        f"Invalid native PLE table shape: {loaded_weight.shape}"
+                    )
+                copy_ple_embedding_shard_(
+                    embedding.weight,
+                    loaded_weight,
+                    checkpoint_start=0,
+                    tp_start=embedding.shard_indices.org_vocab_start_index,
+                    tp_end=embedding.shard_indices.org_vocab_end_index,
+                    destination_scale=embedding.weight_scale,
+                )
+                loaded.update(
+                    ("ngram_embedding.weight", "ngram_embedding.weight_scale")
+                )
+                continue
             if self._copy_ngram_shard(
                 name,
                 loaded_weight,
                 ".weight",
-                embedding.weight.data,
+                embedding.weight,
                 embedding.embedding_dim,
             ):
                 loaded.add("ngram_embedding.weight")
+                if self.quantize_ngram_at_load:
+                    loaded.add("ngram_embedding.weight_scale")
                 continue
+            if (
+                self.quantize_ngram_at_load
+                and name.startswith("ngram_embedding.")
+                and name.endswith(".weight_scale")
+            ):
+                raise ValueError(
+                    f"Unexpected checkpoint scale for native PLE table: {name}"
+                )
             weight_scale = getattr(embedding, "weight_scale", None)
             if weight_scale is not None and self._copy_ngram_shard(
                 name,
                 loaded_weight,
                 ".weight_scale",
-                weight_scale.data,
+                weight_scale,
                 1,
             ):
                 loaded.add("ngram_embedding.weight_scale")
@@ -685,8 +760,13 @@ class Qwen4ExpPLELayer(nn.Module):
         conv_state: torch.Tensor,
         state_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
+        ple_starts: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        ops = _require_ple_ops("qwen_ple_dilated_conv")
+        from ixformer.inference.functions.models.qwen3_next import (
+            qwen_ple_dilated_conv,
+            qwen_ple_spec_conv,
+        )
+
         if not conv_in.is_cuda or conv_in.dtype != torch.bfloat16:
             raise RuntimeError(
                 "ixformer PLE dilated convolution requires CUDA bfloat16 tensors"
@@ -727,7 +807,12 @@ class Qwen4ExpPLELayer(nn.Module):
         # Zero first so those rows remain a neutral PLE residual; active rows
         # are overwritten by the kernel.
         out = torch.zeros_like(x)
-        ops.qwen_ple_dilated_conv(x, residual, weight, out, state, cu, idx, None, None)
+        if ple_starts is None:
+            qwen_ple_dilated_conv(
+                x, residual, weight, out, state, cu, idx, backend="ixformer_native"
+            )
+        else:
+            qwen_ple_spec_conv(x, residual, weight, out, state, cu, idx, ple_starts)
         return out
 
     def forward(
@@ -738,6 +823,7 @@ class Qwen4ExpPLELayer(nn.Module):
         ngram_context: torch.Tensor,
         conv_state: torch.Tensor | None = None,
         state_indices: torch.Tensor | None = None,
+        ple_starts: torch.Tensor | None = None,
     ) -> torch.Tensor:
         input_ids = input_ids.reshape(-1)
         if input_ids.shape[0] != hidden_states.shape[0]:
@@ -762,7 +848,7 @@ class Qwen4ExpPLELayer(nn.Module):
                 dtype=torch.int32,
             )
         return self._cuda_dilated_conv(
-            conv_in, gated, conv_state, state_indices, query_start_loc
+            conv_in, gated, conv_state, state_indices, query_start_loc, ple_starts
         )
 
 

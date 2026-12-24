@@ -7,14 +7,12 @@ from __future__ import annotations
 from typing import ClassVar, cast
 
 import torch
-from ixformer.inference.functions.qwen38 import (
+from ixformer.inference.functions.models.qwen3_next import (
     qwen_qsa_kv_store,
     qwen_qsa_qk_norm_rope_gate,
-    qwen_qsa_sparse_paged_fmha_decode,
-    qwen_qsa_sparse_paged_fmha_prefill,
+    qwen_qsa_sparse_paged_fmha,
 )
 from torch import nn
-
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
@@ -26,7 +24,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.rotary_embedding import MRotaryEmbedding, get_rope
+from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
@@ -43,7 +41,6 @@ from vllm.v1.attention.backend import (
     AttentionType,
     MultipleOf,
 )
-from vllm.v1.attention.backends.fa_utils import is_flash_attn_varlen_func_available
 from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionBackend,
     FlashAttentionImpl,
@@ -55,6 +52,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     get_kv_quant_mode,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from .config import Qwen4ExpTextConfig
 from .indexer import QSAIndexer
@@ -81,12 +79,19 @@ class Qwen4ExpQSAIxformerBackend(FlashAttentionBackend):
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["auto", "bfloat16"]
 
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        # V2 binds logical [B,H,N,C] views; the ops below transpose to tokens.
+        return (KVCacheLayout.LBHNC,)
+
     @staticmethod
     def get_name() -> str:
         return "QWEN4_EXP_QSA_IXFORMER"
 
     @staticmethod
-    def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
+    def get_supported_kernel_block_sizes(
+        kv_cache_spec: KVCacheSpec | None = None,
+    ) -> list[int | MultipleOf]:
         # QSA consumes manager pages directly and does not use FA4 paged attention.
         return [MultipleOf(16)]
 
@@ -195,13 +200,10 @@ class Qwen4ExpQSAIxformerImpl(FlashAttentionImpl):
             raise NotImplementedError("Qwen4Exp QSA requires BF16 Q/K/V")
 
         # One token per request means decode-shaped work: neighbouring queries
-        # belong to different requests and cannot share a K/V gather.
-        sparse_fmha = (
-            qwen_qsa_sparse_paged_fmha_decode
-            if num_tokens == num_reqs
-            else qwen_qsa_sparse_paged_fmha_prefill
-        )
-        sparse_fmha(
+        # belong to different requests and cannot share a K/V gather. The
+        # unified kernel reads prefill-vs-decode off ``token_to_req`` itself
+        # (the two registry entries were one op wearing two names).
+        qwen_qsa_sparse_paged_fmha(
             query[:num_tokens],
             key_cache,
             value_cache,
@@ -304,20 +306,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.q_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
 
-        mm_config = model_config.multimodal_config
-        text_only = mm_config is None or mm_config.language_model_only
-        mrope_section = getattr(self.rotary_emb, "mrope_section", None)
-        supports_mrope = bool(
-            type(self.rotary_emb) is MRotaryEmbedding
-            and mrope_section
-            and len(mrope_section) == 3
-            and sum(mrope_section) == self.rotary_emb.rotary_dim // 2
-            and getattr(self.rotary_emb, "mrope_interleaved", False)
-        )
-        supports_dtype = getattr(self.rotary_emb, "dtype", None) in (
-            torch.float16,
-            torch.bfloat16,
-        )
+        # Qwen4Exp always takes the ixformer fused path in `_project_qkv_gate`;
+        # keep the community flag off so inherited helpers do not branch on it.
         self.use_fused_qk_norm_rope_gate = False
 
         self.layer_name = f"{prefix}.attn"

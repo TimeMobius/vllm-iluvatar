@@ -4,10 +4,9 @@
 Corresponds to: vllm/model_executor/layers/fused_moe/router/grouped_topk_router.py
 
 Target   : vllm.model_executor.layers.fused_moe.router.grouped_topk_router.grouped_topk
-Baseline : main_6e448d0
-Why      : Iluvatar uses ixformer's grouped-topk kernel instead of community
-           CUDA/Torch grouped-topk paths. ixformer requires the noaux_tc
-           correction bias dtype to match the router logits dtype.
+Baseline : v0.31.0 (db9527a468)
+Why      : Iluvatar delegates grouped-topk routing (including architecture-specific
+           single-group sigmoid fast paths and general fallbacks) to ixformer.
 How      : general patch rebinds the module-level ``grouped_topk`` function to
            this implementation. No community method body is copied.
 Scope    : grouped-topk MoE routing on Iluvatar.
@@ -18,6 +17,8 @@ Remove   : when upstream exposes a grouped-topk backend hook or supports the
 from __future__ import annotations
 
 import torch
+
+from vllm_iluvatar.ilu_util.arch import is_ivcore30
 
 
 def grouped_topk(
@@ -36,14 +37,16 @@ def grouped_topk(
         moe_grouped_topk as _ixf_grouped_topk,
     )
 
-    # [ILU override] grouped_topk - delta: route selection through ixformer.
-    if (
-        e_score_correction_bias is not None
-        and e_score_correction_bias.dtype != gating_output.dtype
-    ):
-        e_score_correction_bias = e_score_correction_bias.to(dtype=gating_output.dtype)
+    group_scoring = "max"
+    if e_score_correction_bias is not None:
+        group_scoring = "top2sum"
+        bias_dtype = e_score_correction_bias.dtype
+        if bias_dtype != gating_output.dtype and (
+            bias_dtype != torch.float32 or not is_ivcore30()
+        ):
+            e_score_correction_bias = e_score_correction_bias.to(gating_output.dtype)
 
-    topk_weights, topk_ids = _ixf_grouped_topk(
+    return _ixf_grouped_topk(
         gating_output,
         topk,
         num_expert_group,
@@ -51,7 +54,6 @@ def grouped_topk(
         scoring_func,
         e_score_correction_bias,
         renormalize=renormalize,
+        routed_scaling_factor=routed_scaling_factor,
+        group_scoring_func=group_scoring,
     )
-    if routed_scaling_factor != 1.0:
-        topk_weights = topk_weights * routed_scaling_factor
-    return topk_weights, topk_ids

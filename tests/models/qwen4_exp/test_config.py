@@ -2,14 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
-
-from vllm.config.compilation import CUDAGraphMode, CompilationMode
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.config.speculative import SpeculativeConfig
 from vllm.transformers_utils.config import get_config
+
 from vllm_iluvatar.models.qwen4_exp.config import (
     Qwen4ExpConfig,
     Qwen4ExpTextConfig,
@@ -114,7 +113,6 @@ def test_qwen4_exp_rejects_invalid_qsa_config(
         _text_config(**overrides)
 
 
-@pytest.mark.skip(reason="Qwen4Exp MTP is gated off on this BI-V150 port")
 def test_qwen4_exp_mtp_override_preserves_text_backbone_layout() -> None:
     config = Qwen4ExpConfig(
         architectures=["Qwen4ExpForConditionalGeneration"],
@@ -136,7 +134,6 @@ def test_qwen4_exp_mtp_override_preserves_text_backbone_layout() -> None:
     ]
 
 
-@pytest.mark.skip(reason="Qwen4Exp MTP is gated off on this BI-V150 port")
 def test_qwen4_exp_text_mtp_override_sets_hc_mult() -> None:
     config = _text_config(architectures=["Qwen4ExpForCausalLM"])
 
@@ -148,7 +145,6 @@ def test_qwen4_exp_text_mtp_override_sets_hc_mult() -> None:
     assert draft_config.index_share_for_mtp_iteration is False
 
 
-@pytest.mark.skip(reason="Qwen4Exp MTP is gated off on this BI-V150 port")
 @pytest.mark.parametrize("wrapped_config", [False, True])
 def test_qwen4_exp_mtp_override_exposes_index_share_flag(
     wrapped_config: bool,
@@ -229,6 +225,7 @@ def test_qwen4_exp_registers_v2_model_state() -> None:
 
 def test_qwen4_exp_uses_local_moe_metadata() -> None:
     from vllm.model_executor.models.qwen3_next import QwenNextMixtureOfExperts
+
     from vllm_iluvatar.models.qwen4_exp.model import (
         Qwen4ExpDecoderLayer,
         Qwen4ExpMixtureOfExperts,
@@ -261,7 +258,13 @@ def test_qwen4_exp_uses_local_moe_metadata() -> None:
 
 
 def _supported_vllm_config(**overrides) -> SimpleNamespace:
-    """Minimal VllmConfig stand-in that ``_verify_supported_config`` accepts."""
+    """Minimal VllmConfig stand-in that ``_verify_supported_config`` accepts.
+
+    The runner check reads the resolved ``vllm_config.use_v2_model_runner``
+    (v0.31 defaults an unset env to V2), so default that field to ``True``
+    here. Reject V1 via ``use_v2_model_runner=False`` in overrides — not by
+    patching ``VLLM_USE_V2_MODEL_RUNNER``.
+    """
     parallel = {
         "pipeline_parallel_size": 1,
         "enable_eplb": False,
@@ -270,6 +273,10 @@ def _supported_vllm_config(**overrides) -> SimpleNamespace:
     }
     parallel.update(overrides.pop("parallel_config", {}))
     config = {
+        # The resolved property, not VLLM_USE_V2_MODEL_RUNNER: the gate reads
+        # vllm_config.use_v2_model_runner precisely so that an unset env var
+        # still resolves to the V2 runner, so patching the env has no effect.
+        "use_v2_model_runner": True,
         "parallel_config": SimpleNamespace(**parallel),
         "speculative_config": None,
         "compilation_config": SimpleNamespace(
@@ -293,8 +300,7 @@ def _supported_vllm_config(**overrides) -> SimpleNamespace:
 def test_qwen4_exp_accepts_the_supported_configuration() -> None:
     from vllm_iluvatar.models.qwen4_exp.model import _verify_supported_config
 
-    with patch("vllm.envs.VLLM_USE_V2_MODEL_RUNNER", True):
-        _verify_supported_config(_supported_vllm_config())
+    _verify_supported_config(_supported_vllm_config())
 
 
 def test_qwen4_exp_accepts_decode_only_full_cudagraph_without_compile() -> None:
@@ -304,10 +310,9 @@ def test_qwen4_exp_accepts_decode_only_full_cudagraph_without_compile() -> None:
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
         mode=CompilationMode.NONE,
     )
-    with patch("vllm.envs.VLLM_USE_V2_MODEL_RUNNER", True):
-        _verify_supported_config(
-            _supported_vllm_config(compilation_config=compilation_config)
-        )
+    _verify_supported_config(
+        _supported_vllm_config(compilation_config=compilation_config)
+    )
 
 
 @pytest.mark.parametrize(
@@ -327,10 +332,7 @@ def test_qwen4_exp_rejects_unsupported_cudagraph_modes(
         cudagraph_mode=cudagraph_mode,
         mode=CompilationMode.NONE,
     )
-    with (
-        patch("vllm.envs.VLLM_USE_V2_MODEL_RUNNER", True),
-        pytest.raises(NotImplementedError, match="FULL_DECODE_ONLY"),
-    ):
+    with pytest.raises(NotImplementedError, match="FULL_DECODE_ONLY"):
         _verify_supported_config(
             _supported_vllm_config(compilation_config=compilation_config)
         )
@@ -343,10 +345,7 @@ def test_qwen4_exp_rejects_compile_with_decode_only_cudagraph() -> None:
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
         mode=CompilationMode.VLLM_COMPILE,
     )
-    with (
-        patch("vllm.envs.VLLM_USE_V2_MODEL_RUNNER", True),
-        pytest.raises(NotImplementedError, match="mode=0"),
-    ):
+    with pytest.raises(NotImplementedError, match="mode=0"):
         _verify_supported_config(
             _supported_vllm_config(compilation_config=compilation_config)
         )
@@ -355,11 +354,8 @@ def test_qwen4_exp_rejects_compile_with_decode_only_cudagraph() -> None:
 def test_qwen4_exp_refuses_the_v1_model_runner() -> None:
     from vllm_iluvatar.models.qwen4_exp.model import _verify_supported_config
 
-    with (
-        patch("vllm.envs.VLLM_USE_V2_MODEL_RUNNER", False),
-        pytest.raises(NotImplementedError, match="VLLM_USE_V2_MODEL_RUNNER=1"),
-    ):
-        _verify_supported_config(_supported_vllm_config())
+    with pytest.raises(NotImplementedError, match="VLLM_USE_V2_MODEL_RUNNER=1"):
+        _verify_supported_config(_supported_vllm_config(use_v2_model_runner=False))
 
 
 @pytest.mark.parametrize(
@@ -393,10 +389,7 @@ def test_qwen4_exp_rejects_features_it_does_not_implement(
     """
     from vllm_iluvatar.models.qwen4_exp.model import _verify_supported_config
 
-    with (
-        patch("vllm.envs.VLLM_USE_V2_MODEL_RUNNER", True),
-        pytest.raises(NotImplementedError, match=match),
-    ):
+    with pytest.raises(NotImplementedError, match=match):
         _verify_supported_config(_supported_vllm_config(**overrides))
 
 

@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU-only tests for the Iluvatar GateLinear OOT replacement."""
+"""Iluvatar GateLinear registration, architecture dispatch and dtype contracts."""
 
 from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
 import torch
+from conftest import requires_cuda
 from vllm.model_executor.custom_op import op_registry_oot
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.linear import ReplicatedLinear
@@ -49,18 +51,20 @@ def _fake_community_gate_init(self, *args, **kwargs) -> None:
 
 
 def test_gate_linear_keeps_community_dispatch_flags_after_init():
-    with patch(
-        "vllm.model_executor.layers.fused_moe.router.gate_linear.current_platform",
-        _CudaLikePlatform(),
+    with (
+        patch(
+            "vllm.model_executor.layers.fused_moe.router.gate_linear.current_platform",
+            _CudaLikePlatform(),
+        ),
+        patch.object(GateLinear, "__init__", _fake_community_gate_init),
     ):
-        with patch.object(GateLinear, "__init__", _fake_community_gate_init):
-            gate = GateLinear(
-                input_size=3072,
-                output_size=256,
-                bias=False,
-                out_dtype=torch.float32,
-                params_dtype=torch.float32,
-            )
+        gate = GateLinear(
+            input_size=3072,
+            output_size=256,
+            bias=False,
+            out_dtype=torch.float32,
+            params_dtype=torch.float32,
+        )
 
     assert isinstance(gate, IluGateLinear)
     assert gate.allow_specialized_router_gemm is True
@@ -70,17 +74,19 @@ def test_gate_linear_keeps_community_dispatch_flags_after_init():
 
 
 def test_gate_linear_set_out_dtype_keeps_community_flag_behavior():
-    with patch(
-        "vllm.model_executor.layers.fused_moe.router.gate_linear.current_platform",
-        _CudaLikePlatform(),
+    with (
+        patch(
+            "vllm.model_executor.layers.fused_moe.router.gate_linear.current_platform",
+            _CudaLikePlatform(),
+        ),
+        patch.object(GateLinear, "__init__", _fake_community_gate_init),
     ):
-        with patch.object(GateLinear, "__init__", _fake_community_gate_init):
-            gate = GateLinear(
-                input_size=3072,
-                output_size=256,
-                bias=False,
-                params_dtype=torch.bfloat16,
-            )
+        gate = GateLinear(
+            input_size=3072,
+            output_size=256,
+            bias=False,
+            params_dtype=torch.bfloat16,
+        )
 
     gate.set_out_dtype(torch.float32)
 
@@ -95,6 +101,7 @@ def test_gate_linear_fallback_calls_replicated_linear_directly():
     gate.weight = torch.nn.Parameter(torch.eye(2, dtype=torch.float32))
     gate.input_size = 2
     gate.output_size = 2
+    gate.return_bias = True
     gate.out_dtype = None
     gate.allow_dsv3_router_gemm = False
     gate.allow_fp32_router_gemm = False
@@ -107,15 +114,33 @@ def test_gate_linear_fallback_calls_replicated_linear_directly():
         calls.append((self, input_))
         return "fallback-output", "fallback-bias"
 
-    with patch.object(
-        GateLinear,
-        "forward",
-        side_effect=AssertionError("GateLinear.forward should not be re-entered"),
+    with (
+        patch.object(
+            GateLinear,
+            "forward",
+            side_effect=AssertionError("GateLinear.forward should not be re-entered"),
+        ),
+        patch.object(ReplicatedLinear, "forward", fake_replicated_forward),
     ):
-        with patch.object(ReplicatedLinear, "forward", fake_replicated_forward):
-            assert gate.forward(x) == ("fallback-output", "fallback-bias")
+        assert gate.forward(x) == ("fallback-output", "fallback-bias")
 
     assert calls == [(gate, x)]
+
+
+@pytest.mark.parametrize("out_dtype", [None, torch.bfloat16])
+def test_gate_linear_fallback_preserves_tensor_only_output(out_dtype):
+    gate = IluGateLinear.__new__(IluGateLinear)
+    torch.nn.Module.__init__(gate)
+    gate.weight = torch.nn.Parameter(torch.eye(2))
+    gate.return_bias = False
+    gate.out_dtype = out_dtype
+    x = torch.arange(6, dtype=torch.float32).reshape(3, 2)
+
+    with patch.object(ReplicatedLinear, "forward", lambda self, value: value):
+        output = gate.forward(x)
+
+    assert isinstance(output, torch.Tensor)
+    torch.testing.assert_close(output, x.to(out_dtype or x.dtype))
 
 
 def test_gate_linear_forward_casts_input_and_output_dtype_for_fallback():
@@ -124,6 +149,7 @@ def test_gate_linear_forward_casts_input_and_output_dtype_for_fallback():
     gate.weight = torch.nn.Parameter(torch.eye(2, dtype=torch.float32))
     gate.input_size = 2
     gate.output_size = 2
+    gate.return_bias = True
     gate.out_dtype = torch.bfloat16
     x = torch.tensor([[1.0, 2.0]], dtype=torch.bfloat16)
 
@@ -137,3 +163,127 @@ def test_gate_linear_forward_casts_input_and_output_dtype_for_fallback():
 
     assert output_bias is None
     assert output.dtype == torch.bfloat16
+
+
+def test_glm_bf16_gate_keeps_small_batch_fast_path():
+    gate = IluGateLinear.__new__(IluGateLinear)
+    torch.nn.Module.__init__(gate)
+    gate.weight = torch.nn.Parameter(torch.ones(256, 6144, dtype=torch.bfloat16))
+    gate.bias = None
+    gate.skip_bias_add = False
+    gate.return_bias = True
+    gate.out_dtype = None
+    gate.use_bf16_small_batch_gate = True
+    x = torch.ones(2, 6144, dtype=torch.bfloat16)
+
+    with patch.object(
+        ReplicatedLinear,
+        "forward",
+        side_effect=AssertionError("GLM gate should use the BF16 fast path"),
+    ):
+        output, output_bias = gate.forward(x)
+
+    assert output_bias is None
+    assert output.shape == (2, 256)
+    assert output.dtype == torch.bfloat16
+    torch.testing.assert_close(output, torch.full_like(output, 6144))
+
+
+def test_bf16_gate_shape_does_not_opt_other_models_into_glm_fast_path():
+    gate = IluGateLinear.__new__(IluGateLinear)
+    torch.nn.Module.__init__(gate)
+    gate.weight = torch.nn.Parameter(torch.ones(256, 6144, dtype=torch.bfloat16))
+    gate.bias = None
+    gate.skip_bias_add = False
+    gate.return_bias = True
+    gate.out_dtype = None
+    x = torch.ones(2, 6144, dtype=torch.bfloat16)
+    expected = torch.full((2, 256), 7, dtype=torch.bfloat16)
+
+    def fallback(self, input_):
+        assert self is gate and input_ is x
+        return expected, None
+
+    with patch.object(ReplicatedLinear, "forward", fallback):
+        output, output_bias = gate.forward(x)
+
+    assert output is expected
+    assert output_bias is None
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    "m,arch,n,dtype,expected",
+    [
+        (1, "ivcore30", 128, torch.bfloat16, "native"),
+        (8, "ivcore30", 128, torch.bfloat16, "native"),
+        (32, "ivcore30", 128, torch.bfloat16, "native"),
+        (33, "ivcore30", 128, torch.bfloat16, "fallback"),
+        (96, "ivcore30", 128, torch.bfloat16, "fallback"),
+        (127, "ivcore30", 128, torch.bfloat16, "fallback"),
+        (128, "ivcore30", 128, torch.bfloat16, "mixed"),
+        (2048, "ivcore30", 128, torch.bfloat16, "mixed"),
+        (4096, "ivcore30", 128, torch.bfloat16, "mixed"),
+        (4097, "ivcore30", 128, torch.bfloat16, "fallback"),
+        (0, "ivcore11", 128, torch.bfloat16, "native"),
+        (1, "ivcore11", 128, torch.bfloat16, "native"),
+        (6, "ivcore11", 128, torch.bfloat16, "native"),
+        (7, "ivcore11", 128, torch.bfloat16, "torch"),
+        (8, "ivcore11", 128, torch.bfloat16, "torch"),
+        (32, "ivcore11", 128, torch.bfloat16, "torch"),
+        (33, "ivcore11", 128, torch.bfloat16, "fallback"),
+        (128, "ivcore11", 128, torch.bfloat16, "fallback"),
+        (2048, "ivcore11", 128, torch.bfloat16, "fallback"),
+        (4096, "ivcore11", 128, torch.bfloat16, "fallback"),
+        (8, "ivcore20", 128, torch.bfloat16, "fallback"),
+        (2048, "ivcore20", 128, torch.bfloat16, "fallback"),
+        (8, None, 128, torch.bfloat16, "fallback"),
+        (8, "ivcore30", 64, torch.bfloat16, "fallback"),
+        (8, "ivcore30", 128, torch.float32, "fallback"),
+        (6, "ivcore11", 64, torch.bfloat16, "fallback"),
+        (8, "ivcore11", 128, torch.float32, "fallback"),
+    ],
+)
+def test_fp32_router_dispatch_preserves_weight_and_arch_contract(
+    monkeypatch, m, arch, n, dtype, expected
+):
+    import ixformer.inference.functions as ops
+
+    import vllm_iluvatar.model_executor.layers.fused_moe.router.ilu_gate_linear as mod
+
+    gate = IluGateLinear.__new__(IluGateLinear)
+    torch.nn.Module.__init__(gate)
+    gate.weight = torch.nn.Parameter(
+        torch.ones(n, 6144, device="cuda", dtype=torch.float32)
+    )
+    gate.bias = None
+    gate.return_bias = True
+    gate.out_dtype = torch.float32
+    x = torch.zeros(m, 6144, device="cuda", dtype=dtype)
+    calls = []
+    monkeypatch.setattr(mod, "cuda_arch", lambda: arch)
+
+    def router(input, weight, *, backend):
+        assert input is x and weight is gate.weight
+        assert backend in ("ixformer_native", "torch")
+        calls.append("native" if backend == "ixformer_native" else "torch")
+        return torch.zeros(m, n, device="cuda", dtype=torch.float32)
+
+    def mixed(input, weight):
+        assert input is x and weight is gate.weight
+        calls.append("mixed")
+        return torch.zeros(m, n, device="cuda", dtype=torch.float32)
+
+    def fallback(self, input):
+        assert input.dtype == torch.float32
+        calls.append("fallback")
+        return torch.zeros(m, n, device="cuda", dtype=torch.float32), None
+
+    monkeypatch.setattr(ops, "router_gemm_bf16_fp32_fp32", router)
+    monkeypatch.setattr(ops, "mixed_type_linear", mixed)
+    monkeypatch.setattr(ReplicatedLinear, "forward", fallback)
+    ptr = gate.weight.data_ptr()
+    output, bias = gate.forward(x)
+    assert calls == [expected] and bias is None
+    assert output.shape == (m, n) and output.dtype == torch.float32
+    assert gate.weight.data_ptr() == ptr and gate.weight.dtype == torch.float32

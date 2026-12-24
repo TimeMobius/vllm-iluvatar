@@ -1,21 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# SPDX-FileCopyrightText: Songlin Yang, Yu Zhang
-#
-# This file contains code copied from the flash-linear-attention project.
-# The original source code was licensed under the MIT license and included
-# the following copyright notice:
-# Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
-# Upstream reference: vLLM v0.27.1 (6e448d0),
-# vllm/third_party/flash_linear_attention/ops/l2norm.py.
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 import os
 
 import torch
 from vllm.triton_utils import tl, triton
 
-BT_LIST = [8, 16, 32, 64, 128]
-
+# Upstream flash-linear-attention / vLLM knob (not an Iluvatar VLLM_ILU_* env).
 USE_DEFAULT_FLA_NORM = int(os.getenv("USE_DEFAULT_FLA_NORM", "0"))
 
 
@@ -96,7 +85,6 @@ def l2norm_fwd_inplace(
     assert x.stride(-1) == 1 and x1.stride(-1) == 1
     assert x.stride() == x1.stride()
     token_stride = x.stride(0)
-    # rstd = torch.empty((T,), dtype=torch.float32, device=x.device)
     # Less than 64KB per feature: enqueue fused kernel
     MAX_FUSED_SIZE = 65536 // x.element_size()
     BD = min(MAX_FUSED_SIZE, triton.next_power_of_2(D))
@@ -105,7 +93,6 @@ def l2norm_fwd_inplace(
 
     if not USE_DEFAULT_FLA_NORM and H % 4 == 0:
         MBLOCK = 4
-        # M, N = x.shape
         l2norm_fwd_kernel2[(B, H // 4)](
             x,
             x1,

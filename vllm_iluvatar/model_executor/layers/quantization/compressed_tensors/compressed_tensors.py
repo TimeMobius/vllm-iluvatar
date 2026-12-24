@@ -1,16 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Upstream reference: vLLM v0.27.1 (6e448d0),
-# vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py.
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 """Iluvatar compressed-tensors linear method-selection wrapper.
 
-Corresponds to:
-    vllm/model_executor/layers/quantization/compressed_tensors/
-    compressed_tensors.py
+Corresponds to: vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py
 
 Target   : Replace CompressedTensorsConfig with IluQuantConfig
-Baseline : main_6e448d0
+Baseline : v0.31.0 (db9527a468)
 Why      : Official CompressedTensors standards cannot cover
            distribution specific quantization implementations.
 How      : IluQuantConfig extends the CompressedTensorsConfig and

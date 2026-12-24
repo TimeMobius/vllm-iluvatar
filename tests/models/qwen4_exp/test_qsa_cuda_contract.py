@@ -10,6 +10,20 @@ import ixformer._C as ixf_c_ops
 from vllm_iluvatar.models.qwen4_exp import attention, indexer, qsa_cache
 
 
+def test_v2_qsa_backends_negotiate_enum_cache_layouts() -> None:
+    from vllm.v1.attention.backends.utils import get_supported_kv_cache_layouts
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    layouts = get_supported_kv_cache_layouts(
+        [
+            attention.Qwen4ExpQSAIxformerBackend,
+            qsa_cache.QSAStateBackend,
+        ]
+    )
+    assert layouts == [KVCacheLayout.LBHNC]
+    assert [layout.name for layout in layouts] == ["LBHNC"]
+
+
 def test_qsa_runtime_has_no_triton_or_torch_backend() -> None:
     source = "\n".join(
         inspect.getsource(module) for module in (attention, indexer, qsa_cache)
@@ -22,6 +36,16 @@ def test_qsa_runtime_has_no_triton_or_torch_backend() -> None:
 def test_qsa_runtime_forces_ixformer_native_dispatch() -> None:
     source = inspect.getsource(attention) + inspect.getsource(indexer)
     assert 'backend="ixformer_native"' in source
+
+
+def test_qsa_decode_block_table_width_matches_runner() -> None:
+    """40960 tokens at block size 416 is 99 columns before token alignment."""
+    from vllm.v1.worker.block_table import get_block_table_width
+
+    assert get_block_table_width(99, 416, token_alignment=128) == 100
+    source = inspect.getsource(qsa_cache.QSAMetadataBuilder.__init__)
+    assert "get_block_table_width" in source
+    assert "block_table_token_alignment" in source
 
 
 def test_qsa_required_ixformer_cuda_ops_are_available() -> None:

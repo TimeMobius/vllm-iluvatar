@@ -1,19 +1,18 @@
 site_name: vLLM-Iluvatar
 site_url: !ENV [READTHEDOCS_CANONICAL_URL, "http://localhost:8000/"]
 repo_url: https://github.com/Deep-Spark/vllm-iluvatar
-edit_uri: edit/release/0.27.1/docs/
+edit_uri: edit/main/docs/
 
 exclude_docs: |
   *.inc.md
   *.template.md
-  # Provenance ledger for maintainers and compliance review: it lists the
-  # upstream vLLM file each copied/adapted plugin file came from. Keep it in the
-  # repository but out of the site, so it does not show up in navigation or
-  # search; the license texts themselves stay in LICENSE / THIRD_PARTY_NOTICES.md.
-  licensing/
-  developer_guide/design/
-  developer_guide/guides/
-  developer_guide/rfcs/
+  # 构建资源不是文档。hooks/ 与 overrides/ 放在 docs/mkdocs/ 下（与上游一致），
+  # 但 MkDocs 会把 docs/ 里的非 md 文件当静态资源原样复制进 site/，
+  # 不排除就是源码泄露（上游 docs.vllm.ai 现在就在泄露，别学）。
+  mkdocs/hooks/*
+  mkdocs/overrides/*
+  # RFC 归档只留在仓库里供决策追溯，不发布到站点。
+  rfcs/
 
 validation:
   links:
@@ -23,7 +22,7 @@ validation:
 
 theme:
   name: material
-  custom_dir: overrides
+  custom_dir: docs/mkdocs/overrides
   language: zh
   icon:
     repo: fontawesome/brands/github
@@ -59,15 +58,17 @@ theme:
     - navigation.sections
     - navigation.indexes
     - navigation.top
+    - navigation.path
     - search.highlight
     - search.share
     - toc.follow
 
 hooks:
-  - hooks/remove_announcement.py
-  - hooks/url_schemes.py
-  - hooks/doc_sources.py
-  - hooks/release_navigation.py
+  - docs/mkdocs/hooks/remove_announcement.py
+  - docs/mkdocs/hooks/url_schemes.py
+  - docs/mkdocs/hooks/doc_sources.py
+  - docs/mkdocs/hooks/release_navigation.py
+  - docs/mkdocs/hooks/doc_titles.py
 
 plugins:
   - search:

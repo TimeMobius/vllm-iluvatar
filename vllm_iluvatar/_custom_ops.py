@@ -1,8 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Upstream reference: vLLM v0.27.1 (6e448d0),
-# vllm/_custom_ops.py.
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 """
 _custom_ops — Iluvatar custom operator implementations (slim, ILU-only).
 
@@ -17,11 +13,13 @@ The patch_custom_ops.py patch layer splats these into vllm._custom_ops.
 from __future__ import annotations
 
 import math
+import sys
 
 import ixformer.inference.functions as ixf_ops  # type: ignore[import]
 import torch
 import torch.nn.functional as F
 from ixformer.core import config
+from ixformer.cuda import cuda_arch
 
 _USE_TORCH_OPS = config.IXFORMER_USE_TORCH_OPS
 
@@ -38,6 +36,7 @@ _ILU_OVERRIDES: list[str] = [
     "apply_repetition_penalties",
     "awq_gemm",
     "concat_and_cache_mla",
+    "concat_mla_q",
     "cp_gather_cache",
     "cutlass_scaled_mm",
     "cutlass_scaled_mm_supports_block_fp8",
@@ -49,6 +48,7 @@ _ILU_OVERRIDES: list[str] = [
     "topk_hash_softplus_sqrt",
     "topk_sigmoid",
     "topk_softmax",
+    "vocab_parallel_embedding",
 ]
 
 _ILU_ADDED: list[str] = [
@@ -67,8 +67,6 @@ _ILU_ADDED: list[str] = [
     "quant_kv",
     "ref_mqa_logits",
     "ref_paged_mqa_logits",
-    "rejection_greedy_sample_torch",
-    "rejection_random_sample_torch",
     "rms_norm_qk",
     "router_gemm_bf16_fp32",
     "silu_and_mul",
@@ -150,13 +148,27 @@ def mul_and_silu(out: torch.Tensor, x: torch.Tensor) -> None:
 def rms_norm(
     out: torch.Tensor, input: torch.Tensor, weight: torch.Tensor, epsilon: float
 ) -> None:
+    if weight.ndim == 2:
+        # DFlash normalizes [layers, tokens, kv_heads, head_dim] with a
+        # distinct weight vector for each layer. The native API takes one
+        # weight vector, so preserve the grouped semantics per outer slice.
+        if (
+            input.ndim < 3
+            or input.shape[0] != weight.shape[0]
+            or input.shape[-1] != weight.shape[-1]
+            or out.shape != input.shape
+        ):
+            raise ValueError("Grouped RMSNorm requires matching outer groups and width")
+        for group in range(weight.shape[0]):
+            ixf_ops.rms_norm(input[group], weight[group], epsilon, out[group])
+        return
     ixf_ops.rms_norm(input, weight, epsilon, out)
 
 
 def fused_add_rms_norm(
     input: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, epsilon: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return ixf_ops.residual_rms_norm(input, weight, epsilon, 1.0, residual)
+    return ixf_ops.fused_add_rms_norm(input, weight, epsilon, 1.0, residual)
 
 
 def rms_norm_qk(
@@ -203,11 +215,6 @@ def apply_repetition_penalties(
         output_mask: A boolean tensor indicating which tokens appear in the output.
         repetition_penalties: The repetition penalties of shape (num_seqs, ).
     """
-    # if logits.is_cuda and logits.is_contiguous():
-    #     apply_repetition_penalties_cuda(
-    #         logits, prompt_mask, output_mask, repetition_penalties
-    #     )
-    # else:
     apply_repetition_penalties_torch(
         logits, prompt_mask, output_mask, repetition_penalties
     )
@@ -442,6 +449,22 @@ def topk_sigmoid(
     _mask_topk_padding(topk_weights, topk_ids, is_padding)
 
 
+def _take_v41_image_token_flag(ctx) -> bool:
+    """Resolve the image-token predicate on the first MoE call of this step.
+
+    ``_mark_batch_image_tokens`` only enqueues a device scalar. Reading it
+    here happens after that forward has already queued attention launches.
+    Later MoE layers reuse the cached bool and do not sync again.
+    """
+    pred = getattr(ctx, "ilu_v41_image_token_pred", None)
+    if pred is None:
+        return bool(getattr(ctx, "ilu_v41_has_image_tokens", False))
+    has_image_tokens = bool(pred.item())
+    ctx.ilu_v41_image_token_pred = None
+    ctx.ilu_v41_has_image_tokens = has_image_tokens
+    return has_image_tokens
+
+
 def topk_hash_softplus_sqrt(
     topk_weights: torch.Tensor,
     topk_indices: torch.Tensor,
@@ -453,6 +476,8 @@ def topk_hash_softplus_sqrt(
     input_tokens: torch.Tensor | None = None,
     hash_indices_table: torch.Tensor | None = None,
     is_padding: torch.Tensor | None = None,
+    bias_vl: torch.Tensor | None = None,
+    image_sentinel_lo: int = 0,
 ) -> None:
     """PyTorch equivalent of ``torch.ops._moe_C.topk_softplus_sqrt``.
 
@@ -472,6 +497,15 @@ def topk_hash_softplus_sqrt(
          multiply by ``routed_scaling_factor`` (matches the kernel which
          applies the scale internally).
       4. ``token_expert_indices[t, j] = j`` (positional helper).
+
+    Vision-language bias (``bias_vl`` / ``image_sentinel_lo``): when enabled,
+    image sentinel tokens (five consecutive in-vocab ids starting at
+    ``image_sentinel_lo``) select experts with ``bias_vl`` instead of
+    ``e_score_correction_bias`` / the hash table. ixformer's kernel only
+    accepts a 1D ``e_score_correction_bias`` broadcast across tokens, so this
+    path falls back to a pure-torch sqrt-softplus topk that applies a
+    per-token bias. ``image_sentinel_lo == 0`` (or ``bias_vl is None``)
+    disables the feature and keeps the ixformer fast path.
     """
     # ixformer expects int32 index tensors. topk_indices/token_expert_indices
     # are output buffers, so use temporaries only when needed and copy back into
@@ -489,17 +523,58 @@ def topk_hash_softplus_sqrt(
     if hash_indices_table is not None and hash_indices_table.dtype != torch.int32:
         hash_indices_table = hash_indices_table.to(dtype=torch.int32)
 
-    ixf_ops.topk_hash_softplus_sqrt(
-        topk_weights=topk_weights,
-        topk_indices=topk_indices,
-        token_expert_indices=token_expert_indices,
-        gating_output=gating_output,
-        renormalize=renormalize,
-        routed_scaling_factor=routed_scaling_factor,
-        e_score_correction_bias=e_score_correction_bias,
-        input_tokens=input_tokens,
-        hash_indices_table=hash_indices_table,
-    )
+    has_image_tokens = False
+    if bias_vl is not None and image_sentinel_lo > 0:
+        try:
+            from vllm.forward_context import get_forward_context
+
+            ctx = get_forward_context()
+        except AssertionError:
+            ctx = None
+        has_image_tokens = False if ctx is None else _take_v41_image_token_flag(ctx)
+    if has_image_tokens:
+        # Vision-language bias: ixformer's kernel only takes a 1D
+        # e_score_correction_bias broadcast across tokens, so fall back to
+        # a pure-torch sqrt-softplus topk with a per-token bias. Image
+        # sentinel tokens (5 consecutive ids at image_sentinel_lo) use
+        # bias_vl; other tokens use e_score_correction_bias (or zeros).
+        assert input_tokens is not None, "bias_vl routing requires input_tokens"
+        top_k = topk_weights.shape[1]
+        scores = torch.sqrt(F.softplus(gating_output))
+        image_mask = (
+            (input_tokens >= image_sentinel_lo) & (input_tokens < image_sentinel_lo + 5)
+        ).unsqueeze(-1)
+        text_bias = (
+            e_score_correction_bias
+            if e_score_correction_bias is not None
+            else torch.zeros_like(bias_vl)
+        )
+        row_bias = torch.where(image_mask, bias_vl, text_bias)
+        scores_for_choice = scores + row_bias
+        chosen = torch.topk(scores_for_choice, k=top_k, dim=-1)[1]
+        topk_weights.copy_(scores.gather(1, chosen))
+        topk_indices.copy_(chosen.to(topk_indices.dtype))
+        token_expert_indices.copy_(
+            torch.arange(top_k, device=token_expert_indices.device).expand_as(
+                token_expert_indices
+            )
+        )
+        if renormalize:
+            topk_weights.div_(topk_weights.sum(dim=-1, keepdim=True))
+        if routed_scaling_factor != 1.0:
+            topk_weights.mul_(routed_scaling_factor)
+    else:
+        ixf_ops.topk_hash_softplus_sqrt(
+            topk_weights=topk_weights,
+            topk_indices=topk_indices,
+            token_expert_indices=token_expert_indices,
+            gating_output=gating_output,
+            renormalize=renormalize,
+            routed_scaling_factor=routed_scaling_factor,
+            e_score_correction_bias=e_score_correction_bias,
+            input_tokens=input_tokens,
+            hash_indices_table=hash_indices_table,
+        )
     _mask_topk_padding(topk_weights, topk_indices, is_padding)
     if topk_indices is not orig_topk_indices:
         orig_topk_indices.copy_(topk_indices)
@@ -514,8 +589,26 @@ def _mask_topk_padding(
 ) -> None:
     if is_padding is None:
         return
+    # Hybrid EP naive all_gatherv gathers tokens (e.g. [1024, 6]) while local
+    # is_padding stays [128, 1]. Skip rather than crash; decode-only NVSM keeps
+    # local rows so the mask still zeros real graph padding.
+    if is_padding.shape[0] != topk_weights.shape[0]:
+        return
+    context_module = sys.modules.get("vllm.forward_context")
+    if (
+        context_module is not None
+        and getattr(context_module, "is_forward_context_available", lambda: False)()
+    ):
+        context = context_module.get_forward_context()
+        dp_metadata = getattr(context, "dp_metadata", None)
+        if (
+            dp_metadata is not None
+            and getattr(dp_metadata, "all_ranks_decode_only", False) is not True
+            and not getattr(context, "_ilu_is_padding_gathered", False)
+        ):
+            return
     padding = is_padding.to(device=topk_weights.device, dtype=torch.bool)
-    padding = padding[: topk_weights.shape[0]].view(-1, 1)
+    padding = padding.view(-1, 1)
     topk_weights.masked_fill_(padding, 0.0)
     topk_ids.masked_fill_(padding.to(device=topk_ids.device), -1)
 
@@ -530,15 +623,14 @@ def reshape_and_cache_flash(
     k_scale: torch.Tensor,
     v_scale: torch.Tensor,
 ) -> None:
+    # The unquantized ixformer facade follows tensor dtype and now accepts
+    # five tensor arguments. Quantized cache writes use separate operators.
+    if kv_cache_dtype not in ("auto", "float16", "bfloat16"):
+        raise ValueError(f"Unquantized cache writer cannot use {kv_cache_dtype!r}")
+    if key.dtype != key_cache.dtype or value.dtype != value_cache.dtype:
+        raise ValueError("Unquantized cache input and backing dtypes must match")
     ixf_ops.reshape_and_cache_flash(
-        key,
-        value,
-        key_cache,
-        value_cache,
-        slot_mapping,
-        kv_cache_dtype,
-        1.0,
-        1.0,
+        key, value, key_cache, value_cache, slot_mapping, backend="ixformer_perf"
     )
 
 
@@ -550,9 +642,28 @@ def concat_and_cache_mla(
     kv_cache_dtype: str,
     scale: torch.Tensor,
 ) -> None:
-    ixf_ops.vllm_concat_and_cache_mla(
+    # The community op takes ``k_pe`` as [num_tokens, pe_dim] (its own
+    # ``MLACommonImpl.do_kv_cache_update`` squeezes the head dim off before
+    # calling), while ixformer requires the head dim to still be there. The
+    # plugin's own MLA models pass 3-D directly, so accept both.
+    if k_pe.dim() == 2:
+        k_pe = k_pe.unsqueeze(1)
+    ixf_ops.concat_and_cache_mla(
         kv_c, k_pe, kv_cache, slot_mapping, kv_cache_dtype, scale
     )
+
+
+def concat_mla_q(
+    ql_nope: torch.Tensor,
+    q_pe: torch.Tensor,
+    q_out: torch.Tensor,
+) -> None:
+    # Community routes this through ``torch.ops._C_cache_ops.concat_mla_q``,
+    # which Iluvatar does not build. The op is a plain copy into a preallocated
+    # [num_tokens, num_heads, nope_dim + rope_dim] buffer, so torch does it.
+    nope_dim = ql_nope.shape[-1]
+    q_out[..., :nope_dim].copy_(ql_nope)
+    q_out[..., nope_dim:].copy_(q_pe)
 
 
 def quant_kv(kv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -575,7 +686,7 @@ def concat_and_cache_mla_int8(
     kv_cache_dtype: str,
     scale: torch.Tensor,
 ) -> None:
-    ixf_ops.vllm_concat_and_cache_mla_int8(
+    ixf_ops.concat_and_cache_mla_int8(
         kv_c_int8,
         kv_c_scale,
         k_pe_int8,
@@ -598,7 +709,7 @@ def gather_cache_int8(
     batch_size: int,
     seq_starts: torch.Tensor | None = None,
 ) -> None:
-    ixf_ops.vllm_gather_cache_int8(
+    ixf_ops.gather_cache_int8(
         src_cache,
         src_cache_scale,
         kv_lora_rank,
@@ -618,7 +729,7 @@ def cp_gather_cache(
     batch_size: int,
     seq_starts: torch.Tensor | None = None,
 ) -> None:
-    ixf_ops.vllm_cp_gather_cache(
+    ixf_ops.cp_gather_cache(
         src_cache, dst, block_table, cu_seq_lens, batch_size, seq_starts
     )
 
@@ -648,7 +759,7 @@ def dsa_convert_req_index_to_global_index(
             block_idx = block_table[req, tok // block_size]
             output[token_id, indice_id] = block_idx * block_size + tok % block_size
     """
-    return ixf_ops.dsa_convert_req_index_to_global_index(
+    return ixf_ops.triton_convert_req_index_to_global_index(
         req_id, block_table, token_indices, block_size, output
     )
 
@@ -868,7 +979,14 @@ def sparse_prefill_fwd(
     sm_scale: float,
     d_v: int = 512,
     topk_length: torch.Tensor | None = None,
+    *,
+    backend: str | None = None,
 ):
+    """Sparse prefill; backend is forwarded unchanged to ixformer.
+
+    None lets ixformer resolve its backend. Callers can select a backend
+    explicitly; this wrapper does not choose one based on the architecture.
+    """
     # Valid indices from dsa_update_topk_indices are a prefix; cap softmax
     # gather so padded -1 / OOB entries cannot pull cache slot 0. Callers that
     # already ran triton_convert_req_index_to_global_index can pass its
@@ -877,5 +995,60 @@ def sparse_prefill_fwd(
         idx = indices.reshape(indices.shape[0], -1)
         topk_length = (idx >= 0).sum(dim=-1).to(torch.int32)
     return ixf_ops.sparse_flash_attn(
-        q, kv, indices, sm_scale, d_v, topk_length=topk_length
+        q,
+        kv,
+        indices,
+        sm_scale,
+        d_v,
+        topk_length=topk_length,
+        backend=backend,
     )
+
+
+# The caller retains the TP all-reduce after this local shard lookup.
+def vocab_parallel_embedding(
+    input_ids: torch.Tensor,
+    weight: torch.Tensor,
+    org_vocab_start_index: int,
+    org_vocab_end_index: int,
+    num_org_vocab_padding: int,
+    added_vocab_start_index: int,
+    added_vocab_end_index: int,
+) -> torch.Tensor:
+    if (
+        cuda_arch == "ivcore30"
+        and input_ids.is_cuda
+        and input_ids.ndim == 1
+        and input_ids.is_contiguous()
+        and input_ids.dtype in (torch.int32, torch.int64)
+        and weight.is_contiguous()
+    ):
+        return ixf_ops.vocab_parallel_embedding(
+            input_ids,
+            weight,
+            org_vocab_start_index,
+            org_vocab_end_index,
+            num_org_vocab_padding,
+            added_vocab_start_index,
+            added_vocab_end_index,
+        )
+
+    input_ = input_ids.long()
+    org_vocab_mask = (input_ >= org_vocab_start_index) & (input_ < org_vocab_end_index)
+    added_vocab_mask = (input_ >= added_vocab_start_index) & (
+        input_ < added_vocab_end_index
+    )
+    added_offset = (
+        added_vocab_start_index
+        - (org_vocab_end_index - org_vocab_start_index)
+        - num_org_vocab_padding
+    )
+    valid_offset = (org_vocab_start_index * org_vocab_mask) + (
+        added_offset * added_vocab_mask
+    )
+    vocab_mask = org_vocab_mask | added_vocab_mask
+    # Out-of-shard tokens map to row 0 here and are zeroed below.
+    local_ids = vocab_mask * (input_ - valid_offset)
+    out = F.embedding(local_ids, weight)
+    out = out * vocab_mask.unsqueeze(-1).to(out.dtype)
+    return out

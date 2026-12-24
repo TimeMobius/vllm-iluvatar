@@ -1,200 +1,380 @@
 # SPDX-License-Identifier: Apache-2.0
-# Upstream reference: vLLM v0.27.1 (6e448d0),
-# vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py.
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Metadata dataclasses and helpers for the NIXL connector."""
+"""Iluvatar extensions for the official NIXL push connector metadata."""
 
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
-import msgspec
-import numpy as np
-from vllm.config import VllmConfig
-from vllm.distributed.kv_transfer.kv_connector.v1.base import (
-    KVConnectorHandshakeMetadata,
-    KVConnectorMetadata,
+from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorWorkerMetadata
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+    NIXL_CONNECTOR_VERSION,
+    NixlAgentMetadata,
+    NixlConnectorMetadata,
+    NixlHandshakePayload,
+    ReqId,
+    _get_speculative_compatibility_factors,
 )
-from vllm.logger import init_logger
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+    HeartbeatInfo as NixlHeartbeatInfo,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+    ReqMeta as NixlReqMeta,
+)
 
-logger = init_logger(__name__)
+from ..ilu_nixl_common.types import (
+    HmaTransferRoute as HmaTransferRoute,
+)
+from ..ilu_nixl_common.types import (
+    RegionPairing as RegionPairing,
+)
+from ..ilu_nixl_common.types import (
+    SemanticTransferRegion,
+)
 
-ReqId = str
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
 
-PUT_NODE_META_MSG = b"put_node_meta_msg"
-GET_NODE_META_MSG = b"get_node_meta_msg"
-GET_META_MSG = b"get_meta_msg"
-DISCONNECT_MSG = msgspec.msgpack.encode(("disconnect", "test-id"))[
-    : msgspec.msgpack.encode(("disconnect", "test-id")).index(b"d") + len("disconnect")
-]
+# Preserve exact public type identity for msgspec serialization & external callers.
+IluNixlPushTransferRegion = SemanticTransferRegion
 
-#
-# NIXL Connector Version
-#
-# Increment this version whenever there is an incompatible change to:
-#   - NixlAgentMetadata schema
-#   - kv_transfer_params schema or semantics
-#   - NIXL transfer protocol or wire format
-#   - KV cache memory layout or block organization
-#   - Any other change that breaks P/D interoperability
-#
-# Version History:
-#   1: Initial version with compatibility checking
-#   2: Add remote_request_id to kv_transfer_params
-#   3: Add physical_blocks_per_logical_kv_block to NixlAgentMetadata
-#   4: Add KV block lease renewal through heartbeats
-#
-NIXL_CONNECTOR_VERSION: int = 4
+# Single authoritative D-side registration / receive timeout configuration.
+DEFAULT_PUSH_REGISTRATION_TIMEOUT_S = 480.0
+PUSH_REGISTRATION_TIMEOUT_KEY = "push_registration_timeout"
+
+# Router / Worker teardown control-plane protocol constants (vllm-router v1).
+WORKER_CTRL_REGISTER_MSG = "worker_ctrl_register"
+WORKER_CTRL_REGISTERED_REPLY = b"worker_registered"
+TEARDOWN_COMPLETE_MSG = "teardown_complete"
+TEARDOWN_RESULT_OK = b"teardown_complete"
+TEARDOWN_RESULT_FAILED = b"teardown_failed"
+# Wildcard sentinel used by ProxyRegistrationMixin on keepalive drop to
+# symmetrically tear down all cached remote peer connections on local workers
+# before re-registering with vllm-router.
+DISCONNECT_ALL_ENGINE_ID = "*"
+
+
+def resolve_push_registration_timeout(kv_transfer_config: Any) -> float:
+    """Resolve ``push_registration_timeout`` without legacy alias fallbacks.
+
+    Only ``push_registration_timeout`` is honoured; legacy ``recv_timeout`` and
+    ``decoder_kv_blocks_ttl`` are intentionally ignored so deployment scripts
+    have a single unambiguous knob (default: ``480.0`` seconds).
+    """
+    raw = None
+    get_extra = getattr(kv_transfer_config, "get_from_extra_config", None)
+    if callable(get_extra):
+        raw = get_extra(PUSH_REGISTRATION_TIMEOUT_KEY, None)
+    else:
+        extra_cfg = getattr(kv_transfer_config, "kv_connector_extra_config", None)
+        if isinstance(extra_cfg, dict):
+            raw = extra_cfg.get(PUSH_REGISTRATION_TIMEOUT_KEY)
+    if raw is not None:
+        timeout = float(raw)
+        if timeout <= 0:
+            raise ValueError(
+                f"{PUSH_REGISTRATION_TIMEOUT_KEY} must be > 0, got {timeout}"
+            )
+        return timeout
+    return DEFAULT_PUSH_REGISTRATION_TIMEOUT_S
 
 
 @dataclass
-class NixlAgentMetadata:
-    engine_id: str
-    agent_metadata: bytes
-    kv_caches_base_addr: list[int]
-    device_id: int
-    num_blocks: int
-    kv_cache_layout: str
-    block_size: int
-    ssm_sizes: tuple[int, int]
-    attn_backend_name: str
-    physical_blocks_per_logical_kv_block: int
-    physical_block_size: int
-    logical_num_blocks: int
-    layer_ptr_mapping: dict[str, list[int]]
-    layer_block_len_mapping: dict[str, list[int]]
-    layer_desc_mapping: dict[str, list[list[tuple[int, int]]]]
-    global_rank: int
-    pp_rank: int  # for check use
-    tp_rank: int
+class PushObservabilityStats:
+    """Lightweight observability counters for push overlap and control plane."""
+
+    wait_push_reg_count: int = 0
+    wait_push_reg_total_ms: float = 0.0
+    wait_push_reg_max_ms: float = 0.0
+    tail_chunk_exposed_count: int = 0
+    tail_chunk_exposed_total_ms: float = 0.0
+    tail_chunk_exposed_max_ms: float = 0.0
+    compiled_xfer_submissions: int = 0
+    fast_err_notifs_sent: int = 0
+    duplicate_notifs_ignored: int = 0
+    skipped_redundant_push_regs: int = 0
+    completed_early_buffered: int = 0
+    lease_renewal_capped: int = 0
+    registration_acks: int = 0
+    registration_retries: int = 0
+    registration_relays: int = 0
+    registration_cancels: int = 0
+
+    def record_wait_push_reg(self, wait_ms: float) -> None:
+        if wait_ms < 0.0:
+            wait_ms = 0.0
+        self.wait_push_reg_count += 1
+        self.wait_push_reg_total_ms += wait_ms
+        if wait_ms > self.wait_push_reg_max_ms:
+            self.wait_push_reg_max_ms = wait_ms
+
+    def record_tail_chunk_exposed(self, exposed_ms: float) -> None:
+        if exposed_ms < 0.0:
+            exposed_ms = 0.0
+        self.tail_chunk_exposed_count += 1
+        self.tail_chunk_exposed_total_ms += exposed_ms
+        if exposed_ms > self.tail_chunk_exposed_max_ms:
+            self.tail_chunk_exposed_max_ms = exposed_ms
+
+    def snapshot(self) -> dict[str, int | float]:
+        return {
+            "registration_acks": self.registration_acks,
+            "registration_retries": self.registration_retries,
+            "registration_relays": self.registration_relays,
+            "registration_cancels": self.registration_cancels,
+            "wait_push_reg_count": self.wait_push_reg_count,
+            "wait_push_reg_avg_ms": (
+                self.wait_push_reg_total_ms / self.wait_push_reg_count
+                if self.wait_push_reg_count
+                else 0.0
+            ),
+            "wait_push_reg_max_ms": self.wait_push_reg_max_ms,
+            "tail_chunk_exposed_count": self.tail_chunk_exposed_count,
+            "tail_chunk_exposed_avg_ms": (
+                self.tail_chunk_exposed_total_ms / self.tail_chunk_exposed_count
+                if self.tail_chunk_exposed_count
+                else 0.0
+            ),
+            "tail_chunk_exposed_max_ms": self.tail_chunk_exposed_max_ms,
+            "compiled_xfer_submissions": self.compiled_xfer_submissions,
+            "fast_err_notifs_sent": self.fast_err_notifs_sent,
+            "duplicate_notifs_ignored": self.duplicate_notifs_ignored,
+            "skipped_redundant_push_regs": self.skipped_redundant_push_regs,
+            "completed_early_buffered": self.completed_early_buffered,
+            "lease_renewal_capped": self.lease_renewal_capped,
+        }
 
 
 @dataclass
-class NixlHandshakePayload(KVConnectorHandshakeMetadata):
-    """
-    Wrapper for NIXL handshake sent over the wire.
+class RegistrationSafety(KVConnectorWorkerMetadata):
+    # request, allocation epoch, decoder worker, confirmed drained
+    events: set[tuple[str, str, int, bool]] = field(default_factory=set)
 
-    Enables two-phase decoding for graceful compatibility checking:
-    1. Decode NixlHandshakePayload to get compatibility_hash
-    2. Compute local hash and compare
-    3. Only if hashes match, decode agent_metadata_bytes
-
-    This prevents decoder errors when NixlAgentMetadata schema is
-    incompatible, allowing graceful failure with clear error message.
-    """
-
-    compatibility_hash: str
-    agent_metadata_bytes: bytes  # NixlAgentMetadata encoded
+    def aggregate(self, other):
+        assert isinstance(other, RegistrationSafety)
+        return RegistrationSafety(self.events | other.events)
 
 
-def compute_nixl_compatibility_hash(
-    vllm_config: VllmConfig, attn_backend_name: str, cross_layers_blocks: bool
+@dataclass
+class HeartbeatInfo(NixlHeartbeatInfo):
+    # Remote P PP topology (from kv_transfer_params on decode requests).
+    pp_size: int = 1
+    pp_split: str = ""
+
+
+@dataclass
+class ReqMeta(NixlReqMeta):
+    # Remote P PP topology (from kv_transfer_params pp_size / pp_split).
+    remote_pp_size: int = 1
+    remote_pp_split: str = ""
+    # Per D-side transfer-group start offset in P's full prompt block list
+    # (-1 for clipped groups such as SWA, CircularBuffer, or Mamba).
+    remote_block_starts: list[int] | None = None
+    # Per P-side transfer-group chunk offset (-1 for tail-only state/ring groups).
+    chunk_block_offsets: list[int] | None = None
+    # Prompt length used by E25 ConsumerPrefixState validation (-1 = unspecified).
+    prompt_token_len: int = -1
+
+    @property
+    def engine_id(self) -> str | None:
+        """Expose remote producer engine_id for E25 ConsumerPrefixState."""
+        remote = getattr(self, "remote", None)
+        return getattr(remote, "engine_id", None) if remote is not None else None
+
+
+@dataclass
+class IluNixlPushHandshakePayload(NixlHandshakePayload):
+    agent_metadata_bytes: bytes | tuple[int, bytes]
+    # Required on every PP rank, even when no local layer owns MTP state.
+    mtp_depth: int
+    main_kv_format: str = "none"
+    indexer_kv_layout: str = "legacy"
+
+
+@dataclass
+class IluNixlPushAgentMetadata(NixlAgentMetadata):
+    pp_split: str = ""
+    pp_rank: int = 0
+    tp_rank: int = 0
+    layer_region_ids: dict[str, list[int]] | None = None
+    region_ids_by_group: list[list[int]] | None = None
+    transfer_regions: list[IluNixlPushTransferRegion] | None = None
+    # Distance between consecutive blocks in one packed slab; 0 if unpacked.
+    packed_block_stride: int = 0
+    wire_cache_dtype: str = ""
+    kv_buffer_memory_type: str = "VRAM"
+    virtual_packed: bool = False
+    kv_layer_end: int | None = None
+    swa_bounded_replay: bool | None = None
+    skip_layers: list[str] | None = None
+    kv_source_layers: list[int] | None = None
+    index_source_layers: list[int] | None = None
+    compress_ratios: list[int] | None = None
+    main_kv_format: str = "none"
+    indexer_kv_layout: str = "legacy"
+    supports_sequenced_registration_ack: bool = False
+    registration_writer: bool = True
+    supports_remote_block_starts: bool = True
+    group_is_ssm: list[bool] | None = None
+
+
+def compute_ilu_push_compatibility_hash(
+    vllm_config: "VllmConfig",
+    transfer_mode: str = "push",
 ) -> str:
-    """
-    Compute compatibility hash for NIXL KV transfer.
-
-    Hash only the factors that affect whether two NIXL instances can
-    successfully transfer KV cache data.
-
-    Factors included:
-    - vLLM version and NIXL connector version
-    - Model architecture (name, dtype, KV heads, layers)
-    - KV cache format (dtype, sliding window)
-    - Attention backend
-
-    Note: Factors like tensor_parallel_size, block_size, and kv_cache_layout
-    are validated at runtime in _validate_remote_agent_handshake and are not
-    included in this hash to support heterogeneous deployments.
-
-    Note - the set of factors are likely to evolve significantly over
-    time to be more or less permissive.
-
-    Returns:
-        SHA-256 hex digest
-    """
+    """Compute PP/speculator-agnostic compatibility hash including V4.1 KV codecs."""
     from vllm import __version__ as vllm_version
     from vllm.config.utils import hash_factors
+
+    from vllm_iluvatar.models.deepseek_v41.compressed_kv import format_factors
 
     model_config = vllm_config.model_config
     cache_config = vllm_config.cache_config
     is_hma_enabled = not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
 
-    factors = {
-        # Version compatibility
+    factors: dict[str, Any] = {
         "vllm_version": vllm_version,
         "nixl_connector_version": NIXL_CONNECTOR_VERSION,
-        # Model architecture - affects KV cache shape
         "model": model_config.model,
         "dtype": str(model_config.dtype),
         "num_kv_heads": model_config.get_total_num_kv_heads(),
         "head_size": model_config.get_head_size(),
         "num_hidden_layers": model_config.get_total_num_hidden_layers(),
-        # Attention backend and KV cache dtype affect memory layout
-        "attn_backend_name": attn_backend_name,
         "cache_dtype": str(cache_config.cache_dtype),
-        "cross_layers_blocks": cross_layers_blocks,
         "is_hma_enabled": is_hma_enabled,
+        "transfer_mode": transfer_mode,
     }
-
-    compat_hash = hash_factors(factors)
-    logger.debug(
-        "NIXL compatibility hash: %s (model=%s, dtype=%s, num_kv_heads=%d, "
-        "cache_dtype=%s, attn_backend=%s)",
-        compat_hash,
-        factors["model"],
-        factors["dtype"],
-        factors["num_kv_heads"],
-        factors["cache_dtype"],
-        attn_backend_name,
-    )
-    return compat_hash
+    spec_cfg = getattr(vllm_config, "speculative_config", None)
+    if (
+        spec_cfg is not None
+        and getattr(spec_cfg, "method", None) not in ("dspark", "mtp")
+        and callable(getattr(spec_cfg, "use_eagle", None))
+    ):
+        spec_factors = _get_speculative_compatibility_factors(vllm_config)
+        if spec_factors is not None:
+            factors["speculative_config"] = spec_factors
+    factors.update(format_factors())
+    return hash_factors(factors)
 
 
 @dataclass
-class PeerMeta:
-    addr: str
-    block_ratio: int
-    block_size: list[int]
-    socket: Any = None
+class ChunkPushPlan:
+    """Immutable, per-request chunked-bulk WRITE plan captured at arm time."""
 
-
-@dataclass
-class NodeMeta:
-    pp_size: int
-    tp_size: int
-    engine_id: str
-    pp_split: list[int]
-    dp_rank: int = 0
-    expire_time: int = 0
-    kv_group_infos: list[str] = None
-    physical_block_size: int = 0
-
-
-@dataclass
-class ReqMeta:
+    request_id: str
+    # P local logical block ids, one list per transferable KV group.
     local_block_ids: list[list[int]]
-    local_block_ids_np: list[np.ndarray] = None
-    engine_id: str = None
-    need_permute_after_recv: bool = False
-    prompt_token_len: int = -1
-    start_transfer: bool = False
+    decode_engine_id: str
+    remote_request_id: str
+    prefill_tokens: int
+    layer_start: int
+    layer_end: int
+    prefill_chunk_index: int = 0
+    is_last_chunk: bool = True
+    block_offsets: tuple[int, ...] = ()
+    registration: dict[str, Any] = field(default_factory=dict)
+    ordered_layers: list[str] = field(default_factory=list)
+    armed_at: float = 0.0
+
+    def key(self) -> tuple[str, int]:
+        return self.request_id, self.prefill_chunk_index
 
 
-class NixlConnectorMetadata(KVConnectorMetadata):
-    def __init__(self):
-        self.reqs_to_recv: dict[ReqId, ReqMeta] = {}
-        self.reqs_to_send: dict[ReqId, ReqMeta] = {}
-        self.reqs_to_send_layerwise: dict[ReqId, ReqMeta] = {}
+@dataclass
+class ChunkPushReqMeta:
+    """P-side metadata for one prefill chunk of a non-layerwise push request."""
 
-        self.reqs_to_abort: set[ReqId] = set()
-        self.reqs_to_send_time_record: dict[ReqId, float] = {}
+    local_block_ids: BlockIds
+    decode_engine_id: str | None
+    prefill_tokens: int
+    block_offsets: tuple[int, ...] = ()
+    chunk_index: int = 0
+    is_last_chunk: bool = True
+    protocol_version: int = 1
+    # --- heterogeneous dtype (P BF16 -> D FP8) only --------------------- #
+    quant_block_ids: BlockIds = ()
+    quant_first_pages: tuple[int, ...] = ()
+    num_valid_tokens: int = 0
+    requantize_block_ids: BlockIds = ()
+
+
+class IluNixlPushConnectorMetadata(NixlConnectorMetadata):
+    """NIXL metadata carrying remote PP topology, chunked-bulk sends, and E25 receipts."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reqs_to_send_chunked: dict[ReqId, ChunkPushReqMeta] = {}
+        self.producer_peers: dict[ReqId, str] = {}
+        # ``(engine_id, teardown_id)`` pairs so workers can ignore stale
+        # disconnect metadata after a peer has already torn down / reconnected.
+        self.disconnected_engines: tuple[tuple[str, int], ...] = ()
+        self.expired_recv_reqs: tuple[str, ...] = ()
+        self.failed_recv_reqs: tuple[str, ...] = ()
+        self.aborted_recv_reqs: tuple[str, ...] = ()
+        self.aborted_chunk_send_reqs: tuple[str, ...] = ()
+        self.source_full_ready_receipts: dict[str, Any] = {}
+        self.source_state_endpoints: dict[str, Any] = {}
 
     def _add_new_req(
         self,
-        request_id: ReqId,
-        local_block_ids: list[list[int]],
+        local_block_ids,
+        kv_transfer_params,
+        local_num_computed_blocks: tuple[int, ...] = (),
+        awaiting_kvs: bool = False,
+        remote_block_starts: list[int] | None = None,
+        prompt_token_len: int = -1,
     ) -> ReqMeta:
-        _req = ReqMeta(
+        return ReqMeta(
             local_block_ids=local_block_ids,
+            local_physical_block_ids=local_block_ids,
+            tp_size=kv_transfer_params.get("tp_size") or 1,
+            dcp_size=kv_transfer_params.get("dcp_size") or 1,
+            remote_block_size=kv_transfer_params.get("remote_block_size"),
+            pp_size=kv_transfer_params.get("pp_size") or 1,
+            local_num_computed_blocks=local_num_computed_blocks,
+            awaiting_kvs=awaiting_kvs,
+            remote_pp_size=kv_transfer_params.get("pp_size") or 1,
+            remote_pp_split=kv_transfer_params.get("pp_split") or "",
+            remote_block_starts=remote_block_starts,
+            prompt_token_len=prompt_token_len,
         )
-        self.reqs_to_recv[request_id] = _req
+
+    def add_new_req_to_recv(
+        self,
+        request_id: ReqId,
+        local_block_ids: BlockIds,
+        kv_transfer_params: dict[str, Any],
+        local_num_computed_blocks: tuple[int, ...] = (),
+        awaiting_kvs: bool = False,
+        remote_block_starts: list[int] | None = None,
+        prompt_token_len: int = -1,
+    ):
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+            RemoteMeta,
+        )
+
+        req = self._add_new_req(
+            local_block_ids,
+            kv_transfer_params,
+            local_num_computed_blocks,
+            awaiting_kvs,
+            remote_block_starts=remote_block_starts,
+            prompt_token_len=prompt_token_len,
+        )
+        req.remote = RemoteMeta(
+            block_ids=kv_transfer_params["remote_block_ids"],
+            engine_id=kv_transfer_params["remote_engine_id"],
+            request_id=kv_transfer_params["remote_request_id"],
+            host=kv_transfer_params["remote_host"],
+            port=kv_transfer_params["remote_port"],
+            blocks_expiry_time=kv_transfer_params.get("remote_blocks_expiry_time"),
+            num_tokens=kv_transfer_params.get("remote_num_tokens"),
+        )
+        self.reqs_to_recv[request_id] = req
+
+    def add_chunk_req(
+        self,
+        request_id: ReqId,
+        chunk_meta: ChunkPushReqMeta,
+    ) -> None:
+        self.reqs_to_send_chunked[request_id] = chunk_meta

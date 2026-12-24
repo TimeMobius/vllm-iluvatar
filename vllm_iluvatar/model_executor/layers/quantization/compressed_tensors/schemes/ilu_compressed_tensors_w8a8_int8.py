@@ -1,7 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# Upstream reference: vLLM v0.27.1 (6e448d0),
-# vllm/model_executor/layers/quantization/compressed_tensors/schemes/compressed_tensors_w8a8_int8.py.
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Iluvatar W8A8 INT8 compressed-tensors linear scheme."""
 
@@ -14,9 +11,26 @@ from typing import Any
 import ixformer.inference.functions as ixf_ops
 import torch
 from compressed_tensors.quantization import QuantizationStrategy
-from ixformer.inference.functions.w8a8 import w8a8_gemm
+from ixformer.inference.functions import w8a8_gemm, w8a8_gemv
+try:
+    from ixformer.inference.functions.ops.gemm.int8.w8a8_shapes import (
+        w8a8_perf_gemv_supported,
+    )
+except ImportError:
+    # Older ixformer builds use the flat module path (or do not ship the
+    # predicate at all).  Fall back to the legacy path / conservative False.
+    try:
+        from ixformer.inference.functions.w8a8_shapes import (
+            w8a8_perf_gemv_supported,
+        )
+    except ImportError:
+        def w8a8_perf_gemv_supported(m: int, n: int, k: int) -> bool:
+            del m, n, k
+            return False
+
 from vllm import _custom_ops as ops
 from vllm.logger import init_logger
+from vllm.model_executor.layers.linear import LinearMethodBase
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_scheme import (  # noqa: E501
     CompressedTensorsScheme,
 )
@@ -39,26 +53,6 @@ from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.ilu_uti
 )
 
 logger = init_logger(__name__)
-
-try:
-    from ixformer.inference.functions.w8a8_shapes import (
-        w8a8_perf_gemv_supported,
-    )
-except ImportError:
-    # Older ixformer builds (e.g. 0.7.0+corex.5.0.0.rc.3) ship the W8A8
-    # kernels but not this shape-predicate helper.  It is only consulted when
-    # a PERF-table entry selects ``_w8a8_ixformer_perf`` (backed by an
-    # ``ixformer_perf`` backend that is also absent from those builds), so
-    # conservatively decline the PERF path and use the generic w8a8 facade.
-    logger.warning_once(
-        "ixformer.inference.functions.w8a8_shapes is unavailable; "
-        "W8A8 PERF gemv shape checks are disabled and the generic "
-        "w8a8 facade will be used."
-    )
-
-    def w8a8_perf_gemv_supported(m: int, n: int, k: int) -> bool:
-        del m, n, k
-        return False
 
 
 def _w8a8_ixformer_perf(
@@ -254,7 +248,98 @@ class IluCompressedTensorsW8A8Int8(CompressedTensorsScheme):
                     "func": [(0, _w8a8_ixformer_perf), (17, w8a8_gemm)],
                 },
             },
-            "ivcore11": {},
+            "ivcore11": {
+                # deepseekv4 flash attn.wq_b / attn.wo_b (TP1).
+                # Prefill on BI-V150: TN beats the 64-aligned NN fallback.
+                (32768, 1024): {
+                    "format": "TN",
+                    "func": [(0, w8a8_gemv), (9, w8a8_gemm)],
+                },
+                (4096, 8192): {
+                    "format": "TN",
+                    "func": [(0, w8a8_gemv), (17, w8a8_gemm)],
+                },
+                # Select GEMV/GEMM here; ixformer/ixinfer selects the GEMM tile.
+                # Shared gate/up: TP4 / TP2 / TP1.
+                (1152, 5120): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemv), (17, w8a8_gemm)],
+                },
+                (2304, 5120): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (4608, 5120): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                # Shared down: TP4 / TP2 / TP1.
+                (5120, 576): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemv), (17, w8a8_gemm)],
+                },
+                (5120, 1152): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (5120, 2304): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                # Replicated Q-A/KV and indexer Q-B.
+                (1792, 5120): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (4096, 1280): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                # Attention O-B: TP4 / TP2 / TP1.
+                (5120, 2048): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemv), (17, w8a8_gemm)],
+                },
+                (5120, 4096): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (5120, 8192): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                # Attention Q-B: TP2 / TP1.
+                (16384, 1280): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemv), (17, w8a8_gemm)],
+                },
+                (32768, 1280): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemv), (17, w8a8_gemm)],
+                },
+                # Replicated DSpark main projection.
+                (5120, 15360): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                # GLM5Next shared experts and dense MLP.
+                (4096, 4096): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemv), (2, w8a8_gemm)],
+                },
+                (4096, 2048): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemv), (2, w8a8_gemm)],
+                },
+                (24576, 4096): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemv), (17, w8a8_gemm)],
+                },
+                (4096, 12288): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+            },
         }
 
     def _get_layer_params(
@@ -296,14 +381,15 @@ class IluCompressedTensorsW8A8Int8(CompressedTensorsScheme):
     def _get_perf_func(self, n: int, k: int, m: int):
         """In PERF mode, select the best kernel for the given m from
         perf_table.  Returns None when PERF mode is off or shape not in
-        table, signalling the caller to use the default w8a8 path.
+        table, signalling the caller to use the default w8a8 path. CQ always
+        uses that public path, independently of its weight layout.
 
         ``m`` is the kernel batch after flattening leading dims
-        (``numel // k``), not ``x.shape[0]``. Small-M rows go to
-        ``ixformer_perf`` (legal M ``<= 64``, or ``<= 16`` for
-        ``(32768, 1024)``); larger M uses ``w8a8_gemm``.
+        (``numel // k``), not ``x.shape[0]``.
         """
-        if self.perf_mode != "PERF":
+        # CQ uses the shared backend registry, which prefers ixmm. Keep the
+        # layout selection separate from the legacy PERF kernel thresholds.
+        if self.arch == "ivcore30" or self.perf_mode != "PERF":
             return None
         entry = self._get_perf_entry(n, k)
         if entry is None:
@@ -603,14 +689,20 @@ class IluCompressedTensorsW8A8Int8(CompressedTensorsScheme):
                 out_dtype=out_dtype,
             )
         else:
+            gemm_input, gemm_output = x_q, out
+            if self.arch == "ivcore30" and x_q.dim() == 3:
+                # A linear shares one 2D weight across all leading dimensions.
+                # Present it as GEMM so the registry can select ixmm directly.
+                gemm_input = x_q.reshape(-1, x_q.shape[-1])
+                gemm_output = out.view(-1, out.shape[-1])
             ixf_ops.w8a8(
-                x_q,
+                gemm_input,
                 w_q,
                 x_s,
                 w_s,
                 bias,
                 format=self.gemm_info.format_str,
-                output=out,
+                output=gemm_output,
                 out_dtype=out_dtype,
             )
 
@@ -620,3 +712,81 @@ class IluCompressedTensorsW8A8Int8(CompressedTensorsScheme):
         else:
             out = out[..., : self.gemm_info.get_n()].contiguous()
         return out
+
+
+class IluW8A8OnlineLinearMethod(LinearMethodBase):
+    """Load BF16 weights, then delegate execution to the W8A8 scheme.
+
+    An optional trailing set of output rows stays BF16, for merged projections
+    such as KDA QKV/B/F/G. The original method owns checkpoint loading and TP
+    sharding; the scheme owns packing, activation quantization and dispatch.
+    """
+
+    def __init__(
+        self, original, quantized_rows: int | None = None, *, cat_output: bool = True
+    ):
+        self.original = original
+        self.quantized_rows = quantized_rows
+        self.cat_output = cat_output
+        self.scheme = IluCompressedTensorsW8A8Int8(
+            strategy="channel",
+            is_static_input_scheme=False,
+            input_symmetric=True,
+            ilu_params={
+                "mixed_strategy": "CHANNEL",
+                "gemm_format": "NN",
+                "gemm_mode": "PERF",
+            },
+        )
+
+    def create_weights(self, *args, **kwargs):
+        return self.original.create_weights(*args, **kwargs)
+
+    def process_weights_after_loading(self, layer):
+        self.original.process_weights_after_loading(layer)
+        weight = layer.weight.detach()
+        if weight.dtype != torch.bfloat16 or weight.ndim != 2:
+            raise ValueError("Online W8A8 requires a 2D BF16 weight")
+        rows = weight.shape[0] if self.quantized_rows is None else self.quantized_rows
+        if not 0 < rows <= weight.shape[0]:
+            raise ValueError("Quantized row count must be within the projection weight")
+        weight_fp32 = weight[:rows].float()
+        scale = weight_fp32.abs().amax(dim=1, keepdim=True).clamp_min(1e-12) / 127
+        quantized = (weight_fp32 / scale).round().clamp(-127, 127).to(torch.int8)
+        if self.quantized_rows is not None:
+            layer.register_buffer(
+                "bf16_tail_weight", weight[rows:].contiguous().clone()
+            )
+        layer.weight = torch.nn.Parameter(quantized, requires_grad=False)
+        layer.register_parameter(
+            "weight_scale", torch.nn.Parameter(scale, requires_grad=False)
+        )
+        layer.logical_widths = [rows]
+        self.scheme.process_weights_after_loading(layer)
+
+    def apply_parts(self, layer, flat):
+        """Return the W8A8 output and optional BF16 tail for a 2D input."""
+        if flat.ndim != 2:
+            raise ValueError("Online W8A8 projection parts require a 2D input")
+        output = self.scheme.apply_weights(layer, flat, bias=None)
+        tail = None
+        if self.quantized_rows is not None:
+            if flat.is_cuda and self.scheme.arch in ("ivcore30", "ivcore11"):
+                tail = ixf_ops.linear(flat, layer.bf16_tail_weight)
+            else:
+                tail = torch.nn.functional.linear(flat, layer.bf16_tail_weight)
+        return output, tail
+
+    def apply(self, layer, x, bias=None):
+        if bias is not None:
+            raise ValueError("Online W8A8 mixed projections do not support bias")
+        flat = x.reshape(-1, x.shape[-1])
+        output, tail = self.apply_parts(layer, flat)
+        if tail is not None:
+            if not self.cat_output:
+                return (
+                    output.view(*x.shape[:-1], output.shape[-1]),
+                    tail.view(*x.shape[:-1], tail.shape[-1]),
+                )
+            output = torch.cat((output, tail), dim=-1)
+        return output.view(*x.shape[:-1], output.shape[-1])

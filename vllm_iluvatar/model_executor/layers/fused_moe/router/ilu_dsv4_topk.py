@@ -4,7 +4,7 @@
 Corresponds to: vllm/model_executor/layers/fused_moe/router/dsv4_topk.py
 
 Target   : vllm.model_executor.layers.fused_moe.router.dsv4_topk.can_use_dsv4_topk
-Baseline : main_9c12a81ac
+Baseline : v0.31.0 (db9527a468)
 Why      : ``fused_topk_bias`` diverts ``sqrtsoftplus`` routing into the Triton
            kernel ``dsv4_topk`` whenever ``can_use_dsv4_topk`` says yes.  On
            Iluvatar all eight conditions hold for DeepSeek-V4's 40 bias layers,
@@ -12,7 +12,7 @@ Why      : ``fused_topk_bias`` diverts ``sqrtsoftplus`` routing into the Triton
            ``topk_hash_softplus_sqrt`` op and bypass the plugin's
            ``_custom_ops`` override entirely.
 How      : delegation wrapper built by ``make_can_use_dsv4_topk`` and installed
-           by ``ilu_patch.general_patches.patch_dsv4_topk`` -- always return
+           by ``ilu_patch.general_patches.moe.patch_dsv4_topk`` -- always return
            ``False``.  No community body is copied, so no source-fingerprint
            guard is needed.
 Scope    : every ``sqrtsoftplus`` MoE router on Iluvatar (DeepSeek-V4 FP8 and

@@ -1,7 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# Upstream reference: vLLM v0.27.1 (6e448d0),
-# vllm/model_executor/models/deepseek_mtp.py.
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MTP (Multi-Token Prediction) draft model for the iluvatar W4A8 GLM-5.2.
 
@@ -66,6 +63,9 @@ from vllm.sequence import IntermediateTensors
 from vllm_iluvatar.models.glm_moe_dsa.model import (
     IluGlmMoeDsaDecoderLayer,
 )
+from vllm_iluvatar.v1.attention.backends.mla.hisparse_helper import (
+    make_hisparse_index_group_builder,
+)
 
 logger = init_logger(__name__)
 
@@ -103,6 +103,9 @@ class IluGlmMoeDsaMultiTokenPredictorLayer(nn.Module):
         self.shared_head = SharedHead(
             config=config, prefix=prefix, quant_config=quant_config
         )
+        index_group_builder = make_hisparse_index_group_builder(
+            vllm_config, topk_indices_buffer
+        )
         # The ilu self-contained decoder layer (MLA + DSA indexer + MoE). Passing
         # the layer prefix (ending in the numeric MTP layer index) keeps
         # ``int(prefix.split('.')[-1])`` == the MTP layer id (>= num_hidden_layers).
@@ -110,6 +113,7 @@ class IluGlmMoeDsaMultiTokenPredictorLayer(nn.Module):
             vllm_config=vllm_config,
             prefix=prefix,
             topk_indices_buffer=topk_indices_buffer,
+            index_group_builder=index_group_builder,
         )
 
     def forward(
@@ -157,9 +161,9 @@ class IluGlmMoeDsaMultiTokenPredictor(nn.Module):
         # indexer writes this buffer at draft step 0; steps 1+ reuse it
         # (index_share_for_mtp_iteration) via set_skip_topk / compact_topk_indices.
         topk_tokens = config.index_topk
-        self.topk_indices_buffer = torch.empty(
-            vllm_config.scheduler_config.max_num_batched_tokens,
-            topk_tokens,
+        self.topk_indices_buffer = torch.full(
+            (vllm_config.scheduler_config.max_num_batched_tokens, topk_tokens),
+            -1,
             dtype=torch.int32,
             device=self.device,
         )

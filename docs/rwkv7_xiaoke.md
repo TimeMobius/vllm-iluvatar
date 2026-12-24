@@ -1,5 +1,12 @@
 # RWKV7 / XiaoKe-5 支持与性能优化说明
 
+> **vLLM 0.31.0 更新（2026-12-24）**：RWKV7 已移植到上游
+> `release/v0.31.0` 并在 vLLM 0.31.0 + CoreX 5.1.0 镜像上完成验证，见
+> [rwkv7_v0.31_upgrade.md](rwkv7_v0.31_upgrade.md)。下文性能/质量数据若无
+> 特别说明，均为此前 vLLM 0.27.1 + CoreX 5.0.0 基线；v0.31 上 RWKV7 默认
+> 保持 `ilu_compute.linear.native_backend=original`（BF16/FP16），不采用
+> ivcore11 的在线 W8A8 默认。
+
 本文描述 vllm-iluvatar 插件中面向 XiaoKe-5 的 out-of-tree RWKV7 实现：
 
 - `/hikscale/models/XiaoKe/Xiaoke-5-3B-2611`

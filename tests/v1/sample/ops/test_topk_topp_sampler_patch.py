@@ -13,12 +13,7 @@ import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
-
-_IMPL_NAME = "vllm_iluvatar.v1.sample.ops.topk_topp_sampler"
-_IMPL_PATH = (
-    Path(__file__).parents[4]
-    / "vllm_iluvatar/v1/sample/ops/topk_topp_sampler.py"
-)
+import pytest
 
 
 def _package(name: str) -> ModuleType:
@@ -32,6 +27,11 @@ def _install_fake_vllm(monkeypatch, *, is_cpu: bool) -> ModuleType:
     torch.Tensor = object
 
     vllm = _package("vllm")
+    vllm.envs = SimpleNamespace(VLLM_ILU_GLM_SAMPLING_MODE="off")
+    model = ModuleType("vllm.config.model")
+    model.PROCESSED_LOGPROBS_MODES = ()
+    monkeypatch.setitem(sys.modules, "vllm.config", _package("vllm.config"))
+    monkeypatch.setitem(sys.modules, "vllm.config.model", model)
     platforms = ModuleType("vllm.platforms")
     platforms.current_platform = SimpleNamespace(is_cpu=lambda: is_cpu)
     v1 = _package("vllm.v1")
@@ -42,6 +42,13 @@ def _install_fake_vllm(monkeypatch, *, is_cpu: bool) -> ModuleType:
     def apply_top_k_top_p(logits, k, p):
         return "community"
 
+    community.TopKTopPSampler = type(
+        "TopKTopPSampler",
+        (),
+        {
+            "forward_native": lambda self, logits, generators, k, p: "native",
+        },
+    )
     community.HAS_TRITON = True
     community.apply_top_k_top_p = apply_top_k_top_p
     community.apply_top_k_top_p_triton = lambda *args, **kwargs: "triton"
@@ -53,9 +60,7 @@ def _install_fake_vllm(monkeypatch, *, is_cpu: bool) -> ModuleType:
     monkeypatch.setitem(sys.modules, "vllm.v1", v1)
     monkeypatch.setitem(sys.modules, "vllm.v1.sample", sample)
     monkeypatch.setitem(sys.modules, "vllm.v1.sample.ops", ops)
-    monkeypatch.setitem(
-        sys.modules, "vllm.v1.sample.ops.topk_topp_sampler", community
-    )
+    monkeypatch.setitem(sys.modules, "vllm.v1.sample.ops.topk_topp_sampler", community)
 
     vllm.platforms = platforms
     vllm.v1 = v1
@@ -66,79 +71,54 @@ def _install_fake_vllm(monkeypatch, *, is_cpu: bool) -> ModuleType:
     return community
 
 
-def _load_impl(monkeypatch, *, is_cpu: bool = False) -> ModuleType:
-    _install_fake_vllm(monkeypatch, is_cpu=is_cpu)
-    monkeypatch.delitem(sys.modules, _IMPL_NAME, raising=False)
-
-    spec = importlib.util.spec_from_file_location(_IMPL_NAME, _IMPL_PATH)
-    assert spec is not None
-    assert spec.loader is not None
+def _load_impl(monkeypatch, name):
+    parent, _, attr = name.rpartition(".")
+    package = importlib.import_module(parent)
+    path = Path(__file__).parents[4] / (name.replace(".", "/") + ".py")
+    spec = importlib.util.spec_from_file_location(name, path)
     impl = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(impl)
-    monkeypatch.setitem(sys.modules, _IMPL_NAME, impl)
-    import vllm_iluvatar.v1.sample.ops as ops_pkg
-
-    monkeypatch.setattr(ops_pkg, "topk_topp_sampler", impl, raising=False)
+    monkeypatch.setitem(sys.modules, name, impl)
+    monkeypatch.setattr(package, attr, impl, raising=False)
     return impl
 
 
-def test_ilu_override_gpu_uses_pytorch_fallback(monkeypatch):
-    impl = _load_impl(monkeypatch, is_cpu=False)
-
-    calls = []
-
-    def triton(*args, **kwargs):
-        calls.append(("triton", args, kwargs))
-        return "triton"
-
-    def pytorch(*args, **kwargs):
-        calls.append(("pytorch", args, kwargs))
-        return "pytorch"
-
-    monkeypatch.setattr(
-        impl, "current_platform", SimpleNamespace(is_cpu=lambda: False)
+@pytest.mark.parametrize("glm_first", [True, False])
+def test_sampler_patches_are_independent(monkeypatch, glm_first):
+    from vllm_iluvatar.ilu_patch import general_patch
+    from vllm_iluvatar.ilu_patch.general_patches.models.glm import patch_sampling
+    from vllm_iluvatar.ilu_patch.general_patches.sampling import (
+        patch_topk_topp_sampler,
     )
-    monkeypatch.setattr(impl._community, "HAS_TRITON", True)
-    monkeypatch.setattr(impl._community, "apply_top_k_top_p_triton", triton)
-    monkeypatch.setattr(impl._community, "apply_top_k_top_p_pytorch", pytorch)
 
-    logits = SimpleNamespace(shape=(8, 1024))
+    monkeypatch.setattr(general_patch, "_APPLIED", set())
+    community = _install_fake_vllm(monkeypatch, is_cpu=False)
+    native = community.TopKTopPSampler.forward_native
+    mask = community.apply_top_k_top_p
+    states = ModuleType("vllm.v1.worker.gpu.sample.states")
+    states.apply_top_k_top_p = mask
+    monkeypatch.setitem(sys.modules, states.__name__, states)
+    glm = _load_impl(monkeypatch, "vllm_iluvatar.v1.sample.ops.glm_sampling")
+    common = _load_impl(monkeypatch, "vllm_iluvatar.v1.sample.ops.topk_topp_sampler")
 
-    assert impl.apply_top_k_top_p(logits, "k", "p") == "pytorch"
-    assert calls == [("pytorch", (logits, "k", "p"), {})]
+    if glm_first:
+        patch_sampling.register()
+        assert community.TopKTopPSampler.forward_native is glm.forward_native
+        assert community.apply_top_k_top_p is states.apply_top_k_top_p is mask
+    else:
+        patch_topk_topp_sampler.register()
+        assert community.TopKTopPSampler.forward_native is native
+        assert states.apply_top_k_top_p is common.apply_top_k_top_p
 
-
-def test_ilu_override_preserves_cpu_triton_path(monkeypatch):
-    impl = _load_impl(monkeypatch, is_cpu=True)
-
-    calls = []
-
-    def triton(*args, **kwargs):
-        calls.append(("triton", args, kwargs))
-        return "triton"
-
-    def pytorch(*args, **kwargs):
-        calls.append(("pytorch", args, kwargs))
-        return "pytorch"
-
-    monkeypatch.setattr(
-        impl, "current_platform", SimpleNamespace(is_cpu=lambda: True)
+    patch_sampling.register()
+    patch_topk_topp_sampler.register()
+    assert community.TopKTopPSampler.forward_native is glm.forward_native
+    assert (
+        community.apply_top_k_top_p
+        is states.apply_top_k_top_p
+        is common.apply_top_k_top_p
     )
-    monkeypatch.setattr(impl._community, "HAS_TRITON", True)
-    monkeypatch.setattr(impl._community, "apply_top_k_top_p_triton", triton)
-    monkeypatch.setattr(impl._community, "apply_top_k_top_p_pytorch", pytorch)
-
-    logits = SimpleNamespace(shape=(8, 1024))
-
-    assert impl.apply_top_k_top_p(logits, "k", "p") == "triton"
-    assert calls == [("triton", (logits, "k", "p"), {})]
-
-
-def test_patch_apply_rebinds_community_function(monkeypatch):
-    impl = _load_impl(monkeypatch, is_cpu=False)
-    community = sys.modules["vllm.v1.sample.ops.topk_topp_sampler"]
-    from vllm_iluvatar.ilu_patch.general_patches import patch_topk_topp_sampler
-
-    patch_topk_topp_sampler._apply()
-
-    assert community.apply_top_k_top_p is impl.apply_top_k_top_p
+    assert glm._original_forward_native is native
+    assert common._original_apply_top_k_top_p is mask
+    assert community.apply_top_k_top_p(None, None, None) == "community"
+    assert community.TopKTopPSampler().forward_native(None, {}, None, None) == "native"

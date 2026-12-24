@@ -8,10 +8,10 @@ import pytest
 import torch
 
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_mxfp4_fused_moe import (
+    _ilu_mxfp4_fused_experts_ixformer,
     _ixmm_backend_available,
-    ilu_mxfp4_fused_experts,
 )
-from vllm_iluvatar.model_executor.layers.quantization.ilu_fp8_batch_experts import (
+from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.batch_experts import (
     IluMoEBatchedExpertsFp8,
 )
 
@@ -30,10 +30,26 @@ def _has_ixmm_ivcore30() -> bool:
 @pytest.mark.skipif(
     not _has_ixmm_ivcore30(), reason="requires an ivcore30 GPU with ixmm backend"
 )
-def test_batched_fp8_experts_match_legacy_fp4_fp8_path():
+# ``activation`` is what ``RoutedExperts.activation`` reports and
+# ``legacy_variant`` the matching ixformer-pipeline step-4 op. The
+# ``silu`` row is DeepSeek-V4: the batched path maps it onto
+# ``moe_group_gemv_swiglu_quant_fp8(act_type="swiglu")``, whose clamp only
+# reproduces ``SiluAndMulWithClamp`` while a limit is supplied.
+@pytest.mark.parametrize(
+    "activation,legacy_variant,swiglu_limit",
+    [
+        ("swiglustep", "step3_swiglustep", 7.0),
+        ("silu", "dsv4_clamp", 10.0),
+    ],
+)
+def test_batched_fp8_experts_match_legacy_fp4_fp8_path(
+    activation: str,
+    legacy_variant: str,
+    swiglu_limit: float,
+):
     torch.manual_seed(7)
     device = torch.device("cuda")
-    num_tokens, num_experts, topk = 8, 2, 2
+    num_tokens, num_experts, topk = 8, 4, 2
     hidden_size = intermediate_size = 256
     max_tokens_per_expert = num_tokens
 
@@ -44,7 +60,7 @@ def test_batched_fp8_experts_match_legacy_fp4_fp8_path():
         device=device,
     )
     topk_ids = torch.tensor(
-        [[0, 1], [1, 0], [0, 1], [1, 0], [0, 1], [1, 0], [0, 1], [1, 0]],
+        [[0, 1]] * 7 + [[0, 2]],
         dtype=torch.int32,
         device=device,
     )
@@ -84,7 +100,7 @@ def test_batched_fp8_experts_match_legacy_fp4_fp8_path():
         device=device,
     )
 
-    legacy_output = ilu_mxfp4_fused_experts(
+    legacy_output = _ilu_mxfp4_fused_experts_ixformer(
         hidden_states=hidden_states,
         w13_weight=w1,
         w13_weight_scale=w1_scale,
@@ -92,9 +108,15 @@ def test_batched_fp8_experts_match_legacy_fp4_fp8_path():
         w2_weight_scale=w2_scale,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
-        swiglu_limit=7.0,
-        backend="ixmm",
-        swiglu_variant="step3_swiglustep",
+        swiglu_limit=swiglu_limit,
+        expert_map=None,
+        output_scale=1.0,
+        extra_residual=None,
+        w13_bias=None,
+        w2_bias=None,
+        gemm_backend="ixmm",
+        gemm_mode=None,
+        swiglu_variant=legacy_variant,
     )
 
     batched_input = torch.zeros(
@@ -122,7 +144,7 @@ def test_batched_fp8_experts_match_legacy_fp4_fp8_path():
 
     experts = object.__new__(IluMoEBatchedExpertsFp8)
     experts.out_dtype = torch.bfloat16
-    experts.swiglu_limit = 7.0
+    experts.swiglu_limit = swiglu_limit
     experts.quant_config = SimpleNamespace(
         w1_scale=w1_scale,
         w2_scale=w2_scale,
@@ -147,7 +169,7 @@ def test_batched_fp8_experts_match_legacy_fp4_fp8_path():
             w2=w2,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
-            activation=SimpleNamespace(value="swiglustep"),
+            activation=SimpleNamespace(value=activation),
             global_num_experts=num_experts,
             expert_map=None,
             a1q_scale=input_scales,

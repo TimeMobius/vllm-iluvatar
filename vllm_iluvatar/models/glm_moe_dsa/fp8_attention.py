@@ -12,9 +12,11 @@ What differs from W4A8, and why:
   which splits it into Marlin-repacked ``W_UK`` / ``W_UV``. The official FP8
   checkpoint has no such field, so ``kv_b_proj`` falls to the ordinary
   ``IluFp8LinearMethod`` and ``W_UK`` / ``W_UV`` never exist -- the absorbed
-  up-proj has nothing to read. This module builds them.
+  up-proj has nothing to read. This module builds them. An ``ilu_quant`` group
+  can instead convert ``kv_b_proj`` to W8A16 at load time, and then
+  ``IluGlmMoeDsaFp8MLAAttention`` keeps the base class rather than this one.
 
-* The RMSNorm+RoPE+FP8-KV-insert fusion is pinned off, see ``__init__``.
+* The RMSNorm+RoPE+FP8-KV-insert fusion is disabled by class policy.
 
 * Everything the base class already handles by feature detection is left
   alone. Notably the INT8 norm+quant fusion disarms itself: its guard requires
@@ -90,14 +92,11 @@ class IluGlmMoeDsaFp8SparseMLA(IluGlmMoeDsaSparseMLA):
     W_UV_S: torch.Tensor | None = None
     _absorb_logged: bool = False
 
+    # Calibration must not re-enable the legacy fusion on the FP8 path.
+    _allow_rms_rope_fp8_kv_fusion: bool = False
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        # The fused RMSNorm+RoPE+FP8-KV-insert kernel gives wrong numerics, and
-        # ``VLLM_ILU_GLM_DSA_RMS_ROPE_FP8_KV`` defaults to on -- the base class
-        # arms the fusion the moment an offline scale table freezes the scale in
-        # ``__init__``, so online calibration is the only reason FP8 has not hit
-        # it yet. Pin it off here instead of relying on the env switch.
-        self.use_rms_rope_fp8_kv_fusion = False
         self.use_fp8_absorb_up = envs.VLLM_ILU_GLM_DSA_FP8_ABSORB_UP
         self._install_absorb_hook()
 
@@ -126,14 +125,10 @@ class IluGlmMoeDsaFp8SparseMLA(IluGlmMoeDsaSparseMLA):
         quant_method.process_weights_after_loading = hooked
 
     def _read_kv_b_weight(self) -> tuple[torch.Tensor, torch.Tensor, tuple[int, ...]]:
-        """``(weight[H, nope+v, lora] e4m3, scale[H, nope+v] fp32, geometry)``.
+        """Return per-channel weights and scales in logical head order.
 
-        Runs after ``IluFp8BlockScaledMMKernel.process_weights_after_loading``
-        has requantised the weight in place to per-channel FP8, so the source
-        here is ``weight[N, K]`` e4m3 plus ``scale[N]`` -- not the original
-        128x128 block scale. That costs a little accuracy versus dequantising
-        straight from the block scale, but it is the same per-channel precision
-        every other FP8 linear in the model runs at.
+        FP8 linears keep [N, K] storage. On ivcore11, the W8A8 scheme
+        publishes INT8 weights in [K, N] with scales along N.
         """
         layer = self.kv_b_proj
         geom = layer.bmm_geom
@@ -153,6 +148,8 @@ class IluGlmMoeDsaFp8SparseMLA(IluGlmMoeDsaSparseMLA):
                 "IluGlmKVBProjW8A16Method)?"
             )
         weight = weight.data
+        if weight.dtype == torch.int8:
+            weight = weight.t()
         if tuple(weight.shape) != (heads * (nope + v), lora):
             raise ValueError(
                 f"{self.prefix}: kv_b_proj weight shape {tuple(weight.shape)} "
@@ -189,6 +186,9 @@ class IluGlmMoeDsaFp8SparseMLA(IluGlmMoeDsaSparseMLA):
         ``kv_b_proj.weight`` is dropped afterwards: nothing else reads it (the
         absorbed form is the only consumer) and it is ~14 MiB per layer.
         """
+        self.use_fp8_absorb_up = (
+            self.use_fp8_absorb_up and self.kv_b_proj.weight.dtype != torch.int8
+        )
         if self.use_fp8_absorb_up:
             self._build_fp8_absorb()
         else:
@@ -256,13 +256,48 @@ class IluGlmMoeDsaFp8SparseMLA(IluGlmMoeDsaSparseMLA):
         a, a_s = ixf_ops.fp8_grouped_per_token_quant(q_nope, q_nope.shape[1])
         return ixf_ops.fp8_per_channel_einsum(a, self.W_UK, a_s, self.W_UK_S)
 
-    def _v_up_proj(self, x: torch.Tensor) -> torch.Tensor:
-        # (T, H, lora) -> (T, H, v)
-        if self.W_UV_S is None:
-            return torch.einsum("thl,hvl->thv", x, self.W_UV)
-        a, a_s = ixf_ops.fp8_grouped_per_token_quant(x, x.shape[1])
-        return ixf_ops.fp8_per_channel_einsum(a, self.W_UV, a_s, self.W_UV_S)
+    def _v_up_proj(self, x: torch.Tensor, outputs=None) -> torch.Tensor:
+        if self.W_UV_S is not None:
+            a, a_s = ixf_ops.fp8_grouped_per_token_quant(x, x.shape[1])
+            out = (
+                outputs.view(*x.shape[:2], self.W_UV.shape[1])
+                if outputs is not None
+                else None
+            )
+            result = ixf_ops.fp8_per_channel_einsum(
+                a, self.W_UV, a_s, self.W_UV_S, out=out
+            )
+            return outputs if outputs is not None else result
+        result = torch.einsum("thl,hvl->thv", x, self.W_UV)
+        if outputs is not None:
+            outputs.copy_(result)
+            return outputs
+        return result
 
 
 class IluGlmMoeDsaFp8MLAAttention(IluGlmMoeDsaMLAAttention):
-    sparse_mla_cls = IluGlmMoeDsaFp8SparseMLA
+    @property
+    def sparse_mla_cls(self) -> type[IluGlmMoeDsaSparseMLA]:
+        """Pick the inner attention from ``kv_b_proj``'s actual method.
+
+        ``additional_config.ilu_quant`` can convert ``kv_b_proj`` to the same
+        W8A16 grouped-marlin layout the offline W4A8 NN checkpoint uses, in
+        which case ``W_UK`` / ``W_UV`` already exist and the base class is
+        correct verbatim -- rebuilding them as FP8 einsums would both waste the
+        conversion and keep the slower kernel. Read after ``kv_b_proj`` is
+        constructed, which is where the base ``__init__`` uses this.
+
+        Taking the base class also means ``use_rms_rope_fp8_kv_fusion`` is no
+        longer pinned off: a runtime-converted model behaves exactly like the
+        offline one, including arming that fusion when a frozen KV scale table
+        is supplied.
+        """
+        from vllm_iluvatar.model_executor.layers.quantization.backends.grouped_bmm.glm_kv_b_proj import (
+            IluGlmKVBProjW8A16Method,
+        )
+
+        if isinstance(
+            getattr(self.kv_b_proj, "quant_method", None), IluGlmKVBProjW8A16Method
+        ):
+            return IluGlmMoeDsaSparseMLA
+        return IluGlmMoeDsaFp8SparseMLA

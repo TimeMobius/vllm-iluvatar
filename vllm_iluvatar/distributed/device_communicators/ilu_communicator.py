@@ -12,7 +12,7 @@ any ixfd awareness.
 Registered via IluPlatform.get_device_communicator_cls().
 """
 
-import os
+import math
 
 import ixformer.distributed as ixfd
 import torch
@@ -23,6 +23,17 @@ from vllm.distributed.device_communicators.cuda_communicator import (
 )
 from vllm.distributed.utils import StatelessProcessGroup
 
+from vllm_iluvatar import envs
+
+from .compact_ragged import compact_all_gather, compact_gather_beneficial
+
+
+def _as_gather_bytes(t: torch.Tensor) -> tuple[torch.Tensor, torch.dtype | None]:
+    """Reinterpret an fp8 payload as raw bytes for a movement-only collective."""
+    dtype = t.dtype
+    if dtype.is_floating_point and dtype.itemsize == 1:
+        return t.contiguous().view(torch.uint8), dtype
+    return t, None
 
 
 class IluCommunicator(CudaCommunicator):
@@ -37,6 +48,7 @@ class IluCommunicator(CudaCommunicator):
         tcp_store_group: StatelessProcessGroup | None = None,
         use_all2all: bool = False,
     ):
+        self._compact_ragged_gather = envs.VLLM_ILU_COMPACT_RAGGED_GATHER
         super().__init__(
             cpu_group,
             device,
@@ -47,11 +59,7 @@ class IluCommunicator(CudaCommunicator):
             tcp_store_group,
             use_all2all=use_all2all,
         )
-        self.use_vllm_comm = os.environ.get("VLLM_FORCE_NCCL_COMM", None) not in [
-            "1",
-            "Y",
-            "y",
-        ]
+        self.use_vllm_comm = not envs.VLLM_ILU_FORCE_NCCL_COMM
         self.tcp_store_group = tcp_store_group
         self.is_stateless_group = _world.pg_map.get(cpu_group, None) is None
         self.use_vllm_comm = self.use_vllm_comm and not self.is_stateless_group
@@ -105,25 +113,29 @@ class IluCommunicator(CudaCommunicator):
             torch.distributed.all_reduce(input_, group=self.device_group)
         return input_
 
+    def all_gather_into_tensor(
+        self, output: torch.Tensor, input_: torch.Tensor
+    ) -> None:
+        """Gather equal contributions into an existing buffer on this communicator."""
+        if self.use_vllm_comm:
+            ixfd.all_gather_into_tensor(
+                output, input_, group=self.ixfd_group, async_op=True
+            )
+        else:
+            torch.distributed.all_gather_into_tensor(
+                output, input_, group=self.device_group
+            )
+
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         if dim < 0:
             dim += input_.dim()
+        input_, restore_dtype = _as_gather_bytes(input_)
         input_size = input_.size()
         output_size = (input_size[0] * self.world_size,) + input_size[1:]
         output_tensor = torch.empty(
             output_size, dtype=input_.dtype, device=input_.device
         )
-        if self.use_vllm_comm:
-            ixfd.all_gather_into_tensor(
-                output_tensor,
-                input_,
-                group=self.ixfd_group,
-                async_op=True,
-            )
-        else:
-            torch.distributed.all_gather_into_tensor(
-                output_tensor, input_, group=self.device_group
-            )
+        self.all_gather_into_tensor(output_tensor, input_)
         output_tensor = output_tensor.reshape((self.world_size,) + input_size)
         output_tensor = output_tensor.movedim(0, dim)
         output_tensor = output_tensor.reshape(
@@ -131,6 +143,8 @@ class IluCommunicator(CudaCommunicator):
             + (self.world_size * input_size[dim],)
             + input_size[dim + 1 :]
         )
+        if restore_dtype is not None:
+            output_tensor = output_tensor.view(restore_dtype)
         return output_tensor
 
     def gather(
@@ -188,7 +202,7 @@ class IluCommunicator(CudaCommunicator):
         if sizes is None:
 
             def _all_gather_dev(inp: torch.Tensor) -> torch.Tensor:
-                inp_c = inp.contiguous()
+                inp_c, restore_dtype = _as_gather_bytes(inp.contiguous())
                 input_size = inp_c.size()
                 output_size = (input_size[0] * world_size,) + tuple(input_size[1:])
                 output_tensor = torch.empty(
@@ -202,6 +216,8 @@ class IluCommunicator(CudaCommunicator):
                     torch.distributed.all_gather_into_tensor(
                         output_tensor, inp_c, group=comm.device_group
                     )
+                if restore_dtype is not None:
+                    output_tensor = output_tensor.view(restore_dtype)
                 return output_tensor
 
             if isinstance(input_, torch.Tensor):
@@ -215,10 +231,23 @@ class IluCommunicator(CudaCommunicator):
         max_size = max(sizes)
 
         def _all_gatherv_dev(inp: torch.Tensor) -> torch.Tensor:
-            inp_c = inp.contiguous()
+            inp_c, restore_dtype = _as_gather_bytes(inp.contiguous())
             s_self = sizes[comm.rank_in_group]
             assert inp_c.shape[0] == s_self, f"{inp_c.shape[0]} != {s_self}"
             rest = tuple(inp_c.shape[1:])
+            if (
+                getattr(comm, "_compact_ragged_gather", False)
+                and compact_gather_beneficial(
+                    sizes, math.prod(rest) * inp_c.element_size()
+                )
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                result = compact_all_gather(
+                    inp_c, sizes, comm.rank_in_group, comm.all_reduce
+                )
+                if restore_dtype is not None:
+                    result = result.view(restore_dtype)
+                return result
             padded = torch.zeros(
                 (max_size,) + rest, dtype=inp_c.dtype, device=inp_c.device
             )
@@ -239,7 +268,10 @@ class IluCommunicator(CudaCommunicator):
                 )
             gathered = gathered.view((world_size, max_size) + rest)
             parts = [gathered[r, : sizes[r]] for r in range(world_size)]
-            return torch.cat(parts, dim=0)
+            result = torch.cat(parts, dim=0)
+            if restore_dtype is not None:
+                result = result.view(restore_dtype)
+            return result
 
         if isinstance(input_, torch.Tensor):
             return _all_gatherv_dev(input_)
@@ -327,9 +359,13 @@ class IluCommunicator(CudaCommunicator):
             (max_size,) + rest, dtype=input_tensor.dtype, device=input_tensor.device
         )
         if comm.use_vllm_comm:
-            ixfd.reduce_scatter_tensor(out, padded, group=comm.ixfd_group, async_op=True)
+            ixfd.reduce_scatter_tensor(
+                out, padded, group=comm.ixfd_group, async_op=True
+            )
         else:
-            torch.distributed.reduce_scatter_tensor(out, padded, group=comm.device_group)
+            torch.distributed.reduce_scatter_tensor(
+                out, padded, group=comm.device_group
+            )
         out = out[: sizes[comm.rank_in_group]]
         return out.movedim(0, dim).contiguous()
 
@@ -354,6 +390,36 @@ class IluCommunicator(CudaCommunicator):
         else:
             torch.distributed.recv(tensor, self.ranks[src], self.device_group)
         return tensor
+
+    def batch_isend_irecv(self, p2p_ops: list) -> None:
+        # Elastic EP scale-up transfers weights to standby workers via p2p.
+        # The community CudaCommunicator path is pynccl-only and raises
+        # "No PyNCCL communicator found" on Iluvatar (pynccl disabled). Mirror
+        # the send/recv split: ixfd for normal groups, and the TCPStore-backed
+        # StatelessProcessGroup for stateless standby groups (same approach the
+        # plugin already uses for broadcast/broadcast_device_tensor).
+        if self.is_stateless_group:
+            assert self.tcp_store_group is not None
+            for op in p2p_ops:
+                peer = op.group_peer
+                if op.op is torch.distributed.isend:
+                    self.tcp_store_group.send(op.tensor, peer)
+                elif op.op is torch.distributed.irecv:
+                    self.tcp_store_group.recv(op.tensor, peer)
+                else:
+                    raise ValueError(f"Unsupported p2p op: {op.op}")
+            return
+        if self.use_vllm_comm and self.ixfd_group is not None:
+            for op in p2p_ops:
+                peer = op.group_peer
+                if op.op is torch.distributed.isend:
+                    ixfd.isend(op.tensor, self.ranks[peer], self.ixfd_group)
+                elif op.op is torch.distributed.irecv:
+                    ixfd.irecv(op.tensor, self.ranks[peer], self.ixfd_group)
+                else:
+                    raise ValueError(f"Unsupported p2p op: {op.op}")
+            return
+        raise ValueError("No ixfd communicator available for non-stateless group")
 
     def broadcast(self, tensor: torch.Tensor, src: int = 0) -> torch.Tensor:
         if self.world_size == 1:
@@ -420,6 +486,7 @@ _ILU_OVERRIDES_FROM_CUDA = [
     "send",
     "recv",
     "broadcast",
+    "batch_isend_irecv",
 ]
 _ILU_OVERRIDES_FROM_BASE = ["all_gather", "gather"]
 

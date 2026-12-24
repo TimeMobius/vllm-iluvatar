@@ -1,7 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# Upstream reference: vLLM v0.27.1 (6e448d0),
-# vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe_w8a8_int8.py.
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from typing import Any
@@ -13,6 +10,7 @@ from compressed_tensors.quantization import (
     QuantizationStrategy,
 )
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     FusedMoeWeightScaleSupported,
     RoutedExperts,
@@ -34,11 +32,15 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8StaticChannelSym,
 )
 from vllm.model_executor.utils import set_weight_attrs
-from vllm.logger import init_logger
 
+from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_decode_metadata import (
     _ensure_cuda_graph_safe_dispatch,
     _is_only_decode,
+)
+from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+    resolve_ep_expert_counts,
+    validate_non_empty_ep_shards,
 )
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.ilu_utils import (
     W8A8GroupGemmInfo,
@@ -46,7 +48,6 @@ from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.ilu_uti
 )
 
 logger = init_logger(__name__)
-
 
 
 def _get_ilu_output_scale(layer: RoutedExperts) -> float:
@@ -198,6 +199,24 @@ class IluCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsMoEMethod):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
+        if (
+            getattr(layer, "expert_map", None) is not None
+            and getattr(layer, "expert_placement_strategy", "linear") != "linear"
+        ):
+            raise ValueError(
+                f"{type(self).__name__} EP only supports linear expert placement, "
+                f"got {layer.expert_placement_strategy!r}"
+            )
+        global_num_experts, effective_ep_size, has_ep = resolve_ep_expert_counts(
+            layer, num_experts, self.moe
+        )
+        if has_ep:
+            validate_non_empty_ep_shards(
+                global_num_experts,
+                effective_ep_size,
+                num_experts,
+                context=type(self).__name__,
+            )
         params_dtype = torch.int8
         w13_num_shards = 2 if self.moe.is_act_and_mul else 1
 
@@ -424,10 +443,11 @@ class IluCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsMoEMethod):
         _ensure_cuda_graph_safe_dispatch(only_decode, attn_metadata)
 
         if use_ep:
-            ep_rank = layer.moe_config.ep_rank
-            start_eid = ep_rank * layer.local_num_experts
-            end_eid = min(
-                (ep_rank + 1) * layer.local_num_experts, layer.global_num_experts
+            start_eid, end_eid = local_expert_range(
+                layer.global_num_experts,
+                layer.local_num_experts,
+                layer.moe_config.ep_rank,
+                getattr(layer.moe_config, "ep_size", None),
             )
 
         dtype = x.dtype
@@ -449,6 +469,8 @@ class IluCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsMoEMethod):
                 end_expert_id=end_eid,
             )
             if expert_sizes_cpu.sum() == 0:
+                if shared_experts_input is not None:
+                    return shared_experts_input.clone()
                 return torch.zeros(
                     (num_tokens, hidden_size),
                     device=x.device,

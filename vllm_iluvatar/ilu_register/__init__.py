@@ -13,7 +13,7 @@ This is the third late-phase mechanism, kept deliberately separate from
                        copies)
 
 ``apply_oot_registrations()`` is invoked from ``register_general`` after
-``apply_general_patches()``. It drives two distinct OOT registration paths, kept
+``apply_general_patches()``. It drives op, model and reasoning-parser registration paths, kept
 separate because their mechanisms differ:
 
   1. Op OOT registration (``_register_ops``): import every module under
@@ -22,6 +22,8 @@ separate because their mechanisms differ:
   2. Model registration (``_register_models``): import every module under
      ``_OOT_MODEL_PACKAGES``, then call its ``register_model()`` hook, which does
      ``ModelRegistry.register_model``.
+  3. Reasoning parser registration: call ``register_reasoning_parsers`` via the
+     official ``ReasoningParserManager.register_module`` extension point.
 
 Afterwards it runs a *prefix-compatible* signature check over every OOT subclass
 that came from our packages (see ``ilu_util.signature.validate_oot_override``).
@@ -63,8 +65,15 @@ _OOT_MODEL_PACKAGES = [
     "vllm_iluvatar.model_executor.models",
     "vllm_iluvatar.models.deepseek_v32",
     "vllm_iluvatar.models.deepseek_v4",
+    "vllm_iluvatar.models.deepseek_v41",
+    "vllm_iluvatar.models.glm5next",
+    "vllm_iluvatar.models.glm_loop",
     "vllm_iluvatar.models.glm_moe_dsa",
+    "vllm_iluvatar.models.hy_v4",
+    "vllm_iluvatar.models.hy_v4_flash",
     "vllm_iluvatar.models.minimax_m3",
+    "vllm_iluvatar.models.pixtral",
+    "vllm_iluvatar.models.step5",
     "vllm_iluvatar.models.qwen4_exp",
     "vllm_iluvatar.models.rwkv7",
 ]
@@ -83,6 +92,12 @@ def apply_oot_registrations() -> None:
 
     _register_ops()
     _register_models()
+    from .reasoning import register_reasoning_parsers
+
+    register_reasoning_parsers()
+    from .model_loader import register_model_loaders
+
+    register_model_loaders()
     _validate_oot_overrides()
 
 
@@ -117,6 +132,13 @@ def _register_models() -> None:
             hook = getattr(module, "register_model", None)
             if callable(hook):
                 hook()
+
+    from vllm import envs
+
+    if envs.VLLM_ILU_DSV41_PERF:
+        from vllm_iluvatar.models.deepseek_v41.perf import register_model
+
+        register_model()
 
 
 def _validate_oot_overrides() -> None:

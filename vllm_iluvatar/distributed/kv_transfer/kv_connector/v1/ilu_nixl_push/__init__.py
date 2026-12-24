@@ -1,33 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""NIXL KV-cache transfer connector (disaggregated prefill / decode)."""
+"""Iluvatar PP/HMA-aware NIXL push connector (chunked-bulk / non-layerwise)."""
 
-from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.connector import (
-    IluNixlPushConnector,
-    NixlConnector,
-)
-from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.metadata import (
-    NixlAgentMetadata,
-    NixlConnectorMetadata,
-    NixlHandshakePayload,
-)
-from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.scheduler import (
-    NixlConnectorScheduler,
-)
-from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.stats import (
-    NixlKVConnectorStats,
-)
-from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.worker import (
-    NixlConnectorWorker,
-)
+from .connector import IluNixlPushConnector
 
-__all__ = [
-    "NixlAgentMetadata",
-    "IluNixlPushConnector",
-    "NixlConnector",
-    "NixlConnectorMetadata",
-    "NixlConnectorScheduler",
-    "NixlConnectorWorker",
-    "NixlHandshakePayload",
-    "NixlKVConnectorStats",
-]
+__all__ = ["IluNixlPushConnector"]

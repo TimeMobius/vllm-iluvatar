@@ -174,9 +174,15 @@ def test_builder_packs_strided_block_table_column(monkeypatch):
         compute_num_computed_tokens=lambda: torch.tensor([4, 5], dtype=torch.int32),
         block_table_tensor=object(),
         seq_lens=[5, 6],
+        # Required by the non-spec metadata path (ilu_gdn_attn.py).
+        seq_lens_cpu_upper_bound=torch.tensor([5, 6], dtype=torch.int32),
+        is_prefilling=None,
         num_reqs=2,
         num_actual_tokens=2,
     )
+    # The builder hands a narrowed copy to split_decodes_and_prefills, which is
+    # patched above to ignore its argument, so returning the stub itself is enough.
+    common_metadata.replace = lambda **kwargs: common_metadata
     metadata = builder.build(
         common_prefix_len=0,
         common_attn_metadata=common_metadata,

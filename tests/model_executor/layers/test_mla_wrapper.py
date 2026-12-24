@@ -11,8 +11,8 @@ from vllm.model_executor.layers.mla import MultiHeadLatentAttentionWrapper
 import vllm_iluvatar.ilu_register as ilu_register
 from vllm_iluvatar.model_executor.layers.mla import IluMultiHeadLatentAttentionWrapper
 
-_MAIN_B35FF5F7739E_FLASH_ATTN_DIFF_HEAD_DIMS_SHA = (
-    "cb6ba62216aa9d3148bcc84f699e417fc71519f1b6824121dab417f5cf750a9b"
+_MAIN_DB9527A468_FLASH_ATTN_DIFF_HEAD_DIMS_SHA = (
+    "c6171ba4b7e2b93fe1d67f0e180e98cccce52b53c80458f959f7638ced39c033"
 )
 
 
@@ -90,6 +90,7 @@ def test_ilu_mla_wrapper_sets_inner_rotary_emb(monkeypatch):
                 False,
                 False,
                 False,
+                False,
             ),
             {},
         )
@@ -143,7 +144,7 @@ def test_ilu_mla_metadata_builder_expands_spec_decode_rows():
     assert expanded_seq_lens.tolist() == [4, 5, 5, 6, 7]
 
 
-def test_ilu_full_forward_requires_positions_and_rotary_emb():
+def test_ilu_full_forward_requires_positions():
     import pytest
     import torch
 
@@ -154,7 +155,9 @@ def test_ilu_full_forward_requires_positions_and_rotary_emb():
         rotary_emb=None,
     )
 
-    with pytest.raises(AssertionError, match="requires positions and rotary_emb"):
+    # The full-forward path asserts on positions only; rotary_emb is applied by
+    # the community fallback, which a callable forward_full bypasses entirely.
+    with pytest.raises(AssertionError, match="forward_full requires positions"):
         ilu_mla._ilu_mla_attention_forward(
             layer,
             q=torch.empty(0),
@@ -249,7 +252,7 @@ def test_mla_prefill_flash_attn_fingerprint_baseline_hash():
 
     assert (
         p.source_sha(flash_attn._FLASH_ATTN_VARLEN_DIFF_HEADDIMS_BASELINE)
-        == _MAIN_B35FF5F7739E_FLASH_ATTN_DIFF_HEAD_DIMS_SHA
+        == _MAIN_DB9527A468_FLASH_ATTN_DIFF_HEAD_DIMS_SHA
     )
 
 
@@ -267,7 +270,7 @@ def test_mla_prefill_flash_attn_drops_output_scale_and_unpads_v(monkeypatch):
 
     monkeypatch.setattr(
         flash_attn,
-        "FA4_MLA_PREFILL_KERNEL",
+        "_FA4_MLA_PREFILL_KERNEL",
         fake_kernel,
     )
 

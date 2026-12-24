@@ -12,7 +12,7 @@ import pytest
 import torch
 from vllm.model_executor.custom_op import op_registry_oot
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
-from vllm.utils.torch_utils import _encode_layer_name
+from vllm.utils import torch_utils
 
 import vllm_iluvatar.ilu_register as ilu_register
 
@@ -23,8 +23,9 @@ def _install_fake_ixformer(monkeypatch):
     inference = ModuleType("ixformer.inference")
     inference.__path__ = []
     functions = ModuleType("ixformer.inference.functions")
-    functions.dsa_indexer_mqa_logits = object()
+    functions.dsa_indexer_mqa_logits_with_kvcache = object()
     functions.dsa_update_topk_indices = object()
+    functions.dsa_indexer_mqa_logits_owned = object()
     monkeypatch.setitem(sys.modules, "ixformer", ixformer)
     monkeypatch.setitem(sys.modules, "ixformer.inference", inference)
     monkeypatch.setitem(sys.modules, "ixformer.inference.functions", functions)
@@ -32,8 +33,150 @@ def _install_fake_ixformer(monkeypatch):
 
 def _load_sparse_attn_indexer(monkeypatch):
     _install_fake_ixformer(monkeypatch)
+    from vllm_iluvatar import envs as ilu_envs
+
+    ilu_envs.apply()
     return importlib.import_module(
         "vllm_iluvatar.model_executor.layers.sparse_attn_indexer"
+    )
+
+
+def test_int8_query_scores_with_ixinfer(monkeypatch):
+    sparse_attn_indexer = _load_sparse_attn_indexer(monkeypatch)
+    calls = []
+
+    def ixinfer(*args, **kwargs):
+        calls.append((args, kwargs))
+        return torch.empty(1)
+
+    def fp8(*args, **kwargs):
+        raise AssertionError("int8 query must not use the fp8 logits kernel")
+
+    monkeypatch.setattr(
+        sparse_attn_indexer.ixfops, "dsa_indexer_mqa_logits_with_kvcache", ixinfer
+    )
+    monkeypatch.setattr(
+        sparse_attn_indexer.ixfops,
+        "dsa_indexer_mqa_logits_with_kvcache_fp8",
+        fp8,
+        raising=False,
+    )
+
+    q = torch.empty((2, 64, 128), dtype=torch.int8)
+    kv_cache = torch.empty((1, 64, 132), dtype=torch.uint8)
+    ks = torch.tensor([0, 0], dtype=torch.int32)
+    ke = torch.tensor([4, 8], dtype=torch.int32)
+    sparse_attn_indexer._mqa_logits(
+        q,
+        torch.empty(3, dtype=torch.int32),
+        torch.empty(3, dtype=torch.int32),
+        kv_cache,
+        torch.empty((1, 1), dtype=torch.int32),
+        torch.empty((2, 64), dtype=torch.float32),
+        cu_seqlen_ks=ks,
+        cu_seqlen_ke=ke,
+    )
+
+    assert len(calls) == 1
+    assert calls[0][1]["backend"] == "ixinfer"
+    assert torch.equal(calls[0][1]["valid_lens"], ke - ks)
+
+
+@pytest.mark.parametrize("legacy_env", [None, "ixformer_native", "ixinfer"])
+def test_fp8_score_delegates_selection_to_registry(monkeypatch, legacy_env):
+    sparse_attn_indexer = _load_sparse_attn_indexer(monkeypatch)
+    if legacy_env is None:
+        monkeypatch.delenv("VLLM_ILU_V41_FP8_INDEXER_BACKEND", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ILU_V41_FP8_INDEXER_BACKEND", legacy_env)
+    calls = []
+
+    def fp8(*args, **kwargs):
+        calls.append(kwargs)
+        return "fp8"
+
+    monkeypatch.setattr(
+        sparse_attn_indexer.ixfops,
+        "dsa_indexer_mqa_logits_with_kvcache_fp8",
+        fp8,
+        raising=False,
+    )
+    q = torch.empty((2, 32, 128), dtype=torch.float8_e4m3fn)
+    result = sparse_attn_indexer._mqa_logits(
+        q,
+        torch.empty(2, dtype=torch.int32),
+        torch.empty(2, dtype=torch.int32),
+        torch.empty((1, 64, 132), dtype=torch.uint8),
+        torch.empty((1, 1), dtype=torch.int32),
+        torch.empty((2, 32)),
+        valid_lens=torch.tensor([1, 2], dtype=torch.int32),
+        context_lower_bound=1,
+    )
+    assert result == "fp8"
+    assert "backend" not in calls[0]
+    assert calls[0]["context_lower_bound"] == 1
+
+
+def test_bf16_score_keeps_original_backend_selection(monkeypatch):
+    sparse_attn_indexer = _load_sparse_attn_indexer(monkeypatch)
+    monkeypatch.setattr(
+        sparse_attn_indexer.envs, "VLLM_ILU_GLM_DSA_NATIVE_MQA_LOGITS", False
+    )
+    calls = []
+
+    def bf16(*args, **kwargs):
+        calls.append(kwargs)
+        return "bf16"
+
+    monkeypatch.setattr(
+        sparse_attn_indexer.ixfops, "dsa_indexer_mqa_logits_with_kvcache", bf16
+    )
+    result = sparse_attn_indexer._mqa_logits(
+        torch.empty((1, 64, 128), dtype=torch.bfloat16),
+        torch.empty(2, dtype=torch.int32),
+        torch.empty(2, dtype=torch.int32),
+        torch.empty((1, 64, 128), dtype=torch.bfloat16),
+        torch.empty((1, 1), dtype=torch.int32),
+        torch.empty((1, 64)),
+    )
+    assert result == "bf16"
+    assert "backend" not in calls[0]
+
+
+def test_int8_owned_query_uses_backend_neutral_facade(monkeypatch):
+    sparse_attn_indexer = _load_sparse_attn_indexer(monkeypatch)
+    calls = []
+    output = torch.empty((2, 8), dtype=torch.bfloat16)
+    extent = torch.zeros(2, dtype=torch.int32)
+
+    def owned(*args, **kwargs):
+        calls.append((args, kwargs))
+        return args[6]
+
+    monkeypatch.setattr(
+        sparse_attn_indexer.ixfops, "dsa_indexer_mqa_logits_owned", owned
+    )
+    q = torch.empty((2, 32, 128), dtype=torch.int8)
+    result = sparse_attn_indexer._mqa_logits(
+        q,
+        torch.tensor([0, 2], dtype=torch.int32),
+        torch.tensor([0, 8], dtype=torch.int32),
+        torch.empty((1, 64, 132), dtype=torch.uint8),
+        torch.zeros((1, 1), dtype=torch.int32),
+        torch.empty((2, 32), dtype=torch.float32),
+        owned_logits=output,
+        previous_extent=extent,
+        cu_seqlen_ks=torch.tensor([0, 0], dtype=torch.int32),
+        cu_seqlen_ke=torch.tensor([4, 8], dtype=torch.int32),
+        max_q_len=2,
+        max_kv_len=8,
+    )
+    assert result is output
+    assert len(calls) == 1
+    assert calls[0][0][7] is extent
+    assert "backend" not in calls[0][1]
+    assert torch.equal(
+        calls[0][1]["valid_lens"], torch.tensor([4, 8], dtype=torch.int32)
     )
 
 
@@ -66,6 +209,7 @@ def test_ilu_sparse_attn_indexer_fake_returns_mutated_buffer(monkeypatch):
         max_model_len=16,
         total_seq_lens=16,
         topk_indices_buffer=buffer,
+        skip_k_cache_insert=False,
     )
 
     assert result is buffer
@@ -87,13 +231,22 @@ def test_ilu_sparse_attn_indexer_fake_requires_output_buffer(monkeypatch):
             max_model_len=16,
             total_seq_lens=16,
             topk_indices_buffer=None,
+            skip_k_cache_insert=False,
         )
 
 
+@pytest.mark.parametrize(
+    "constructor_skip,call_skip", [(False, False), (True, False), (False, True)]
+)
+@pytest.mark.parametrize("encode_layer_names", [False, True])
 def test_ilu_sparse_attn_indexer_forward_cuda_calls_registered_op(
     monkeypatch,
     default_vllm_config,
+    constructor_skip,
+    call_skip,
+    encode_layer_names,
 ):
+    monkeypatch.setattr(torch_utils, "_USE_LAYERNAME", encode_layer_names)
     sparse_attn_indexer = _load_sparse_attn_indexer(monkeypatch)
     calls = []
     output = torch.empty((2, 4), dtype=torch.int32)
@@ -116,6 +269,7 @@ def test_ilu_sparse_attn_indexer_forward_cuda_calls_registered_op(
         max_model_len=16,
         max_total_seq_len=32,
         topk_indices_buffer=topk_indices_buffer,
+        skip_k_cache_insert=constructor_skip,
     )
 
     hidden_states = torch.empty((2, 8))
@@ -124,16 +278,146 @@ def test_ilu_sparse_attn_indexer_forward_cuda_calls_registered_op(
     weights = torch.empty((2,))
 
     with patch.object(torch.ops.vllm, "ilu_sparse_attn_indexer", fake_op, create=True):
-        result = layer.forward_cuda(hidden_states, q, k, weights)
+        result = layer.forward_cuda(
+            hidden_states, q, k, weights, skip_k_cache_insert=call_skip
+        )
 
     assert result is output
     assert len(calls) == 1
     args = calls[0]
     assert args[0] is hidden_states
-    assert args[1] == _encode_layer_name(k_cache.prefix)
+    assert isinstance(args[1], str)
+    assert args[1] == k_cache.prefix
     assert args[2] is k_cache.kv_cache
     assert args[3] is q
     assert args[4] is k
     assert args[5] is weights
     assert args[6:10] == (4, 8, 16, 32)
     assert args[10] is topk_indices_buffer
+    assert args[11] is (constructor_skip or call_skip)
+
+
+def test_indexer_logits_and_topk_skips_fused_mqa_topk_by_default(monkeypatch):
+    sparse_attn_indexer = _load_sparse_attn_indexer(monkeypatch)
+    monkeypatch.delenv("VLLM_ILU_FUSED_FP8_INDEXER_MQA_TOPK", raising=False)
+    monkeypatch.setenv("VLLM_ILU_SKIP_FP8_INDEXER_EXTERIOR_FILL", "1")
+
+    def _modern_fp8_mqa(*a, **kw):
+        """FP8 MQA logits supporting empty int32[0] skip-exterior sentinel."""
+
+    monkeypatch.setattr(
+        sparse_attn_indexer.ixfops,
+        "dsa_indexer_mqa_logits_with_kvcache_fp8",
+        _modern_fp8_mqa,
+        raising=False,
+    )
+
+    fused_calls = []
+    mqa_calls = []
+    topk_calls = []
+
+    monkeypatch.setattr(
+        sparse_attn_indexer,
+        "indexer_mqa_topk_fp8",
+        lambda *a, **kw: fused_calls.append(kw),
+    )
+    monkeypatch.setattr(
+        sparse_attn_indexer,
+        "_mqa_logits",
+        lambda *a, **kw: (mqa_calls.append(kw), torch.zeros((2, 4)))[1],
+    )
+    monkeypatch.setattr(
+        sparse_attn_indexer.ixfops,
+        "dsa_update_topk_indices",
+        lambda *a, **kw: topk_calls.append(kw),
+        raising=False,
+    )
+
+    kwargs = dict(
+        candidate_blocks=None,
+        candidate_block_size=8,
+        candidate_write=False,
+        q=torch.zeros((2, 4, 128), dtype=torch.float8_e4m3fn),
+        cu_seqlens_q=torch.tensor([0, 1, 2], dtype=torch.int32),
+        cu_seqlens_kv=torch.tensor([0, 4, 8], dtype=torch.int32),
+        kv_cache=torch.zeros((1, 64, 132), dtype=torch.uint8),
+        block_table=torch.zeros((2, 1), dtype=torch.int32),
+        weights=torch.ones((2, 4), dtype=torch.float32),
+        cu_seqlen_ks=torch.zeros((2,), dtype=torch.int32),
+        cu_seqlen_ke=torch.full((2,), 4, dtype=torch.int32),
+        topk_tokens=2048,
+        topk_indices_buffer=torch.zeros((2, 2048), dtype=torch.int32),
+        max_q_len=1,
+        max_kv_len=4,
+        max_context_len=4,
+        valid_lens=torch.full((2,), 4, dtype=torch.int32),
+        token_start=0,
+        token_end=2,
+        is_prefill=False,
+        dcp_world_size=1,
+    )
+
+    # Auto default with topk=2048 (GLM-5.4): 2-step deterministic path + empty int32[0] sentinel.
+    sparse_attn_indexer._indexer_logits_and_topk(**kwargs)
+    assert len(fused_calls) == 0
+    assert len(mqa_calls) == 1
+    assert len(topk_calls) == 1
+    pe = mqa_calls[0]["previous_extent"]
+    assert pe is not None and pe.numel() == 0 and pe.dtype == torch.int32
+
+    # Auto default with topk=512 (DeepSeek-V4.1): preserves fused indexer_mqa_topk_fp8.
+    v41_kwargs = dict(
+        kwargs,
+        topk_tokens=512,
+        topk_indices_buffer=torch.zeros((2, 512), dtype=torch.int32),
+    )
+    sparse_attn_indexer._indexer_logits_and_topk(**v41_kwargs)
+    assert len(fused_calls) == 1
+
+    # Disabling skip-exterior passes previous_extent=None.
+    monkeypatch.setenv("VLLM_ILU_SKIP_FP8_INDEXER_EXTERIOR_FILL", "0")
+    sparse_attn_indexer._indexer_logits_and_topk(**kwargs)
+    assert mqa_calls[1]["previous_extent"] is None
+
+    # INT8 query on uint8 kv_cache must never receive empty FP8 previous_extent sentinel.
+    monkeypatch.setenv("VLLM_ILU_SKIP_FP8_INDEXER_EXTERIOR_FILL", "1")
+    int8_kwargs = dict(kwargs, q=torch.zeros((2, 4, 128), dtype=torch.int8))
+    sparse_attn_indexer._indexer_logits_and_topk(**int8_kwargs)
+    assert mqa_calls[2]["previous_extent"] is None
+
+    # Older ixformer without skip-exterior support falls back to previous_extent=None.
+    def _legacy_fp8_mqa(*a, **kw):
+        """Legacy FP8 MQA logits requiring previous_extent[q_tokens]."""
+
+    monkeypatch.setattr(
+        sparse_attn_indexer.ixfops,
+        "dsa_indexer_mqa_logits_with_kvcache_fp8",
+        _legacy_fp8_mqa,
+        raising=False,
+    )
+    sparse_attn_indexer._indexer_logits_and_topk(**kwargs)
+    assert mqa_calls[3]["previous_extent"] is None
+
+    # Stripped docstring (e.g. python -OO) and missing op must fail CLOSED.
+    def _nodoc_fp8_mqa(*a, **kw):
+        pass
+
+    monkeypatch.setattr(
+        sparse_attn_indexer.ixfops,
+        "dsa_indexer_mqa_logits_with_kvcache_fp8",
+        _nodoc_fp8_mqa,
+        raising=False,
+    )
+    assert sparse_attn_indexer._fp8_mqa_supports_skip_exterior() is False
+    monkeypatch.setattr(
+        sparse_attn_indexer.ixfops,
+        "dsa_indexer_mqa_logits_with_kvcache_fp8",
+        None,
+        raising=False,
+    )
+    assert sparse_attn_indexer._fp8_mqa_supports_skip_exterior() is False
+
+    # Explicit opt-in enables fused indexer_mqa_topk_fp8 even for topk=2048.
+    monkeypatch.setenv("VLLM_ILU_FUSED_FP8_INDEXER_MQA_TOPK", "1")
+    sparse_attn_indexer._indexer_logits_and_topk(**kwargs)
+    assert len(fused_calls) == 2

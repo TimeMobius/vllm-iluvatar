@@ -38,6 +38,20 @@ class RWKV7ModelConfig(MambaModelConfig):
         #   * mamba_block_size -> block_size / max_model_len
         #   * chunked prefill required for align
         super().verify_and_update_config(vllm_config)
+        # vLLM 0.31 / vllm-iluvatar defaults native Linear compute to online
+        # W8A8 INT8 on ivcore11.  Preserve the BF16/FP16 checkpoint semantics
+        # that the XiaoKe pipeline was validated with unless the operator
+        # explicitly opts in via ilu_compute.linear.native_backend.
+        additional = getattr(vllm_config, "additional_config", None)
+        if additional is None:
+            additional = {}
+            vllm_config.additional_config = additional
+        if isinstance(additional, dict):
+            ilu_compute = additional.setdefault("ilu_compute", {})
+            if isinstance(ilu_compute, dict):
+                linear = ilu_compute.setdefault("linear", {})
+                if isinstance(linear, dict):
+                    linear.setdefault("native_backend", "original")
         # 13B TP=1: the default vLLM block size (16) forces an extra full-model
         # prefill forward for the last partial block (e.g. 194 tokens ->
         # 192+2).  A 512-token block removes that tail forward (TTFT

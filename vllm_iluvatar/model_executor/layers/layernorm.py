@@ -6,7 +6,7 @@ plugin-owned ``RMSNormQK`` op used by the fused Qwen3 attention.
 
 Target   : vllm.model_executor.layers.layernorm.{RMSNorm, GemmaRMSNorm}
            (+ new RMSNormQK, plugin-owned)
-Baseline : main_6e448d0
+Baseline : v0.31.0 (db9527a468)
 Why      : route RMSNorm residual / GemmaRMSNorm through ixformer-backed kernels
            (the fork's delta to community layernorm.py), and provide a fused
            q/k RMSNorm op for Qwen3 attention.
@@ -32,10 +32,53 @@ from __future__ import annotations
 
 import ixformer.inference.functions as ixf_ops
 import torch
+from torch import nn
 from vllm import envs, ir
 from vllm.model_executor.custom_op import CustomOp
-from vllm.model_executor.layers.batch_invariant import rms_norm_batch_invariant
+from vllm.model_executor.determinism.batch_invariant import rms_norm_batch_invariant
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
+from vllm.triton_utils import tl, triton
+
+_IXF_LAYER_NORM_MAX_HIDDEN = 65536
+
+
+class IluLayerNorm(nn.LayerNorm):
+    """Plain LayerNorm routed through ixformer's register-cached kernel."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if not self._use_ixformer(x):
+            return super().forward(x)
+        return ixf_ops.layer_norm(
+            x,
+            [self.normalized_shape[0]],
+            self.weight,
+            self.bias,
+            self.eps,
+        )
+
+    def _use_ixformer(self, x: torch.Tensor) -> bool:
+        if torch.compiler.is_compiling():
+            return False
+        if not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16):
+            return False
+        if not x.is_contiguous() or len(self.normalized_shape) != 1:
+            return False
+        if self.weight is None or self.bias is None:
+            return False
+        if self.weight.dtype != x.dtype or self.bias.dtype != x.dtype:
+            return False
+        hidden = self.normalized_shape[0]
+        return hidden % 2 == 0 and hidden <= _IXF_LAYER_NORM_MAX_HIDDEN
+
+
+def convert_layer_norms_(root: nn.Module) -> int:
+    """Retype plain LayerNorm children without replacing their state."""
+    converted = 0
+    for module in root.modules():
+        if type(module) is nn.LayerNorm:
+            module.__class__ = IluLayerNorm
+            converted += 1
+    return converted
 
 
 def fused_add_rms_norm(
@@ -233,3 +276,51 @@ class IluGemmaRMSNorm(GemmaRMSNorm):
             "supported for 2D inputs."
         )
         return self.forward_native(x, residual)
+
+
+@triton.jit
+def _batched_gemma_rms_norm(
+    K,
+    W,
+    Y,
+    N: tl.constexpr,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    SL: tl.constexpr,
+    ST: tl.constexpr,
+    SH: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    layer = tl.program_id(1)
+    d = tl.arange(0, BLOCK)
+    x = tl.load(
+        K + layer * SL + (row // H) * ST + (row % H) * SH + d, d < D, other=0
+    ).to(tl.float32)
+    w = tl.load(W + layer * D + d, d < D, other=0).to(tl.float32)
+    variance = tl.sum(x * x, 0) / D
+    y = (x * tl.rsqrt(variance + EPS)) * (1.0 + w)
+    tl.store(Y + (layer * N * H + row) * D + d, y, d < D)
+
+
+def batched_gemma_rms_norm(k, weights, eps):
+    """Read strided K from packed KV and write the final contiguous RoPE input."""
+    layers, tokens, heads, dim = k.shape
+    out = torch.empty(k.shape, dtype=k.dtype, device=k.device)
+    if tokens:
+        _batched_gemma_rms_norm[(tokens * heads, layers)](
+            k,
+            weights,
+            out,
+            tokens,
+            heads,
+            dim,
+            k.stride(0),
+            k.stride(1),
+            k.stride(2),
+            eps,
+            triton.next_power_of_2(dim),
+            enable_fp_fusion=False,
+        )
+    return out

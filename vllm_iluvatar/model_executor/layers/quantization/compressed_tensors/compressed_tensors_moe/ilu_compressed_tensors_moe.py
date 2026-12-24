@@ -1,16 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Upstream reference: vLLM v0.27.1 (6e448d0),
-# vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe.py.
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 """Iluvatar compressed-tensors MoE method-selection wrapper.
 
-Corresponds to:
-    vllm/model_executor/layers/quantization/compressed_tensors/
-    compressed_tensors_moe/compressed_tensors_moe.py
+Corresponds to: vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe.py
 
 Target   : CompressedTensorsMoEMethod.get_moe_method
-Baseline : main_6e448d0
+Baseline : v0.31.0 (db9527a468)
 Why      : select Iluvatar W4A8/W8A8 MoE methods from Compressed-Tensors
            weight/activation args plus the per-group ``iluvatar`` block.
 How      : ``patch_compressed_tensors_moe`` installs this staticmethod wrapper;
@@ -157,6 +151,18 @@ class IluCompressedTensorsMoEMethod:
             and input_quant is not None
             and input_quant.num_bits == 8
         ):
+            from vllm_iluvatar.ilu_util.arch import is_ivcore30
+
+            if is_ivcore30() and ilu_params.get("gemm_format") == "NN":
+                from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe import (
+                    IluW4A8NNMoEMethod,
+                )
+
+                logger.info_once("Using ivcore30 W4A8 NN MoE method")
+                return IluW4A8NNMoEMethod(
+                    weight_quant, input_quant, layer.moe_config, ilu_params=ilu_params
+                )
+
             from .ilu_compressed_tensors_moe_w4a8_int8 import (
                 IluCompressedTensorsW4A8Int8MoEMethod,
             )

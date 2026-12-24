@@ -12,16 +12,18 @@ from vllm.model_executor.custom_op import op_registry_oot
 
 from vllm_iluvatar.ilu_patch import general_patch as p
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_routed_experts import (
+    _LOAD_STAGING_SLACK,
     _ROUTED_EXPERTS_LOAD_WEIGHTS_BASELINE,
     _ROUTED_EXPERTS_WEIGHT_LOADER_BASELINE,
     IluRoutedExperts,
+    _release_load_staging,
 )
 
-_MAIN_6E448D0_WEIGHT_LOADER_SHA = (
-    "7a6d280797aa1f803cfd0df14202356cbd1607bf1c1d33e2dc2ef20a56870d9c"
+_MAIN_DB9527A468_WEIGHT_LOADER_SHA = (
+    "382566c5d258c199d66e490058fabc41b193281140858a3e688abc22fec8bd6f"
 )
-_MAIN_6E448D0_LOAD_WEIGHTS_SHA = (
-    "f16604b8d023796a0d876c5141a4bb43b7a33b8b545c66fe9f678932da87fe9c"
+_MAIN_DB9527A468_LOAD_WEIGHTS_SHA = (
+    "a7de59bf6938a44fcf6ae50c9072d97546200cd3b045c07551ee6af3f657d28f"
 )
 
 
@@ -55,6 +57,7 @@ def _uninitialized_routed_experts() -> IluRoutedExperts:
     obj.__dict__["quant_method"] = OtherMoEMethod()
     obj.__dict__["opt_level"] = 0
     obj.__dict__["layer_name"] = "layer"
+    obj.__dict__["is_fused_checkpoint_transposed"] = False
     obj.__dict__["_map_global_expert_id_to_local_expert_id"] = lambda _: 0
     obj.__dict__["_load_model_weight_or_group_weight_scale"] = MagicMock()
     return obj
@@ -64,12 +67,12 @@ def test_routed_experts_oot_registration_uses_upstream_class_name():
     assert op_registry_oot["RoutedExperts"] is IluRoutedExperts
 
 
-def test_weight_loader_fingerprint_baseline_matches_declared_main_6e448d0_source():
+def test_weight_loader_fingerprint_baseline_matches_declared_main_db9527a468_source():
     assert p.source_sha(_ROUTED_EXPERTS_WEIGHT_LOADER_BASELINE) == (
-        _MAIN_6E448D0_WEIGHT_LOADER_SHA
+        _MAIN_DB9527A468_WEIGHT_LOADER_SHA
     )
     assert p.source_sha(_ROUTED_EXPERTS_LOAD_WEIGHTS_BASELINE) == (
-        _MAIN_6E448D0_LOAD_WEIGHTS_SHA
+        _MAIN_DB9527A468_LOAD_WEIGHTS_SHA
     )
 
 
@@ -183,7 +186,12 @@ def test_load_weights_keeps_fused_w13_weight_scale_when_dim_differs():
 
     scale_shapes = [shape for name, shape in calls if name == "w13_weight_scale"]
     assert scale_shapes
-    assert set(scale_shapes) == {torch.Size([1, 4096])}
+    # Community 0.31.0 replaced the ILU shape heuristic with flag-based
+    # _orient_fused_weight: with is_fused_checkpoint_transposed=False the fused
+    # w13 weight_scale [128, 4096, 2] is not transposed, so chunk(2, dim=1)
+    # splits the 4096 span into the per-shard [2048, 2] scale (gate/up split on
+    # dim 1, not the span).
+    assert set(scale_shapes) == {torch.Size([2048, 2])}
 
 
 @pytest.mark.parametrize(
@@ -260,3 +268,26 @@ def test_load_weights_w8a8_nn_keeps_fused_w2_as_inter_hidden():
 
     assert calls
     assert set(shape for _, shape in calls) == {torch.Size([1536, 2048])}
+
+
+def test_release_load_staging_empties_when_reserved_slack_exceeds_1gib(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        torch.cuda, "memory_reserved", lambda device: 2 * _LOAD_STAGING_SLACK
+    )
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 0)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append(True))
+    _release_load_staging(torch.device("cuda"))
+    assert calls == [True]
+
+
+def test_release_load_staging_keeps_cache_under_slack_and_on_cpu(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        torch.cuda, "memory_reserved", lambda device: _LOAD_STAGING_SLACK
+    )
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 0)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append(True))
+    _release_load_staging(torch.device("cuda"))
+    _release_load_staging(torch.device("cpu"))
+    assert calls == []

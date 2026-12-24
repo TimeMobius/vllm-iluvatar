@@ -1,8 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Upstream reference: vLLM v0.27.1 (6e448d0),
-# vllm/model_executor/layers/attention/mla_attention.py.
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 """
 Iluvatar MLA attention backend, aligned with v0.17.0 TritonMLAImpl.
 
@@ -34,6 +30,7 @@ from vllm import _custom_ops as ops
 from vllm.config import CUDAGraphMode, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed.parallel_state import get_dcp_group
+from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonBackend,
     MLACommonDecodeMetadata,
@@ -41,6 +38,8 @@ from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonMetadata,
     MLACommonMetadataBuilder,
     QueryLenSupport,
+    init_mla_context_partial,
+    reorg_kvcache,
 )
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
@@ -54,7 +53,10 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.attention.ops.common import cp_lse_ag_out_rs
+from vllm.v1.attention.ops.dcp import cp_lse_ag_out_rs
+from vllm.v1.kv_cache_interface import KVCacheSpec
+
+logger = init_logger("vllm." + __name__)
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.mla_attention import MLAAttention
@@ -113,9 +115,11 @@ class IluMLACommonMetadataBuilder(MLACommonMetadataBuilder):
         query_start_loc_cpu: torch.Tensor,
         query_start_loc_device: torch.Tensor,
         num_decode_tokens: int,
+        max_query_len: int,
         dcp_tot_seq_lens_device: torch.Tensor | None,
     ) -> IluMLACommonDecodeMetadata:
         del max_seq_len
+        del max_query_len
         del query_start_loc_device
 
         num_decodes = block_table_tensor.shape[0]
@@ -286,7 +290,9 @@ class IluMLABackend(MLACommonBackend):
         return []
 
     @staticmethod
-    def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
+    def get_supported_kernel_block_sizes(
+        kv_cache_spec: "KVCacheSpec | None" = None,
+    ) -> list[int | MultipleOf]:
         return [MultipleOf(16)]
 
     @staticmethod
@@ -361,11 +367,37 @@ class IluMLAImpl(MLACommonImpl[MLACommonMetadata]):
         if self.kv_cache_dtype.startswith("fp8"):
             raise NotImplementedError("FP8 ILU MLA not yet supported")
         self.use_int8_mla = envs.VLLM_ILU_MLA_ATTN_QUANT_TYPE == "INT8"
+        # DCP + INT8 MLA is only half-implemented: the decode kernel
+        # (vllm_paged_attention_mla_int8) supports the int8 KV cache + scale,
+        # but the DCP prefill context path (_context_parallel_compute_prefill_
+        # context -> ops.cp_gather_cache -> ixformer vllm_cp_gather_cache)
+        # only accepts fp16/bf16 src_cache and asserts on int8. Prefill is
+        # mandatory (every request's first step is a prefill), so without it
+        # decode is unreachable -- reject the whole combination at backend
+        # init rather than crashing obscurely inside the gather kernel during
+        # the profiling run.
+        _dcp_world_size = get_dcp_group().world_size
+        if _dcp_world_size > 1 and self.use_int8_mla:
+            raise NotImplementedError(
+                "DCP + INT8 MLA is not yet supported: the prefill KV gather "
+                "kernel vllm_cp_gather_cache only accepts fp16/bf16 KV cache. "
+                "Either disable DCP (--decode-context-parallel-size 1) or "
+                "disable INT8 MLA (unset VLLM_ILU_MLA_ATTN_QUANT_TYPE)."
+            )
         speculative_config = get_current_vllm_config().speculative_config
         self.use_spec_decode = (
             speculative_config is not None
             and speculative_config.num_speculative_tokens is not None
             and speculative_config.num_speculative_tokens > 0
+        )
+        logger.info_once(
+            "IluMLA quant dispatch: VLLM_ILU_MLA_ATTN_QUANT_TYPE=%r "
+            "-> use_int8_mla=%s kv_cache_dtype=%s use_spec_decode=%s",
+            envs.VLLM_ILU_MLA_ATTN_QUANT_TYPE,
+            self.use_int8_mla,
+            self.kv_cache_dtype,
+            self.use_spec_decode,
+            scope="local",
         )
 
     def reorg_kvcache(
@@ -453,28 +485,29 @@ class IluMLAImpl(MLACommonImpl[MLACommonMetadata]):
         assert attn_metadata.prefill is not None
         prefill_metadata = attn_metadata.prefill
         assert prefill_metadata.prefill_backend is not None
-        assert prefill_metadata.chunked_context is not None
-        assert prefill_metadata.chunked_context.padded_local_chunk_seq_lens is not None
-        assert prefill_metadata.chunked_context.local_context_lens_allranks is not None
-        assert prefill_metadata.chunked_context.padded_local_cu_seq_lens is not None
-        assert prefill_metadata.chunked_context.cu_seq_lens_lst is not None
-        assert prefill_metadata.chunked_context.chunk_size is not None
+        chunked_context = prefill_metadata.chunked_context
+        assert chunked_context is not None
 
         output = None
-        iters = len(prefill_metadata.chunked_context.seq_tot)
-        workspace = prefill_metadata.chunked_context.workspace
+        output_lse = None
+        workspace = chunked_context.workspace
 
-        for i in range(iters):
-            toks = prefill_metadata.chunked_context.seq_tot[i]
+        for chunk in chunked_context.chunks:
+            assert chunk.padded_local_seq_lens is not None
+            assert chunk.local_context_lens_allranks is not None
+            assert chunk.padded_local_cu_seq_lens is not None
+            assert chunk.local_starts is not None
+
+            toks = chunk.num_local_context_tokens
+            padded_local_cu_seq_lens = chunk.padded_local_cu_seq_lens
+            block_table = prefill_metadata.block_table[chunk.request_slice]
             ops.cp_gather_cache(
                 src_cache=kv_c_and_k_pe_cache,
-                dst=workspace,
-                block_table=prefill_metadata.block_table,
-                cu_seq_lens=prefill_metadata.chunked_context.padded_local_cu_seq_lens[
-                    i
-                ],
-                batch_size=attn_metadata.num_prefills,
-                seq_starts=prefill_metadata.chunked_context.starts[i],
+                dst=workspace[:toks],
+                block_table=block_table,
+                cu_seq_lens=padded_local_cu_seq_lens,
+                batch_size=chunk.num_requests,
+                seq_starts=chunk.starts,
             )
             # workspace
             # |------- N tokens --------|--------- N*dcp_size tokens ----------|
@@ -488,6 +521,9 @@ class IluMLAImpl(MLACommonImpl[MLACommonMetadata]):
             ]
             assert toks * dcp_world_size <= cur_allgather_workspace.shape[0]
             cur_allgather_kvcache = cur_allgather_workspace[: toks * dcp_world_size]
+            # ILU: walk Corex-available dcp group allgather + copy, equivalent to
+            # community dcp_manager.kv_gather (dcp_manager._kv_gather's comm
+            # primitive may not be registered on Corex).
             cur_allgather_kvcache.copy_(
                 get_dcp_group().all_gather(local_gathered_kvcache, dim=0)
             )
@@ -499,17 +535,14 @@ class IluMLAImpl(MLACommonImpl[MLACommonMetadata]):
                 1
             ).split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
 
-            kv_c_normed, k_pe = self.reorg_kvcache(
+            kv_c_normed, k_pe = reorg_kvcache(
                 allgatered_kv_c_normed,
                 allgatered_k_pe,
-                padded_local_chunk_seq_lens_lst=prefill_metadata.chunked_context.padded_local_chunk_seq_lens[
-                    i
-                ],
-                local_context_lens_allranks=prefill_metadata.chunked_context.local_context_lens_allranks,
-                sum_seq_len=prefill_metadata.chunked_context.cu_seq_lens_lst[i][-1],
-                max_seq_len=prefill_metadata.chunked_context.max_seq_lens[i],
-                chunk_size=prefill_metadata.chunked_context.chunk_size,
-                chunk_idx=i,
+                padded_local_chunk_seq_lens_lst=chunk.padded_local_seq_lens,
+                local_context_lens_allranks=chunk.local_context_lens_allranks,
+                local_starts=chunk.local_starts,
+                sum_seq_len=chunk.num_context_tokens,
+                max_seq_len=chunk.max_seq_len,
                 toks=toks,
             )
 
@@ -520,31 +553,50 @@ class IluMLAImpl(MLACommonImpl[MLACommonMetadata]):
             k = self._concat_k_nope_k_pe(k_nope, k_pe)
 
             attn_output, attn_softmax_lse = (
-                attn_metadata.prefill.prefill_backend.run_prefill_context_chunk(
-                    chunk_idx=i,
-                    q=q,
+                prefill_metadata.prefill_backend.run_prefill_context_chunk(
+                    chunk=chunk,
+                    q=q[chunk.token_slice],
                     k=k,
                     v=v,
                 )
             )
+
             if output is None:
-                output = attn_output
-                output_lse = attn_softmax_lse
-            else:
-                output, output_lse = ixf_merge_attn_states(
-                    prefix_output=output,
-                    prefix_lse=output_lse,
-                    suffix_output=attn_output,
-                    suffix_lse=attn_softmax_lse,
+                if (
+                    len(chunked_context.chunks) == 1
+                    and not chunked_context.empty_token_slices
+                ):
+                    return attn_output, attn_softmax_lse
+                output, output_lse = init_mla_context_partial(
+                    chunked_context,
+                    attn_output,
+                    attn_softmax_lse,
+                    num_tokens=q.shape[0],
+                )
+
+            # ILU accumulate: continuation chunk overlap merged via
+            # ixf_merge_attn_states, new region direct copy. Equivalent to
+            # community accumulate_mla_context_chunk, but merge goes through
+            # ixformer (Corex has _C.merge_attn_states unregistered).
+            token_start = chunk.token_slice.start
+            token_end = chunk.token_slice.stop
+            init_start = token_start
+            if chunk.is_continuation:
+                init_start = chunk.continuation_token_end
+                num_merged = init_start - token_start
+                merged_out, merged_lse = ixf_merge_attn_states(
+                    prefix_output=output[token_start:init_start],
+                    prefix_lse=output_lse[:, token_start:init_start],
+                    suffix_output=attn_output[:num_merged],
+                    suffix_lse=attn_softmax_lse[:, :num_merged],
                     return_lse=True,
                 )
-                ixf_merge_attn_states(
-                    prefix_output=output,
-                    prefix_lse=output_lse,
-                    suffix_output=attn_output,
-                    suffix_lse=attn_softmax_lse,
-                    return_lse=True,
-                )
+                output[token_start:init_start] = merged_out
+                output_lse[:, token_start:init_start] = merged_lse
+            if init_start < token_end:
+                written = init_start - token_start
+                output[init_start:token_end].copy_(attn_output[written:])
+                output_lse[:, init_start:token_end].copy_(attn_softmax_lse[:, written:])
 
         return output, output_lse
 
@@ -572,33 +624,35 @@ class IluMLAImpl(MLACommonImpl[MLACommonMetadata]):
         assert attn_metadata.prefill is not None
         prefill_metadata = attn_metadata.prefill
         assert prefill_metadata.chunked_context is not None
+        chunked_context = prefill_metadata.chunked_context
+        assert chunked_context is not None
 
         output = None
         output_lse = None
-        iters = len(prefill_metadata.chunked_context.seq_tot)
-        workspace = prefill_metadata.chunked_context.workspace
+        workspace = chunked_context.workspace
 
-        for i in range(iters):
-            toks = prefill_metadata.chunked_context.seq_tot[i]
+        for chunk in chunked_context.chunks:
+            toks = chunk.num_context_tokens
+            block_table = prefill_metadata.block_table[chunk.request_slice]
             if self.use_int8_mla:
                 ops.gather_cache_int8(
                     src_cache=kv_c_and_k_pe_cache,
                     src_cache_scale=kv_c_and_k_pe_cache_scale,
                     kv_lora_rank=self.kv_lora_rank,
                     dst=workspace,
-                    block_table=prefill_metadata.block_table,
-                    cu_seq_lens=(prefill_metadata.chunked_context.cu_seq_lens[i]),
-                    batch_size=attn_metadata.num_prefills,
-                    seq_starts=(prefill_metadata.chunked_context.starts[i]),
+                    block_table=block_table,
+                    cu_seq_lens=chunk.cu_seq_lens,
+                    batch_size=chunk.num_requests,
+                    seq_starts=chunk.starts,
                 )
             else:
-                ixf_ops.vllm_cp_gather_cache(
+                ixf_ops.cp_gather_cache(
                     src_cache=kv_c_and_k_pe_cache,
                     dst=workspace,
-                    block_table=prefill_metadata.block_table,
-                    cu_seq_lens=(prefill_metadata.chunked_context.cu_seq_lens[i]),
-                    batch_size=attn_metadata.num_prefills,
-                    seq_starts=(prefill_metadata.chunked_context.starts[i]),
+                    block_table=block_table,
+                    cu_seq_lens=chunk.cu_seq_lens,
+                    batch_size=chunk.num_requests,
+                    seq_starts=chunk.starts,
                 )
 
             kv_c_normed = workspace[:toks][..., : self.kv_lora_rank]
@@ -615,24 +669,48 @@ class IluMLAImpl(MLACommonImpl[MLACommonMetadata]):
 
             attn_output, attn_softmax_lse = (
                 attn_metadata.prefill.prefill_backend.run_prefill_context_chunk(
-                    chunk_idx=i,
-                    q=q,
+                    chunk=chunk,
+                    q=q[chunk.token_slice],
                     k=k,
                     v=v,
                 )
             )
 
             if output is None:
-                output = attn_output
-                output_lse = attn_softmax_lse
-            else:
-                output, output_lse = ixf_merge_attn_states(
-                    prefix_output=output,
-                    prefix_lse=output_lse,
-                    suffix_output=attn_output,
-                    suffix_lse=attn_softmax_lse,
+                if (
+                    len(chunked_context.chunks) == 1
+                    and not chunked_context.empty_token_slices
+                ):
+                    return attn_output, attn_softmax_lse
+                output, output_lse = init_mla_context_partial(
+                    chunked_context,
+                    attn_output,
+                    attn_softmax_lse,
+                    num_tokens=q.shape[0],
+                )
+
+            # ILU accumulate：continuation chunk 的重叠区用 ixf_merge_attn_states
+            # 合并，新增区直接 copy。等价于社区 accumulate_mla_context_chunk，
+            # 但 merge 走 ixformer（Corex 上 _C.merge_attn_states 未注册）。
+            token_start = chunk.token_slice.start
+            token_end = chunk.token_slice.stop
+            init_start = token_start
+            if chunk.is_continuation:
+                init_start = chunk.continuation_token_end
+                num_merged = init_start - token_start
+                merged_out, merged_lse = ixf_merge_attn_states(
+                    prefix_output=output[token_start:init_start],
+                    prefix_lse=output_lse[:, token_start:init_start],
+                    suffix_output=attn_output[:num_merged],
+                    suffix_lse=attn_softmax_lse[:, :num_merged],
                     return_lse=True,
                 )
+                output[token_start:init_start] = merged_out
+                output_lse[:, token_start:init_start] = merged_lse
+            if init_start < token_end:
+                written = init_start - token_start
+                output[init_start:token_end].copy_(attn_output[written:])
+                output_lse[:, init_start:token_end].copy_(attn_softmax_lse[:, written:])
 
         return output, output_lse
 
@@ -672,7 +750,7 @@ class IluMLAImpl(MLACommonImpl[MLACommonMetadata]):
         - Rotary embedding is applied inside (not in the wrapper)
         - KV cache write is done inside (not in forward())
         - Prefill uses ixf_ops.mla_rope for fused rope
-        - Decode uses ixf_ops.vllm_paged_attention_mla_fused
+        - Decode uses ixf_ops.flash_mla_with_kvcache_fused
         """
         if attn_metadata is None:
             _ = torch.empty(
@@ -890,7 +968,7 @@ class IluMLAImpl(MLACommonImpl[MLACommonMetadata]):
 
         Returns True if marlin path was used, False to fall back to standard.
         """
-        if not envs.VLLM_MLA_CUSTOMIZE:
+        if not envs.VLLM_ILU_MLA_CUSTOMIZE:
             return False
 
         kv_b_proj_module = self.kv_b_proj
@@ -1117,31 +1195,43 @@ class IluMLAImpl(MLACommonImpl[MLACommonMetadata]):
                 dtype=q_nope.dtype,
                 device=q_nope.device,
             )
-            if self.use_int8_mla:
-                q_int8, q_scale = ops.quant_kv(q)
-                attn_out, softmax_lse = ixf_ops.vllm_paged_attention_mla_int8(
-                    o,
-                    q_int8,
-                    q_scale,
-                    kv_c_and_k_pe_cache,
-                    kv_c_and_k_pe_cache_scale,
-                    self.scale,
-                    decode_meta.block_table,
-                    decode_meta.seq_lens,
-                    max_decode_seq_len,
-                    return_softmax_lse=True,
+            # >>> ILU MODIFICATION >>>
+            # DCP warmup can shard a tiny dummy request across dcp_world_size
+            # ranks, leaving some ranks with all-zero seq_lens / max_context_len
+            # == 0. The ixformer vllm_paged_attention_mla(_int8) kernel divides by
+            # max_context_len internally and raises SIGFPE in that case. Short
+            # circuit: return zero attn_out and a neutral softmax_lse so the DCP
+            # collective (reduce_scatter on lse) still converges.
+            if max_decode_seq_len == 0:
+                attn_out = o
+                softmax_lse = torch.zeros(
+                    B,
+                    q.shape[1],
+                    dtype=torch.float32,
+                    device=o.device,
                 )
-            else:
-                attn_out, softmax_lse = ixf_ops.vllm_paged_attention_mla(
-                    output=o,
-                    query=q,
-                    kv_cache=kv_c_and_k_pe_cache,
-                    scale=self.scale,
-                    block_tables=decode_meta.block_table,
-                    context_lens=decode_meta.seq_lens,
-                    max_context_len=max_decode_seq_len,
-                    return_softmax_lse=True,
-                )
+                return attn_out, softmax_lse
+            # <<< ILU MODIFICATION <<<
+            # DCP + INT8 MLA is rejected at __init__ (vllm_cp_gather_cache, the
+            # prefill KV gather, only accepts fp16/bf16). This assert guards
+            # the DCP decode path: the int8 branch below is correct but
+            # unreachable until the prefill gather supports int8 KV cache.
+            # Re-enable by removing the __init__ guard + this assert together.
+            assert not self.use_int8_mla, (
+                "DCP + INT8 MLA decode path is unreachable: the combination "
+                "is rejected at __init__ because vllm_cp_gather_cache (prefill "
+                "KV gather) only accepts fp16/bf16 KV cache."
+            )
+            attn_out, softmax_lse = ixf_ops.flash_mla_with_kvcache(
+                output=o,
+                query=q,
+                kv_cache=kv_c_and_k_pe_cache,
+                scale=self.scale,
+                block_tables=decode_meta.block_table,
+                context_lens=decode_meta.seq_lens,
+                max_context_len=max_decode_seq_len,
+                return_softmax_lse=True,
+            )
             return attn_out, softmax_lse
 
         o = torch.empty(
@@ -1155,7 +1245,7 @@ class IluMLAImpl(MLACommonImpl[MLACommonMetadata]):
         if self.use_int8_mla:
             q = torch.cat([q_nope, q_pe], dim=-1)
             q_int8, q_scale = ops.quant_kv(q)
-            ixf_ops.vllm_paged_attention_mla_int8(
+            ixf_ops.flash_mla_with_kvcache_int8(
                 o,
                 q_int8,
                 q_scale,
@@ -1170,7 +1260,7 @@ class IluMLAImpl(MLACommonImpl[MLACommonMetadata]):
         else:
             if k_c_normed is None:
                 q = torch.cat([q_nope, q_pe.contiguous()], dim=-1)
-                ixf_ops.vllm_paged_attention_mla(
+                ixf_ops.flash_mla_with_kvcache(
                     output=o,
                     query=q,
                     kv_cache=kv_c_and_k_pe_cache,
@@ -1181,7 +1271,7 @@ class IluMLAImpl(MLACommonImpl[MLACommonMetadata]):
                     use_cuda_graph=getattr(decode_meta, "use_cuda_graph", False),
                 )
             else:
-                ixf_ops.vllm_paged_attention_mla_fused(
+                ixf_ops.flash_mla_with_kvcache_fused(
                     output=o,
                     q_nope=q_nope.contiguous(),
                     q_pe=q_pe.contiguous(),

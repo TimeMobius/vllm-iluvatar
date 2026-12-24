@@ -1,13 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Upstream reference: vLLM v0.27.1 (6e448d0),
-# vllm/v1/attention/backends/mla/prefill/flash_attn.py.
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 """Iluvatar mirror of vLLM MLA FlashAttention prefill backend.
 
 Corresponds to: vllm/v1/attention/backends/mla/prefill/flash_attn.py
 Target        : FlashAttnPrefillBackend._flash_attn_varlen_diff_headdims
-Baseline      : main_6e448d0
+Baseline      : v0.31.0 (db9527a468)
 Why           : the paired Iluvatar runtime ``flash_attn_varlen_func`` rejects
                 the community ``output_scale`` kwarg, while ILU MLA still needs
                 the V-dim padding behavior to stay outside community vLLM.
@@ -25,7 +21,7 @@ import inspect
 import torch
 import vllm.envs as envs
 from vllm.v1.attention.backends.mla.prefill.flash_attn import (
-    FA4_MLA_PREFILL_KERNEL,
+    _FA4_MLA_PREFILL_KERNEL,
 )
 from vllm.v1.attention.backends.mla.prefill.flash_attn import (
     FlashAttnPrefillBackend as CommunityFlashAttnPrefillBackend,
@@ -37,7 +33,7 @@ from vllm_iluvatar.ilu_patch import general_patch as p
 # FlashAttnPrefillBackend._flash_attn_varlen_diff_headdims (4-space method
 # indent), used as the drift anchor by the fingerprint guard.
 #
-# Baseline: main_b35ff5f7739e
+# Baseline: v0.31.0 (db9527a468)
 _FLASH_ATTN_VARLEN_DIFF_HEADDIMS_BASELINE = """\
     def _flash_attn_varlen_diff_headdims(
         self,
@@ -68,7 +64,7 @@ _FLASH_ATTN_VARLEN_DIFF_HEADDIMS_BASELINE = """\
         if envs.VLLM_BATCH_INVARIANT:
             kwargs["num_splits"] = 1
 
-        attn_out = FA4_MLA_PREFILL_KERNEL(
+        attn_out = _FA4_MLA_PREFILL_KERNEL(
             q=q,
             k=k,
             v=maybe_padded_v,
@@ -146,7 +142,7 @@ class FlashAttnPrefillBackend(CommunityFlashAttnPrefillBackend):
         if envs.VLLM_BATCH_INVARIANT:
             kwargs["num_splits"] = 1
 
-        attn_out = FA4_MLA_PREFILL_KERNEL(
+        attn_out = _FA4_MLA_PREFILL_KERNEL(
             q=q,
             k=k,
             v=maybe_padded_v,

@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MoE 计算与通信支持矩阵</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #fff; color: #253247; font: 15px/1.5 Arial, "PingFang SC", sans-serif; }
+    main { padding: 24px; }
+    h1 { margin: 0 0 8px; font-size: 24px; }
+    .intro, .notes { color: #536174; font-size: 14px; }
+    .intro { margin: 0 0 18px; }
+    .table-container { overflow-x: auto; }
+    table { width: 100%; min-width: 1200px; border-collapse: collapse; }
+    th, td { padding: 15px 12px; border: 1px solid #d6dce5; text-align: center; vertical-align: middle; }
+    thead th { background: #edf2f8; font-weight: 600; }
+    tbody th { font-weight: 600; white-space: nowrap; }
+    code { font: 13px/1.6 "SFMono-Regular", Consolas, monospace; }
+    .mode, .source { display: block; margin-top: 5px; color: #536174; }
+    .source { font-size: 13px; }
+    .models { text-align: left; font-size: 14px; }
+    .section-start > * { border-top: 3px solid #9cacc3; }
+    .status { font-size: 24px; font-weight: 600; }
+    .yes { color: #16803c; }
+    .no { color: #b42318; }
+    .unknown { color: #737d8a; }
+    .legend { display: flex; gap: 32px; margin-top: 16px; font-size: 14px; }
+    .legend .status { font-size: 18px; vertical-align: middle; }
+    .notes { margin: 10px 0 0; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>MoE 计算与通信支持矩阵</h1>
+    <p class="intro">原始 MXFP4 / block-FP8 → 配对 Loader → compute 运行权重 · 模型验证范围更新于 2026-11-26</p>
+    <div class="table-container">
+      <table aria-label="MoE 计算与通信支持矩阵">
+        <thead><tr><th scope="col">架构</th><th scope="col">MoE Method / 源格式</th><th scope="col">计算 backend / mode</th><th scope="col">AG/RS</th><th scope="col">Hybrid LL<br>/ NVSM</th><th scope="col">验证模型 / 范围</th></tr></thead>
+        <tbody>
+<tr><th scope="row">ivcore11 / 150</th><td><code>IluMxfp4MoEMethod</code><span class="source">MXFP4 源权重</span></td><td>IxInfer W4A8 NN（默认）<code class="mode">ixinfer_w4a8_nn_v2</code></td><td><span class="status yes" aria-label="已验证模型组合">✓</span></td><td><span class="status yes" aria-label="已验证模型组合">✓</span></td><td class="models">DeepSeek V4.1</td></tr>
+<tr><th scope="row">ivcore11 / 150</th><td><code>IluMxfp4MoEMethod</code><span class="source">MXFP4 源权重</span></td><td>IxInfer W4A8 TN<code class="mode">ixinfer_w4a8_tn_v2</code></td><td><span class="status yes" aria-label="已验证模型组合">✓</span></td><td><span class="status yes" aria-label="已验证模型组合">✓</span></td><td class="models">DeepSeek V4.1</td></tr>
+<tr><th scope="row">ivcore30 / 300</th><td><code>IluMxfp4MoEMethod</code><span class="source">MXFP4 源权重</span></td><td>IxMM FP4FP8（默认）<code class="mode">ixmm_fp4fp8</code></td><td><span class="status yes" aria-label="已验证模型组合">✓</span></td><td><span class="status unknown" aria-label="未完成模型验证">—</span></td><td class="models">DeepSeek V4.1</td></tr>
+<tr><th scope="row">ivcore30 / 300</th><td><code>IluMxfp4MoEMethod</code><span class="source">MXFP4 源权重</span></td><td>IxMM MXFP4 × FP8<code class="mode">ixmm_mxfp4fp8</code></td><td><span class="status yes" aria-label="已验证模型组合">✓</span></td><td><span class="status unknown" aria-label="未完成模型验证">—</span></td><td class="models">DeepSeek-V4.1-Flash<br>TP2×DP4+EP8</td></tr>
+<tr><th scope="row">ivcore30 / 300</th><td><code>IluMxfp4MoEMethod</code><span class="source">MXFP4 源权重</span></td><td>IxMM W4A8 NN<code class="mode">ixmm_w4a8_nn</code></td><td><span class="status yes" aria-label="已验证模型组合">✓</span></td><td><span class="status unknown" aria-label="未完成模型验证">—</span></td><td class="models">DeepSeek V4.1</td></tr>
+<tr class="section-start"><th scope="row">ivcore11 / 150</th><td><code>IluFp8MoEMethod</code><span class="source">block-FP8 源权重</span></td><td>IxInfer W4A8 NN（默认）<code class="mode">ixinfer_w4a8_nn_v2</code></td><td><span class="status yes" aria-label="已验证模型组合">✓</span></td><td><span class="status unknown" aria-label="未完成模型验证">—</span></td><td class="models">Hy4 Flash · DP16+EP / DFly5<br>GLM-5.3-Flash · PP8 Prefill / TP8 GSM8K</td></tr>
+<tr><th scope="row">ivcore11 / 150</th><td><code>IluFp8MoEMethod</code><span class="source">block-FP8 源权重</span></td><td>IxMM W4A8 NN（Decode 推荐）<code class="mode">ixmm_w4a8_nn</code></td><td><span class="status yes" aria-label="已验证模型组合">✓</span></td><td><span class="status no" aria-label="不支持">✗</span></td><td class="models">GLM-5.3-Flash · TP2×DP8+EP16 / MTP5</td></tr>
+<tr><th scope="row">ivcore11 / 150</th><td><code>IluFp8MoEMethod</code><span class="source">block-FP8 源权重</span></td><td>IxInfer W4A8 NN v1（可选）<code class="mode">ixinfer_w4a8_nn_v1</code></td><td><span class="status yes" aria-label="已验证模型组合">✓</span></td><td><span class="status no" aria-label="不支持">✗</span></td><td class="models">GLM-5.3-Flash · TP2×DP8+EP16 / MTP5</td></tr>
+<tr><th scope="row">ivcore11 / 150</th><td><code>IluFp8MoEMethod</code><span class="source">block-FP8 源权重</span></td><td>IxInfer W4A8 TN<code class="mode">ixinfer_w4a8_tn_v2</code></td><td><span class="status unknown" aria-label="未完成模型验证">—</span></td><td><span class="status unknown" aria-label="未完成模型验证">—</span></td><td class="models">仅转换 / compute 设备测试</td></tr>
+<tr><th scope="row">ivcore30 / 300</th><td><code>IluFp8MoEMethod</code><span class="source">block-FP8 源权重</span></td><td>IxMM FP4FP8（默认）<code class="mode">ixmm_fp4fp8</code></td><td><span class="status yes" aria-label="已验证模型组合">✓</span></td><td><span class="status unknown" aria-label="未完成模型验证">—</span></td><td class="models">Hy4 Flash · DP16+EP / DFly5<br>GLM-5.2-FP8 · TP2×DP4/DP8+EP / MTP3</td></tr>
+<tr><th scope="row">ivcore30 / 300</th><td><code>IluFp8MoEMethod</code><span class="source">block-FP8 源权重</span></td><td>IxMM W4A8 NN<code class="mode">ixmm_w4a8_nn</code></td><td><span class="status yes" aria-label="已验证模型组合">✓</span></td><td><span class="status unknown" aria-label="未完成模型验证">—</span></td><td class="models">GLM-5.2 · PP4×PCP4 / DP16+EP / TP2×DP4+EP8</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="legend" aria-label="符号说明">
+      <span><span class="status yes">✓</span> 已验证的模型组合</span>
+      <span><span class="status no">✗</span> 不支持</span>
+      <span><span class="status unknown">—</span> 尚未完成该组合的模型验证</span>
+    </div>
+    <p class="notes">“默认”仅指计算 mode；模型验证不自动扩展到其他模型或通信组合。150 的 FP8 → IxInfer TN 已完成设备测试。</p>
+    <p class="notes">BI150: ixmm_w4a8_nn supports block-FP8. ixinfer_w4a8_nn_v1 supports block-FP8, MXFP4 and MXFP8; it requires expert tp_size=1 and at least two local experts. Both modes use Standard experts.</p>
+    <p class="notes">Hy4 Flash 双架构另覆盖 PP8×TP1/TP2 与全量 GSM8K；GLM-5.3-Flash 150 已完成 PP8 Prefill、TP2×DP8+EP16 Decode 与全量 GSM8K 验收；详细条件与依据见正文 §8。</p>
+  </main>
+</body>
+</html>

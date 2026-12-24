@@ -57,9 +57,12 @@ def _clear_env() -> None:
 def _default_flags() -> None:
     _clear_env()
     os.environ["RWKV7_USE_FUSED_LN_SHIFT"] = "0"
-    # Keep this check on the original B>4 vendor-A fallback; the packed
-    # LoRA-A path has a separate check (rwkv7_gpu_lora_packed_check.py).
+    # Keep this check on the original B>4 vendor-A fallback; the packed and
+    # fused large-batch paths have separate checks
+    # (rwkv7_gpu_lora_packed_check.py / rwkv7_gpu_lora_large_check.py), and on
+    # torch 2.13 the fused sigmoid may differ by one bf16 ulp on rare ties.
     os.environ["RWKV7_USE_PACKED_LORA_A_LARGE_BATCH"] = "0"
+    os.environ["RWKV7_USE_FUSED_LORA_LARGE_BATCH"] = "0"
 
 
 def _off_flags() -> None:
@@ -69,6 +72,7 @@ def _off_flags() -> None:
     os.environ["RWKV7_USE_FUSED_STATE"] = "0"
     os.environ["RWKV7_USE_FUSED_LN_SHIFT"] = "0"
     os.environ["RWKV7_USE_PACKED_LORA_A_LARGE_BATCH"] = "0"
+    os.environ["RWKV7_USE_FUSED_LORA_LARGE_BATCH"] = "0"
 
 
 def _maxdiff(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -84,6 +88,9 @@ def _state_maxdiff(sa, sb) -> float:
 
 
 def test_model_gate_and_state_parity() -> None:
+    # Gate/fallback bitwise checks isolate the B<=4 fused paths; the large
+    # batch fused sigmoid has its own check (and rare 1-ulp ties on torch 2.13).
+    os.environ["RWKV7_USE_FUSED_LORA_LARGE_BATCH"] = "0"
     torch.manual_seed(0)
     torch.cuda.manual_seed_all(0)
     model, vc, _ = fg._build_bf16_model()

@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: Apache-2.0
+"""V2 sampling from compact BF16 nucleus distributions on MR and CQ."""
+
+from __future__ import annotations
+
+import numpy as np
+import torch
+from ixformer.inference.backend_registry import current_cuda_arch
+from vllm.config.model import PROCESSED_LOGPROBS_MODES
+from vllm.distributed import get_tp_group
+from vllm.logger import init_logger
+from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
+
+from vllm_iluvatar.v1.sample.ops.top_p_common import can_skip_logits_processors
+
+logger = init_logger("vllm.iluvatar.top_p_summary")
+
+try:
+    from ixformer.inference.functions.ops.sampling.float.top_p_summary import (  # noqa: F401
+        sample_top_p_summary,
+        top_p_summary,
+        top_p_summary_buffers,
+    )
+    _HAS_IXF_TOP_P_SUMMARY = True
+except ImportError:
+    # Older ixformer builds (CoreX 5.0/5.1 daily) lack the compact sampling
+    # primitives; vLLM's upstream sampler remains the fallback.
+    _HAS_IXF_TOP_P_SUMMARY = False
+
+
+def eligible(sampler, logits, idx_mapping_np, *, return_logprobs=False):
+    if (
+        not _HAS_IXF_TOP_P_SUMMARY
+        or current_cuda_arch() not in ("ivcore11", "ivcore30")
+        or not getattr(sampler, "_ilu_summary_replicated_batch", False)
+        or sampler.use_fp64_gumbel
+        or sampler.return_sampling_mask
+        or not logits.is_cuda
+        or logits.dtype != torch.bfloat16
+        or logits.ndim != 2
+        or not 0 < logits.shape[0] <= 65535
+        or not 0 < logits.shape[1] <= 1048576
+        or not logits.is_contiguous()
+        or idx_mapping_np.size == 0
+        or (return_logprobs and sampler.logprobs_mode in PROCESSED_LOGPROBS_MODES)
+    ):
+        return False
+    if not can_skip_logits_processors(sampler, idx_mapping_np):
+        return False
+    s = sampler.sampling_states
+    # Keep explicitly seeded rows on the upstream RNG path across batches.
+    if s.any_explicit_seed(idx_mapping_np):
+        return False
+    t, p = s.temperature.np[idx_mapping_np], s.top_p.np[idx_mapping_np]
+    return bool(
+        np.all(np.isfinite(t) & (t >= 0))
+        and np.all(np.isfinite(p) & (p > 0) & (p <= 1))
+        and np.all(s.min_p.np[idx_mapping_np] == 0)
+        and np.all(s.top_k.np[idx_mapping_np] == s.vocab_size)
+    )
+
+
+def verify_eligible(verifier, logits, draft_logits, idx_mapping_np):
+    if (
+        draft_logits is not None
+        or verifier.watermark_key is not None
+        or verifier.use_block_verification
+        or verifier.synthetic_conditional_rates is not None
+        or not 0 <= verifier.num_speculative_steps < 256
+    ):
+        return False
+    sampler = verifier.sampler
+    return eligible(
+        sampler,
+        logits,
+        idx_mapping_np,
+        return_logprobs=(
+            sampler.sampling_states.max_num_logprobs(idx_mapping_np) != NO_LOGPROBS
+        ),
+    )
+
+
+def sample_summary(sampler, logits, mapping, cu, draft, positions, width):
+    from ixformer.inference.functions.ops.sampling.float.top_p_summary import (
+        sample_top_p_summary,
+        top_p_summary,
+        top_p_summary_buffers,
+    )
+
+    group = get_tp_group()
+    requests = cu.numel() - 1
+    # Outputs must own their storage: upstream may retain several request chunks.
+    sampled = torch.empty((requests, width), device=logits.device, dtype=torch.int64)
+    counts = torch.empty(requests, device=logits.device, dtype=torch.int32)
+    if group.rank_in_group == 0:
+        n, v = logits.shape
+        cache = getattr(sampler, "_ilu_summary_buffers", None)
+        if cache is None or cache[0] < n or cache[1] != v or cache[2] != logits.device:
+            capacity = max(n, cache[0] if cache and cache[1] == v else 0)
+            output, work = top_p_summary_buffers(capacity, v, logits.device)
+            cache = (capacity, v, logits.device, output, work)
+            sampler._ilu_summary_buffers = cache
+        summary = tuple(x[:n] for x in cache[3])
+        scratch = tuple(x[:n] for x in cache[4])
+        states = sampler.sampling_states
+        top_p_summary(
+            logits, states.temperature.gpu, states.top_p.gpu, mapping, summary, scratch
+        )
+        sample_top_p_summary(
+            logits,
+            states.temperature.gpu,
+            states.seeds.gpu,
+            mapping,
+            cu,
+            draft,
+            positions,
+            summary,
+            width,
+            output=(sampled, counts),
+        )
+    # Weighted FP32 histogram atomics need not reproduce the exact reduction
+    # order on TP peers. One owner plus tiny broadcasts guarantees identical
+    # accepted prefixes/state updates on every peer. Batch-sharded sampling is
+    # deliberately gated out: its TP ranks own different request batches.
+    group.broadcast(sampled, src=0)
+    group.broadcast(counts, src=0)
+    if not getattr(sampler, "_ilu_summary_logged", False):
+        logger.info("Using compact BF16 top-p sampling and one-hot verification")
+        sampler._ilu_summary_logged = True
+    return sampled, counts

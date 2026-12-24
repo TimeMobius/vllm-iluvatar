@@ -12,25 +12,107 @@
 
 ## [Unreleased]
 
-### Added (Unreleased)
+### Added
 
-- 新增 vLLM 与 Iluvatar CoreX 联合标识图片。
-- 新增 Apache-2.0 许可证文件及项目许可证声明。
+- 新增多阶段 `Dockerfile` 与 `scripts/build_image.sh`:从源码构建整链路(ixinfer/ixformer/vllm 按 pin 克隆编译 + 本仓库插件),产出 CoreX 运行时镜像,并按仓库地址 + 打包日期打 tag。
+- 新增《如何搭建 vllm-iluvatar 开发环境》开发文档。
+- 新增 `LICENSE`(Apache-2.0)与项目 logo;`pyproject.toml` 声明 `license` 字段。
+- 新增 DeepSeek-V4 Flash FP8 的 DSpark draft model，以及 KV cache 跨距校验。
+- 新增 DeepSeek-V4 Flash 社区 block-outermost KV 布局 CPU 回归测试。
+- 将 DeepSeek-V4 / V4.1 插件适配到 vLLM 0.31，并打通 sparse SWA
+  bounded replay（`replay_start`）。
+- DeepSeek-V4 FP8 原生 MXFP4（f4f8）routed experts 在
+  `VLLM_ILU_DECODE_EP_BACKEND=deepep_low_latency` 且配置 backend 不是
+  `deepep_low_latency` 时走 batched DP+EP：`IluMxfp4MoEMethod` 返回
+  `mxfp4_w4a8` quant config，`select_gemm_impl` 复用
+  `IluMoEBatchedExpertsFp8`，并在 `silu`/`swiglu` 缺少正的
+  `swiglu_limit` 或权重不是 ixmm 布局时直接报错。把
+  `--all2all_backend` 本身配成 `deepep_low_latency` 不会走这条实现。
+- `IluDeepseekV4Fp8MoE` 保留 feat 上的 decode-only 低延迟入口：非 W4A8
+  且实现了 `select_gemm_impl` 的方法（含原生 MXFP4）在
+  `VLLM_ILU_DECODE_EP_BACKEND=deepep_low_latency` 且所有 rank 都是 decode
+  时走 `forward_dp_ep_deep_ep`。Prefill 仍走社区 runner。转换后的 W4A8
+  仍在整个 DP+EP step 上走 `forward_dp_ep`。纯低延迟 decode 的数值结果
+  尚未覆盖。
 
 ### Removed
 
-- 移除 vLLM、ixformer 私有源码子模块及其开发构建脚本。
-- 移除私有依赖提交信息和文档中的内部仓库链接；运行依赖由 CoreX 环境提供。
+- 移除 `OptNixlConnector`（`vllm_iluvatar/distributed/kv_transfer/kv_connector/v1/opt_nixl/`）及其专属环境变量 `VLLM_ILU_NIXL_SCHEDULER_ADDR`、`VLLM_ILU_NIXL_FORCE_PER_RANK_SEND` 与 `VLLM_ILU_NIXL_UCX_PROVIDER`；PD 场景请改用 `IluNixlPushConnector` / `IluNixlPullConnector` / `IluNixlConnector`。
+- 移除已弃用且不再参与推理的环境变量 `VLLM_ILU_MIX_QUANTIZATION_TYPE`
+  （含旧名 `VLLM_MIX_QUANTIZATION_TYPE`）、`VLLM_ILU_DS4_MQA_QUANT_TYPE`、
+  `VLLM_ILU_NIXL_HOST_DTYPE`、`VLLM_ILU_NIXL_WRITE_USE_HOST_BUFFER` 和
+  `VLLM_ILU_NIXL_DS32_QUANT_AFTER_TRANSFER`。请从启动脚本和部署配置中删除这些变量，
+  无需替代配置。继续设置会触发未知环境变量告警，开启严格环境校验时会导致启动失败。
+- 移除 `third_party/ixformer`、`third_party/vllm` 两个 submodule、`.gitmodules` 及仅用于驱动 submodule 构建的 `scripts/build_third_party.sh`;ixformer / vllm 的锁定 commit 改由根目录 `Dockerfile` 的构建参数(`IXFORMER_COMMIT` / `VLLM_COMMIT`)管理。
 
 ### Changed
 
-- 简化 README，更新独立插件的安装和开发说明。
+- DSV4.1 的非均匀 PP CPU Offloading 优化改为显式开启。使用该优化时需设置 `VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED=1`，并配置 PP > 1 和 `OffloadingConnector`（可作为 `MultiConnector` 子项）。未设置或设为 `0` 时沿用上游容量规划，不影响 Indexer scale 显存预留。
 
+- 插件环境变量统一到 typed reader（`is_set` 与 reader 对齐）。
+- **(迁移)** `apply()` 之后 `vllm_iluvatar.envs.X` 走社区 `vllm.envs`；服务
+  `enable_envs_cache()` 后 **`envs.X` 冻结**（再改 OS env 不生效）。`is_set(name)`
+  仍是 live「OS 上有没有非空」，与值缓存无关；冻结后再改 env 可能导致
+  `is_set` 与 `envs.X` 不一致，服务起来后不要改这些变量。
+- `_bool/_int/_float/_str_reader` 支持 opt-in ``default=None``：未设置或空白时返回
+  `None`（三态/可选）。默认值不变；值解析见下条。
+- **(迁移)** 空/空白 = 未设置（回默认），不再当 False。旧写法 `export VLLM_ILU_X=`
+  对默认开启的开关无效，请改成 `=0` / `=false` / `=off`。布尔接受
+  `1/true/yes/on/y` 与 `0/false/no/off/n`；以前 call site 只认字面 `1` 的脚本
+  （如 `TOP_P_BF16_SORT=true`）现在会按字面生效。`VLLM_ILU_V41_DISABLE_ENGRAM`
+  从「非 `0` 即禁用」改为布尔解析：`=false`/`=off` 不再禁用 Engram。
+- **(迁移)** NIXL 去掉内置 lab 默认地址。PD 必须显式设置
+  `VLLM_ILU_NIXL_PROXY_ADDR`（或 `IXLLM_ADDR_PD`）；建议同时设
+  `VLLM_ILU_NIXL_SERVER_ADDR`。`opt_nixl` 启动时缺 PROXY 直接 `ValueError`，
+  缺 SERVER 在 scheduler 打一次 warning（不再拖到首个请求才失败）。
+- `VLLM_ILU_V41_REMOTE_REPLAY_ALIGN2` 默认开启；`opt_nixl` 与 push/pull 共用
+  `is_dsv41_config` + 同一套 gate：显式 `0` 可关掉。P/D 两侧需同时升级或同时设置。
+- Mooncake / live indexer 共用 `indexer_kv_dtype_for_config()`：按
+  `architectures`∈`GLM5NEXT_ARCHS` 选 GLM5Next 解析器，否则走
+  `indexer_kv_dtype()`（默认 `fp8`）。`VLLM_ILU_INDEXER_KV_DTYPE` 主要是
+  GLM5Next 开关；显式设置时 V4.1/DS4 路径也会认。升级后 namespace 可能变化，
+  旧 cache 会 miss。
+- **(迁移)** `VLLM_ILU_CUDA_MEM_FRACTION=0` 恢复为非法（须 `(0, 1]`）；未设置仍为不限。
+- **(迁移)** `VLLM_ILU_V41_PREFILL_FUSED_Q` 不再代表有效 fused-Q 开关（默认 False）；
+  请读 `VLLM_ILU_V41_FUSED_Q_QUANT`（默认 ON，仍 OR 旧 PREFILL 名）。
+- **(迁移)** 旧名 `ILU_GLM5_PROFILE` 不再读取；请改用 `VLLM_ILU_GLM5_PROFILE`。
+- 注册 Mooncake/KV-event 变量：`VLLM_ILU_MOONCAKE_AUTO_KV_EVENTS`、
+  `..._ENDPOINT`、`..._TOPIC`、`VLLM_ILU_KV_POOL_METRICS_URL`、
+  `VLLM_ILU_KV_OFFLOAD_SHARED`。
+- 量化模块按职责重新组织:`configs/`(checkpoint 配置)、`backends/`(执行
+  实现)、`ilu_runtime/`(runtime 配置驱动的加载期量化)、`conversions/`(格式转换)、`common/`。顶层
+  `ilu_*.py` 不再逐个自动发现,改由 `_registration.py` 按依赖顺序显式导入。
+  对外注册的量化方法名与行为不变。
+- **(不兼容)** 四个 online 量化方法改名,`additional_config` 中的
+  `iluvatar.method` 需同步更新:`IluFp8ToW4A8NNMoEMethod` →
+  `IluFp8ToW4A8NNOnlineMoEMethod`、`IluFp8ToW8A8Int8LinearMethod` →
+  `IluFp8ToW8A8Int8OnlineLinearMethod`、`IluMxfp4ToW4A8TNMoEMethod` →
+  `IluMxfp4ToW4A8TNOnlineMoEMethod`、`IluNativeToW8A8Int8LinearMethod` →
+  `IluNativeToW8A8Int8OnlineLinearMethod`。旧名字不再解析,沿用旧名的配置
+  会在启动时报错并列出当前已注册的方法名。
+- 面向开源:README 精简为公开版(logo/badge/License 小节);清理 guide 文档中的内部引用(私有数据路径改为 `/path/to/model`、移除内部 bitbucket commit 链接)。
 - GLM / DeepSeek-V4 MoE 构造改为社区 `FusedMoEFactory`（0.27 去掉 `FusedMoE` 导出）。
 - `IluMultiHeadLatentAttentionWrapper.__init__` 增加
   `non_causal_multi_token_decode` 与
   `allow_short_prefill_indexer_scoring_skip`，满足 OOT 前缀签名检查。
 - `IluCommunicator` 接受并转发 `use_all2all`，对齐 0.27 `GroupCoordinator`。
+- DeepSeek-V4 Flash FP8 KV spec 显式提供 `state_content_bytes=584`，适配
+  vLLM 0.30 的 `AttentionSpec` 页宽计算，并保留社区 KV cache 分组、准入和
+  block-outermost 分配。
+- `version.json` 版本与依赖窗口改为 0.31；ixformer / vllm 锁定 commit 改由
+  `Dockerfile` 的 `IXFORMER_COMMIT` / `VLLM_COMMIT` 管理。ixformer pin 跟随
+  `master@573eda3f`（已包含 V4.1 `739abab2`）。
+
+### Fixed
+
+- 兼容 CoreX Triton 3.2 缺少的 `triton.knobs`、`tl.mul`、Gluon 和
+  `core._aggregate` 等接口，并镜像修复 penalties/rejection kernel 不支持的
+  Triton 语法。
+- DeepSeek-V4 Flash FP8 sparse MLA 使用 ixformer a64 gather，修复单层 KV
+  cache 跨距超过 4 GiB 时的 32 位 per-lane 地址截断。
+- `VLLM_ILU_DISABLE_DEEPEP=1` 时低延迟 all2all 不再要求安装 `deep_ep`：
+  基类断言放行，RDMA size hint 跳过，`deep_ep` 仅在构造真实 Buffer 时
+  导入。high-throughput 路径仍依赖该包。
 
 ## [0.26.0] - 2026-08-27
 

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -135,7 +135,7 @@ def _install_fake_ixformer(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
     def fake_quant_q(x):
         return x, torch.ones((), dtype=torch.float32, device=x.device)
 
-    def fake_ixinfer_flash_attn_unpad_int8_vf16(
+    def fake_flash_attn_unpad_int8_vf16(
         q,
         k,
         v,
@@ -152,9 +152,9 @@ def _install_fake_ixformer(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
 
     vllm_flash_attn.flash_attn_varlen_func = fake_flash_attn_varlen_func
     sageattention.sageattn_allint8 = fake_sageattn_allint8
-    sageattention.ixinfer_flash_attn_unpad_int8_vf16 = (
-        fake_ixinfer_flash_attn_unpad_int8_vf16
-    )
+    # ixformer 3817cf75: ixinfer_flash_attn_unpad_int8_vf16 改名
+    # flash_attn_unpad_int8_vf16（mm_encoder_attention.py 同步）。
+    sageattention.flash_attn_unpad_int8_vf16 = fake_flash_attn_unpad_int8_vf16
     sageattention_core.quant_q = fake_quant_q
 
     monkeypatch.setitem(sys.modules, "ixformer", ixformer)
@@ -171,6 +171,103 @@ def _install_fake_ixformer(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
         sageattention_core,
     )
     return calls
+
+
+@pytest.mark.parametrize("inference", [False, True])
+def test_forward_fa_reads_updated_max_seqlen(monkeypatch, inference):
+    attn = _make_attn(monkeypatch=monkeypatch)
+    observed = []
+
+    def record_max_seqlen(self, q, k, v, *args):
+        observed.append(args[-2:])
+        return q
+
+    monkeypatch.setattr(
+        ilu_mm.IluMMEncoderAttention, "_forward_fa_bf16", record_max_seqlen
+    )
+    q = torch.zeros(1, 9, attn.num_heads, attn.head_size)
+    with torch.inference_mode(inference):
+        max_seqlen = torch.tensor(7)
+        cu_seqlens = torch.tensor([0, 7])
+        attn._forward_fa(q, q, q, cu_seqlens, max_seqlen)
+        max_seqlen.fill_(9)
+        cu_seqlens[-1] = 9
+        attn._forward_fa(q, q, q, cu_seqlens, max_seqlen)
+    assert observed == [(7, 7), (9, 9)]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_qwen_producer_converts_current_flash_attention_length(monkeypatch):
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    from vllm_iluvatar.ilu_patch.general_patches.models.qwen3_omni.patch_qwen3_omni_encoder_seqlen import (
+        _convert_at_producer,
+    )
+
+    class Encoder:
+        def compute_attn_mask_seqlen(self, cu_seqlens):
+            return (cu_seqlens[1:] - cu_seqlens[:-1]).max()
+
+    _convert_at_producer(Encoder, "layers", "self_attn")
+    encoder = Encoder()
+    attn = _make_attn(monkeypatch=monkeypatch)
+    attn.attn_backend = AttentionBackendEnum.FLASH_ATTN
+    encoder.layers = [SimpleNamespace(self_attn=SimpleNamespace(attn=attn))]
+    cu_seqlens = torch.tensor([0, 7], device="cuda")
+    assert type(encoder.compute_attn_mask_seqlen(cu_seqlens)) is int
+    assert encoder.compute_attn_mask_seqlen(cu_seqlens) == 7
+    cu_seqlens[-1] = 9
+    assert encoder.compute_attn_mask_seqlen(cu_seqlens) == 9
+
+    attn.attn_backend = AttentionBackendEnum.TRITON_ATTN
+    assert isinstance(encoder.compute_attn_mask_seqlen(cu_seqlens), torch.Tensor)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("inference", [False, True])
+def test_shared_encoder_max_seqlen_reads_once_per_forward(monkeypatch, inference):
+    from vllm_iluvatar.ilu_patch.general_patches.models.patch_mm_encoder_seqlen import (
+        _scope_encoder_forward,
+    )
+
+    attn = _make_attn(monkeypatch=monkeypatch)
+    lengths = []
+
+    def record_max_seqlen(self, q, k, v, *args):
+        lengths.append(args[-2:])
+        return q
+
+    monkeypatch.setattr(
+        ilu_mm.IluMMEncoderAttention, "_forward_fa_bf16", record_max_seqlen
+    )
+
+    class Encoder:
+        def forward(self, q, cu_seqlens, max_seqlen):
+            for _ in range(3):
+                attn._forward_fa(q, q, q, cu_seqlens, max_seqlen)
+
+    _scope_encoder_forward(Encoder)
+    encoder = Encoder()
+    q = torch.zeros(1, 9, attn.num_heads, attn.head_size, device="cuda")
+    with torch.inference_mode(inference):
+        max_seqlen = torch.tensor(7, device="cuda")
+        cu_seqlens = torch.tensor([0, 7], device="cuda")
+        reads = []
+        original_item = torch.Tensor.item
+
+        def record_read(value):
+            if value is max_seqlen:
+                reads.append(None)
+            return original_item(value)
+
+        monkeypatch.setattr(torch.Tensor, "item", record_read)
+        encoder.forward(q, cu_seqlens, max_seqlen)
+        max_seqlen.fill_(9)
+        cu_seqlens[-1] = 9
+        encoder.forward(q, cu_seqlens, max_seqlen)
+
+    assert lengths == [(7, 7)] * 3 + [(9, 9)] * 3
+    assert len(reads) == 2
 
 
 @pytest.mark.parametrize("opt_level", [0, 1, 2])
@@ -190,6 +287,7 @@ def test_forward_fa_matches_torch_attention_with_head_padding(
     expected = _reference_attention(query, key, value, attn.scale)
     torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-6)
     assert output.shape == expected.shape
+    assert output.is_contiguous()
     assert calls == {
         "bf16": int(opt_level == 0),
         "all_int8": int(opt_level == 1),

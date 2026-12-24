@@ -1,7 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# Upstream reference: vLLM v0.27.1 (6e448d0),
-# vllm/models/deepseek_v32/nvidia/mtp.py.
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Iluvatar DeepSeek V3.2 MTP draft model implementation."""
 
@@ -46,6 +43,10 @@ from vllm.model_executor.models.utils import (
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
+from vllm_iluvatar.v1.attention.backends.mla.hisparse_helper import (
+    make_hisparse_index_group_builder,
+)
+
 from .model import IluDeepseekV32DecoderLayer
 
 
@@ -67,6 +68,9 @@ class IluDeepseekV32MultiTokenPredictorLayer(nn.Module):
             dtype=torch.int32,
             device=current_platform.device_type,
         )
+        index_group_builder = make_hisparse_index_group_builder(
+            vllm_config, topk_indices_buffer
+        )
         self.shared_head = SharedHead(
             config=config, prefix=prefix, quant_config=quant_config
         )
@@ -75,6 +79,7 @@ class IluDeepseekV32MultiTokenPredictorLayer(nn.Module):
             prefix,
             config=config,
             topk_indices_buffer=topk_indices_buffer,
+            index_group_builder=index_group_builder,
         )
 
     def forward(

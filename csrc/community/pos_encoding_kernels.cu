@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-// Upstream reference: vLLM v0.27.1 (6e448d0),
-// csrc/libtorch_stable/pos_encoding_kernels.cu.
-// Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 //
 // torch.ops._C.rotary_embedding -- vLLM community signature
 //   rotary_embedding(Tensor positions, Tensor! query, Tensor!? key,

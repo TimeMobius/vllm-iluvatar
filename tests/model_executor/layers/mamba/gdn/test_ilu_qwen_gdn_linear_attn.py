@@ -19,8 +19,12 @@ import vllm_iluvatar.ilu_register as ilu_register
 PREFIX = "model.layers.0.linear_attn"
 NUM_K_HEADS = 2
 NUM_V_HEADS = 2
-HEAD_K_DIM = 16
-HEAD_V_DIM = 16
+# ixinfer's chunked GDN kernel requires d_qk = d_v = 128 (see
+# ixinfer.h @par Chunked implementation) and 64-byte Q/K/V pointer alignment
+# (bf16 head_dim 16 -> 32-byte rows, unaligned). Use the real-model head_dim
+# 128 so the live-kernel test path actually exercises a supported config.
+HEAD_K_DIM = 128
+HEAD_V_DIM = 128
 KEY_DIM = NUM_K_HEADS * HEAD_K_DIM
 VALUE_DIM = NUM_V_HEADS * HEAD_V_DIM
 CONV_DIM = 2 * KEY_DIM + VALUE_DIM
@@ -113,9 +117,7 @@ def test_ilu_chunk_gated_delta_rule_registers_and_forces_plugin_native(monkeypat
         calls.append(kwargs)
         return "plugin-output"
 
-    fake_chunk_module = ModuleType(
-        "vllm_iluvatar.third_party.flash_linear_attention.ops.chunk"
-    )
+    fake_chunk_module = ModuleType("vllm.third_party.flash_linear_attention.ops.chunk")
     fake_chunk_module.chunk_gated_delta_rule = fake_chunk_gated_delta_rule
     monkeypatch.setitem(sys.modules, fake_chunk_module.__name__, fake_chunk_module)
 
@@ -375,6 +377,10 @@ def _build_gdn_layer(
             name,
             MethodType(getattr(attention_cls, name), layer),
         )
+    # _qwen38_kernel is ILU-only; the community class does not define it, so
+    # bind it conditionally (the plugin _forward_core calls self._qwen38_kernel()).
+    if hasattr(attention_cls, "_qwen38_kernel"):
+        layer._qwen38_kernel = MethodType(attention_cls._qwen38_kernel, layer)
     return layer
 
 

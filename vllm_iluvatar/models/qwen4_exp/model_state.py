@@ -21,13 +21,12 @@ from typing import Any
 
 import torch
 import torch.nn as nn
-from ixformer.inference.functions.qwen38 import (
+from ixformer.inference.functions.models.qwen3_next import (
     build_mamba_align_layout,
     qwen_mamba_align_advance,
     qwen_mamba_align_postcopy,
     qwen_mamba_align_precopy,
 )
-
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
@@ -87,6 +86,9 @@ class Qwen4ExpModelState(MambaHybridModelState):
         )
         self.ple_layers = _find_ple_layers(model)
         self.ple = self.ple_layers[0] if self.ple_layers else None
+        self._ple_start_buf = torch.zeros(
+            self.max_num_reqs, device=self.device, dtype=torch.long
+        )
         self._ple_state_indices_ready = False
         if self.ple is None:
             logger.info_once(
@@ -108,8 +110,11 @@ class Qwen4ExpModelState(MambaHybridModelState):
         )
         # Rows are dense PLE-host rows, not all Mamba groups. This makes the
         # buffer size knowable before KV groups are initialized for capture.
+        shape = (len(self.ple_layers), self.max_num_reqs)
+        if self._align_mode and vllm_config.num_speculative_tokens:
+            shape += (1 + vllm_config.num_speculative_tokens,)
         self._ple_idx_buf = torch.full(
-            (len(self.ple_layers), self.max_num_reqs),
+            shape,
             NULL_BLOCK_ID,
             dtype=torch.int32,
             device=device,
@@ -134,18 +139,49 @@ class Qwen4ExpModelState(MambaHybridModelState):
             for module in model.modules()
             if type(module).__name__ == "QSAIndexer"
         ]
+        # The MTP drafter is loaded before this state is built, but it is not
+        # a child of the target module. Its attention owner sits in the static
+        # forward context; share this carry so the draft indexer sees the
+        # state_indices the target forward writes on the same object.
+        seen = {id(module) for module in indexers}
+        static_context = self.vllm_config.compilation_config.static_forward_context
+        for module in static_context.values():
+            indexer = getattr(module, "indexer", None)
+            if type(indexer).__name__ == "QSAIndexer" and id(indexer) not in seen:
+                indexers.append(indexer)
+                seen.add(id(indexer))
         if not indexers:
             return None
         head_dims = {int(indexer.index_head_dim) for indexer in indexers}
-        assert (
-            len(head_dims) == 1
-        ), f"Qwen4Exp QSA layers must share one indexer head dim, got {head_dims}"
+        assert len(head_dims) == 1, (
+            f"Qwen4Exp QSA layers must share one indexer head dim, got {head_dims}"
+        )
+        depth = self.vllm_config.num_speculative_tokens
+        head_dim = head_dims.pop()
         carry = QSAPoolCarry(
             acc=torch.zeros(
-                (len(indexers), self.max_num_reqs, head_dims.pop()),
+                (len(indexers), self.max_num_reqs, head_dim),
                 dtype=torch.float32,
                 device=self.device,
+            ),
+            raw_history=torch.zeros(
+                (
+                    len(indexers),
+                    self.max_num_reqs,
+                    self._compress_ratio + depth,
+                    head_dim,
+                ),
+                device=self.device,
+                dtype=torch.bfloat16,
             )
+            if depth
+            else None,
+            state_indices_buf=torch.full(
+                (self.max_num_reqs,),
+                -1,
+                dtype=torch.int32,
+                device=self.device,
+            ),
         )
         for row, indexer in enumerate(indexers):
             indexer.pool_carry = carry
@@ -337,7 +373,8 @@ class Qwen4ExpModelState(MambaHybridModelState):
                 spec,
                 self.cache_config.mamba_cache_mode,
             )
-            out[row, :num_reqs].copy_(table[:, 0], non_blocking=True)
+            pages = table[:, : out.shape[-1]] if out.ndim == 3 else table[:, 0]
+            out[row, :num_reqs].copy_(pages, non_blocking=True)
         return out
 
     def prepare_attn(
@@ -455,6 +492,13 @@ class Qwen4ExpModelState(MambaHybridModelState):
             model_inputs["ple_conv_state"] = None
             return model_inputs
         self._ple_state_indices_ready = False
+        if self.vllm_config.num_speculative_tokens:
+            starts = self._ple_start_buf[:padded_num_reqs]
+            starts.zero_()
+            starts[:num_reqs].copy_(
+                req_states.num_computed_tokens.gpu[state_indices[:num_reqs].long()]
+            )
+            model_inputs["ple_starts"] = starts
 
         # Consumed by the PLE conv directly and forwarded to the QSA carry by
         # Qwen4ExpModel.forward, so both read the same step's slot map.
@@ -476,6 +520,8 @@ class Qwen4ExpModelState(MambaHybridModelState):
         model_inputs["state_indices"] = self._state_indices_buf[:num_reqs].fill_(-1)
         if self.ple is None:
             return model_inputs
+        if self.vllm_config.num_speculative_tokens:
+            model_inputs["ple_starts"] = self._ple_start_buf[:num_reqs].zero_()
         base = num_tokens // num_reqs
         extra = num_tokens % num_reqs
         lens = [base + 1 if i >= num_reqs - extra else base for i in range(num_reqs)]

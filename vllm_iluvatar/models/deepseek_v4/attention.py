@@ -1,8 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Upstream reference: vLLM v0.27.1 (6e448d0),
-# vllm/models/deepseek_v4/amd/rocm.py.
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 """Iluvatar DeepSeek-V4 MLA attention layer (W4A8, BF16/FP8 KV cache).
 
 Adapted from :mod:`vllm.model_executor.layers.deepseek_v4_attention` so the
@@ -34,6 +30,7 @@ Behavioural deltas vs the upstream V4 attention layer:
 5. The ``deepseek_v4_attention`` / ``deepseek_v4_fp8_einsum`` custom ops are
    not re-registered: the wrapper's ``forward`` raises before they would be
    invoked. The upstream ones remain registered for the original V4 path.
+6. After KV write, ``save_kv_layer`` runs when the connector has metadata.
 """
 
 from __future__ import annotations
@@ -47,6 +44,7 @@ import ixformer.inference.functions as ixfops
 import torch
 import torch.nn as nn
 import vllm.envs as envs
+from ixformer.inference.functions.models import deepseek_v4 as d4ops
 from transformers import DeepseekV2Config, DeepseekV3Config
 from vllm.config import (
     CacheConfig,
@@ -60,8 +58,14 @@ from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    MergedColumnParallelLinear,
+    ReplicatedLinear,
+    RowParallelLinear,
+)
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.models.deepseek_v4.compressor import (
     CompressorMetadata,
@@ -76,6 +80,7 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_iluvatar import _custom_ops as ilu_ops
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes import (
     IluCompressedTensorsW8A8Int8,
 )
@@ -114,6 +119,17 @@ _QK_NORM_QUANT_Q_K = (1024, 1536)
 # its GPU-time win grows with the batch (measured 5.4us at T=1 rising to 8.1us
 # at T=16 on both widths).  Cap at the largest decode batch per rank.
 _QK_NORM_QUANT_MAX_TOKENS = 16
+# attn.wo_a grouped BMM backend, selected by VLLM_ILU_WO_A_QUANT:
+#   marlin (default) : bf16 activation, INT8 weight in Marlin layout
+#   msd              : W8A16 int8-TCU above _WO_A_MSD_MIN_TOKENS, marlin below
+#   w8a8             : INT8 weight + dynamic per-(token, group) activation quant
+_WO_A_QUANT = ilu_envs.VLLM_ILU_WO_A_QUANT
+if _WO_A_QUANT not in ("marlin", "msd", "w8a8"):
+    logger.warning(
+        "VLLM_ILU_WO_A_QUANT=%s is invalid; falling back to marlin", _WO_A_QUANT
+    )
+    _WO_A_QUANT = "marlin"
+_WO_A_MSD_MIN_TOKENS = ilu_envs.VLLM_ILU_WO_A_MSD_MIN_TOKENS
 
 
 def _can_fuse_qr_norm_quant(
@@ -197,7 +213,7 @@ def _positions_int32(
 ) -> torch.Tensor:
     """``positions`` as int32, converted at most once per forward pass.
 
-    ``ds4_flash_mla_with_kvcache``'s fused inverse RoPE indexes the cos/sin
+    ``flash_mla_sparse_with_kvcache``'s fused inverse RoPE indexes the cos/sin
     table with an ``int``, while vLLM's runner keeps positions in int64. Every
     DS4 layer in a step shares one SWA metadata object, so the cast is cached
     there and the remaining ~60 layers reuse it instead of each launching
@@ -216,332 +232,6 @@ def _positions_int32(
     return cached
 
 
-def _swa_window_attention_torch(
-    q: torch.Tensor,
-    swa_k_cache: torch.Tensor,
-    block_table: torch.Tensor,
-    seq_lens: torch.Tensor,
-    gather_lens: torch.Tensor,
-    query_start_loc_cpu: torch.Tensor,
-    window_size: int,
-    block_size: int,
-    scale: float,
-    attn_sink: torch.Tensor | None = None,
-    return_lse: bool = False,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Pure-torch sliding window attention for MLA prefill.
-
-    MLA uses a shared latent for K and V (``head_dim``-wide), so the
-    same ``swa_k_cache`` tensor serves as both K and V:
-    ``score = q @ kv^T``, ``output = softmax(score) @ kv``.
-
-    When ``return_lse=False`` (default), ``attn_sink`` is merged into the
-    softmax denominator (matching ``ref_ds4_flash_mla_sparse_fwd``).
-
-    When ``return_lse=True``, ``attn_sink`` is **not** applied (caller is
-    responsible for merging it after combining partial results).  Returns
-    ``(output, lse)`` where ``lse`` is ``[num_prefill_tokens, num_heads]``
-    fp32 log-sum-exp **before** any sink adjustment.
-
-    Args:
-        q: Query tensor, ``[num_prefill_tokens, num_heads, head_dim]``.
-        swa_k_cache: Paged KV cache, ``[num_blocks, block_size, head_dim]``.
-        block_table: Per-sequence block mapping, ``[num_prefills, max_blocks]``.
-        seq_lens: Total sequence lengths, ``[num_prefills]`` (GPU).
-        gather_lens: Number of KV tokens to gather per seq, ``[num_prefills]`` (GPU).
-        query_start_loc_cpu: Cumulative query counts, ``[num_prefills + 1]`` (CPU,
-            relative to prefill start, i.e. first element is 0).
-        window_size: Sliding window size.
-        block_size: KV cache page block size.
-        scale: Attention scale factor (typically ``head_dim ** -0.5``).
-        attn_sink: Optional per-head sink logit, ``[num_heads]`` fp32.
-            Ignored when ``return_lse=True``.
-        return_lse: If True, return ``(output, lse)`` without applying
-            ``attn_sink``.
-
-    Returns:
-        ``output`` when ``return_lse=False``;
-        ``(output, lse)`` when ``return_lse=True``.
-    """
-    num_prefills = seq_lens.shape[0]
-    num_heads = q.shape[1]
-    num_tokens = q.shape[0]
-    device = q.device
-
-    output = torch.zeros_like(q)
-    all_lse = (
-        torch.full(
-            (num_tokens, num_heads), float("-inf"), dtype=torch.float32, device=device
-        )
-        if return_lse
-        else None
-    )
-
-    seq_lens_cpu = seq_lens.cpu()
-    gather_lens_cpu = gather_lens.cpu()
-
-    for i in range(num_prefills):
-        s_len = seq_lens_cpu[i].item()
-        g_len = gather_lens_cpu[i].item()
-        q_start = query_start_loc_cpu[i].item()
-        q_end = query_start_loc_cpu[i + 1].item()
-        q_len = q_end - q_start
-
-        q_i = q[q_start:q_end]  # [q_len, num_heads, head_dim]
-
-        # Gather KV from paged cache: tokens at positions [s_len-g_len, s_len).
-        start_pos = s_len - g_len
-        positions = torch.arange(start_pos, s_len, device=device)
-        blk_ids = block_table[i, positions // block_size]
-        offsets = positions % block_size
-        kv = swa_k_cache[blk_ids, offsets]  # [g_len, head_dim]
-
-        # Absolute positions for mask construction.
-        q_abs = torch.arange(s_len - q_len, s_len, device=device)
-        k_abs = positions
-
-        # Causal: q_pos >= k_pos.  Window: q_pos - k_pos < window_size.
-        causal = q_abs.unsqueeze(1) >= k_abs.unsqueeze(0)
-        window = (q_abs.unsqueeze(1) - k_abs.unsqueeze(0)) < window_size
-        mask = causal & window  # [q_len, g_len]
-
-        # fp32 accumulation for numerical stability.
-        scores = torch.einsum("qhd,kd->qhk", q_i.float(), kv.float()) * scale
-        scores = scores.masked_fill(~mask.unsqueeze(1), float("-inf"))
-
-        orig_lse = torch.logsumexp(scores, dim=-1)  # [q_len, num_heads]
-
-        if return_lse:
-            # Return raw LSE; caller handles attn_sink after merge.
-            lse_for_w = orig_lse.clone()
-            lse_for_w[lse_for_w == float("-inf")] = float("inf")
-            attn_w = torch.exp(scores - lse_for_w.unsqueeze(-1))
-            out_i = torch.einsum("qhk,kd->qhd", attn_w, kv.float())
-            output[q_start:q_end] = out_i.to(q.dtype)
-            all_lse[q_start:q_end] = orig_lse
-        else:
-            # Apply attn_sink inline (original SWA-only behaviour).
-            if attn_sink is not None:
-                sink = attn_sink.view(1, -1).float().to(device)
-                lse_adj = torch.logsumexp(
-                    torch.stack([orig_lse, sink.expand_as(orig_lse)], dim=0),
-                    dim=0,
-                )
-            else:
-                lse_adj = orig_lse
-            lse_adj = lse_adj.clone()
-            lse_adj[lse_adj == float("-inf")] = float("inf")
-            attn_w = torch.exp(scores - lse_adj.unsqueeze(-1))
-            out_i = torch.einsum("qhk,kd->qhd", attn_w, kv.float())
-            output[q_start:q_end] = out_i.to(q.dtype)
-
-    if return_lse:
-        return output, all_lse
-    return output
-
-
-def _sparse_attention_with_lse(
-    q: torch.Tensor,
-    kv: torch.Tensor,
-    indices: torch.Tensor,
-    sm_scale: float,
-    topk_length: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Sparse MLA attention returning both output and raw LSE.
-
-    Pure-torch reimplementation of ``ref_ds4_flash_mla_sparse_fwd`` that
-    returns ``(output, lse)`` **without** applying ``attn_sink``.  The
-    caller is expected to combine partial LSEs and apply the sink globally.
-
-    Args:
-        q:            ``[s_q, h_q, d]`` bf16/fp16.
-        kv:           ``[s_kv, 1, d]`` same dtype as *q*.
-        indices:      ``[s_q, 1, topk]`` int32; ``-1`` or ``>=s_kv`` is invalid.
-        sm_scale:     softmax scale.
-        topk_length:  ``[s_q]`` int32 optional; per-token k upper bound.
-
-    Returns:
-        ``(output, lse)`` where *output* is ``[s_q, h_q, d]`` (same dtype as
-        *q*) and *lse* is ``[s_q, h_q]`` fp32.
-    """
-    s_q, h_q, d = q.shape
-    s_kv = kv.shape[0]
-    topk = indices.shape[-1]
-    device = q.device
-
-    idx = indices.clone().squeeze(1)  # [s_q, topk]
-    if topk_length is not None:
-        col = torch.arange(topk, device=device).unsqueeze(0).expand(s_q, topk)
-        oob = col >= topk_length.to(device).unsqueeze(1)
-        idx = idx.clone()
-        idx[oob] = -1
-
-    invalid = (idx < 0) | (idx >= s_kv)
-    idx_safe = idx.clone()
-    idx_safe[invalid] = 0
-
-    qf = q.float()
-    kv_flat = kv.view(s_kv, d).float()
-    gathered = kv_flat.index_select(0, idx_safe.flatten().to(torch.long)).view(
-        s_q, topk, d
-    )
-
-    P = torch.einsum("shd,skd->shk", qf, gathered) * sm_scale
-    P[invalid.unsqueeze(1).expand_as(P)] = float("-inf")
-
-    orig_lse = torch.logsumexp(P, dim=-1)  # [s_q, h_q]
-
-    lse_for_w = orig_lse.clone()
-    lse_for_w[lse_for_w == float("-inf")] = float("inf")
-
-    weights = torch.exp(P - lse_for_w.unsqueeze(-1))
-    out_fp32 = torch.einsum("shk,skd->shd", weights, gathered)
-
-    output = out_fp32.to(q.dtype)
-    return output, orig_lse
-
-
-def _merge_attention_outputs(
-    o1: torch.Tensor,
-    lse1: torch.Tensor,
-    o2: torch.Tensor,
-    lse2: torch.Tensor,
-    attn_sink: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Merge two partial attention results via online softmax (log₂ LSE).
-
-    Given ``(O1, lse1)`` from one KV segment and ``(O2, lse2)`` from
-    another, produces the correct combined output as if the two KV
-    segments had been attended to jointly.
-
-    All LSE values are in **log₂ base** (hardware-native from V3).
-
-    Optionally applies ``attn_sink`` (per-head extra softmax denominator
-    logit, in natural log) after the merge.
-
-    Args:
-        o1:        ``[s_q, h_q, d]`` first partial output (any dtype).
-        lse1:      ``[s_q, h_q]`` fp32 log₂-sum-exp of first segment.
-        o2:        ``[s_q, h_q, d]`` second partial output.
-        lse2:      ``[s_q, h_q]`` fp32 log₂-sum-exp of second segment.
-        attn_sink: ``[h_q]`` fp32 optional sink logit (natural log).
-
-    Returns:
-        Combined output ``[s_q, h_q, d]``, same dtype as *o1*.
-    """
-    # log₂-based logsumexp: log2sumexp(a, b) = max(a,b) + log2(2^(a-max) + 2^(b-max))
-    max_lse = torch.maximum(lse1, lse2)
-    lse_combined = max_lse + torch.log2(
-        torch.exp2(lse1 - max_lse) + torch.exp2(lse2 - max_lse)
-    )  # [s_q, h_q]
-
-    alpha1 = torch.exp2(lse1 - lse_combined).unsqueeze(-1)  # [s_q, h_q, 1]
-    alpha2 = torch.exp2(lse2 - lse_combined).unsqueeze(-1)
-    o_combined = alpha1 * o1.float() + alpha2 * o2.float()
-
-    if attn_sink is not None:
-        device = o1.device
-        # Convert attn_sink from natural log to log₂
-        _LOG2E = 1.4426950408889634
-        sink_log2 = (attn_sink.view(1, -1).float().to(device) * _LOG2E).expand_as(
-            lse_combined
-        )
-        max_final = torch.maximum(lse_combined, sink_log2)
-        lse_final = max_final + torch.log2(
-            torch.exp2(lse_combined - max_final) + torch.exp2(sink_log2 - max_final)
-        )
-        sink_scale = torch.exp2(lse_combined - lse_final).unsqueeze(-1)
-        o_combined = sink_scale * o_combined
-
-    return o_combined.to(o1.dtype)
-
-
-def _dense_compressed_attention_torch(
-    q: torch.Tensor,
-    compressed_k_cache: torch.Tensor,
-    block_table: torch.Tensor,
-    seq_lens: torch.Tensor,
-    query_start_loc_cpu: torch.Tensor,
-    compress_ratio: int,
-    c_block_size: int,
-    scale: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Dense causal attention over all compressed KV tokens, returning LSE.
-
-    For C128A layers every compressed token participates (no sparse
-    top-k selection).  The causal constraint is that a query at absolute
-    position ``pos`` can attend to compressed tokens ``0 .. (pos+1)//R - 1``
-    where ``R = compress_ratio``.
-
-    Args:
-        q:                  ``[num_tokens, num_heads, head_dim]``.
-        compressed_k_cache: Paged cache ``[num_blocks, c_block_size, head_dim]``.
-        block_table:        ``[num_prefills, max_blocks]`` for compressed cache.
-        seq_lens:           Total (uncompressed) seq lengths ``[num_prefills]`` (GPU).
-        query_start_loc_cpu: Cumulative query counts ``[num_prefills + 1]`` (CPU,
-            relative to prefill start, first element is 0).
-        compress_ratio:     Compression factor (128).
-        c_block_size:       ``block_size // compress_ratio`` (e.g. 2).
-        scale:              Attention scale factor.
-
-    Returns:
-        ``(output, lse)`` where *output* is ``[num_tokens, num_heads, head_dim]``
-        (same dtype as *q*) and *lse* is ``[num_tokens, num_heads]`` fp32.
-        Tokens with no visible compressed KV get ``lse = -inf`` and ``output = 0``.
-    """
-    num_prefills = seq_lens.shape[0]
-    num_tokens = q.shape[0]
-    num_heads = q.shape[1]
-    device = q.device
-
-    output = torch.zeros_like(q)
-    all_lse = torch.full(
-        (num_tokens, num_heads),
-        float("-inf"),
-        dtype=torch.float32,
-        device=device,
-    )
-
-    seq_lens_cpu = seq_lens.cpu()
-    for i in range(num_prefills):
-        s_len = seq_lens_cpu[i].item()
-        c_seq_len = s_len // compress_ratio
-        q_start = query_start_loc_cpu[i].item()
-        q_end = query_start_loc_cpu[i + 1].item()
-        q_len = q_end - q_start
-        if q_len == 0 or c_seq_len == 0:
-            continue
-
-        q_i = q[q_start:q_end]  # [q_len, num_heads, head_dim]
-
-        # Gather ALL compressed tokens from paged cache.
-        c_positions = torch.arange(c_seq_len, device=device)
-        c_blk_ids = block_table[i, c_positions // c_block_size]
-        c_offsets = c_positions % c_block_size
-        c_kv = compressed_k_cache[c_blk_ids, c_offsets]  # [c_seq_len, head_dim]
-
-        # Causal mask: q at abs pos `pos` can see compressed kv 0..(pos+1)//R-1.
-        q_abs = torch.arange(s_len - q_len, s_len, device=device)
-        n_visible = (q_abs + 1) // compress_ratio  # [q_len]
-        k_idx = torch.arange(c_seq_len, device=device)  # [c_seq_len]
-        mask = k_idx.unsqueeze(0) < n_visible.unsqueeze(1)  # [q_len, c_seq_len]
-
-        # Dense attention in fp32.
-        scores = torch.einsum("qhd,kd->qhk", q_i.float(), c_kv.float()) * scale
-        scores = scores.masked_fill(~mask.unsqueeze(1), float("-inf"))
-
-        lse_i = torch.logsumexp(scores, dim=-1)  # [q_len, num_heads]
-        lse_for_w = lse_i.clone()
-        lse_for_w[lse_for_w == float("-inf")] = float("inf")
-        attn_w = torch.exp(scores - lse_for_w.unsqueeze(-1))
-        out_i = torch.einsum("qhk,kd->qhd", attn_w, c_kv.float())
-
-        output[q_start:q_end] = out_i.to(q.dtype)
-        all_lse[q_start:q_end] = lse_i
-
-    return output, all_lse
-
-
 class IluDeepseekCompressor(DeepseekCompressor):
     """BF16 ilu fork of :class:`DeepseekCompressor`.
 
@@ -552,9 +242,9 @@ class IluDeepseekCompressor(DeepseekCompressor):
     ``ixfops`` equivalents:
 
     - ``_save_partial_states_kernel`` →
-      ``ixfops.ds4_compressor_save_partial_states``
+      ``ixfops.save_partial_states``
     - ``_fused_kv_compress_norm_rope_insert_*`` →
-      ``ixfops.ds4_compressor_pool_norm_rope_insert``
+      ``ixfops.compress_norm_rope_store``
 
     The rationale is twofold:
 
@@ -566,12 +256,52 @@ class IluDeepseekCompressor(DeepseekCompressor):
        ilu fork stores raw bf16 paged ``[num_blocks, kv_block_size, head_dim]``
        and so collapses the three NV-side variants
        (``sparse_attn`` / ``indexer_attn`` / ``indexer_mxfp4_attn``) into a
-       single ``ds4_compressor_pool_norm_rope_insert`` call.
+       single ``compress_norm_rope_store`` call.
 
     The op also takes care of the early-return semantics (PAD ``slot_mapping``,
     non-window-end positions, PAD ``kv_slot_mapping``) so the call site stays
     metadata-driven and CUDA-graph friendly.
     """
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        compress_ratio: int,
+        hidden_size: int,
+        head_dim: int,
+        rotate: bool = False,
+        prefix: str = "",
+        k_cache_prefix: str = "",
+        use_fp4_cache: bool = False,
+    ) -> None:
+        # >>> ILU MODIFICATION >>>
+        # Upstream ``DeepseekCompressor.__init__`` runs a JIT warmup block when
+        # ``kernel_config.enable_jit_warmup`` is set (default True in v0.31.0).
+        # For ``head_dim == 512`` on a CUDA platform that block imports the
+        # NVIDIA CuTeDSL kernels (``sparse_attn_compress_cutedsl``), which
+        # require the ``cutlass`` package not available on Iluvatar. ILU's
+        # ``forward`` routes through ``ixfops`` kernels instead, so none of
+        # the upstream warmup kernels (CuTeDSL, the indexer Triton fallback,
+        # nor ``_SAVE_PARTIAL_STATES_KERNEL``) are used here. Temporarily
+        # disable ``enable_jit_warmup`` for the ``super().__init__`` call to
+        # skip the whole warmup block, then restore it.
+        kernel_config = vllm_config.kernel_config
+        _saved_warmup = kernel_config.enable_jit_warmup
+        kernel_config.enable_jit_warmup = False
+        try:
+            super().__init__(
+                vllm_config=vllm_config,
+                compress_ratio=compress_ratio,
+                hidden_size=hidden_size,
+                head_dim=head_dim,
+                rotate=rotate,
+                prefix=prefix,
+                k_cache_prefix=k_cache_prefix,
+                use_fp4_cache=use_fp4_cache,
+            )
+        finally:
+            kernel_config.enable_jit_warmup = _saved_warmup
+        # <<< ILU MODIFICATION <<<
 
     def k_cache_layer(self):
         """The attention layer this compressor writes its K cache into.
@@ -598,7 +328,7 @@ class IluDeepseekCompressor(DeepseekCompressor):
         )
         # ``.split`` along the last dim yields non-contiguous views
         # (stride=(2W, 1), score with storage_offset=W). The ixformer op
-        # ``ds4_compressor_save_partial_states`` accepts any row-contiguous
+        # ``save_partial_states`` accepts any row-contiguous
         # layout (stride(-1) == 1) so we hand the views straight through
         # without an extra .contiguous() copy.
         kv, score = kv_score.split(
@@ -641,7 +371,7 @@ class IluDeepseekCompressor(DeepseekCompressor):
         # that means ``x``/``positions`` are DP-padded while ``slot_mapping`` /
         # ``token_to_req_indices`` stay at the unpadded ``num_actual`` length,
         # so ``kv.size(0) != slot_mapping.size(0)`` and the strict ixformer op
-        # ``ds4_compressor_save_partial_states`` aborts with
+        # ``save_partial_states`` aborts with
         # "slot_mapping shape must be [num_tokens]".
         #
         # The padding rows are no-op tokens, so slice ``kv``/``score``/
@@ -667,8 +397,8 @@ class IluDeepseekCompressor(DeepseekCompressor):
         mla_layer = self._static_forward_context[self.k_cache_prefix]
         kv_cache = mla_layer.kv_cache
         kv_cache_dtype = getattr(mla_layer, "kv_cache_dtype", "bfloat16")
-        if kv_cache_dtype == "fp8_ds_mla":
-            ixfops.ds4_compressor_save_partial_states(
+        if kv_cache_dtype == "fp8_ds_mla" or kv_cache.dtype == torch.float8_e4m3fn:
+            ixfops.save_partial_states(
                 kv=kv,
                 score=score,
                 ape=self.ape,
@@ -715,7 +445,7 @@ class IluDeepseekCompressor(DeepseekCompressor):
                 rms_norm_eps=self.rms_norm_eps,
             )
         else:
-            ixfops.ds4_compressor_save_partial_states(
+            ixfops.save_partial_states(
                 kv=kv,
                 score=score,
                 ape=self.ape,
@@ -725,7 +455,7 @@ class IluDeepseekCompressor(DeepseekCompressor):
                 block_size=block_size,
                 compress_ratio=self.compress_ratio,
             )
-            ixfops.ds4_compressor_pool_norm_rope_insert(
+            ixfops.compress_norm_rope_store(
                 state_cache=state_cache,
                 token_to_req_indices=token_to_req_indices,
                 positions=positions,
@@ -1042,8 +772,8 @@ class IluDeepseekV4MultiHeadLatentAttentionWrapper(PluggableLayer):
         2. Allocate ``o`` of shape ``(T, n_local_heads, head_dim)``;
            the sparse MLA op writes the attention result into this
            buffer in place via the custom op. (No head-count padding:
-           ixformer's ``ds4_flash_mla_sparse_fwd`` /
-           ``ds4_flash_mla_with_kvcache`` accept arbitrary ``h_q``.)
+           ixformer's ``flash_mla_sparse_fwd`` /
+           ``flash_mla_sparse_with_kvcache`` accept arbitrary ``h_q``.)
         3. ``torch.ops.vllm.ilu_deepseek_v4_attention(...)`` runs the
            full sparse MLA pipeline (norm, indexer, compressor,
            kv-insert, mla_attn) under the torch.compile boundary; the
@@ -1091,11 +821,51 @@ class IluDeepseekV4MultiHeadLatentAttentionWrapper(PluggableLayer):
         o_view = o.view(
             num_tokens, self.n_local_groups, heads_per_group * self.head_dim
         )
-        if hasattr(self.wo_a, "W_repacked"):
-            # v2 W8A16 marlin path (set by IluV4W8A16BMMLinearMethod):
-            # input stays bf16; weight is INT8 in Marlin layout +
-            # per-(group,N) channel scale. The 3D batched signature mirrors
-            # R1's _k_up_proj_w8a8 (vllm_iluvatar/v1/attention/backends/mla/ilu_mla.py).
+
+        has_w8 = hasattr(self.wo_a, "W") and hasattr(self.wo_a, "W_scale")
+        if has_w8 and _WO_A_QUANT == "w8a8":
+            o_i8, o_scales = ixfops.scaled_int8_quant(
+                o_view.view(num_tokens * self.n_local_groups, -1)
+            )
+            z = o.new_empty((num_tokens, self.n_local_groups, self.o_lora_rank))
+            ixfops.w8a8_bmm(
+                o_i8.view(num_tokens, self.n_local_groups, -1).transpose(0, 1),
+                self.wo_a.W,
+                o_scales.view(num_tokens, self.n_local_groups).t().contiguous(),
+                self.wo_a.W_scale,
+                output=z.transpose(0, 1),
+                batched_scales=True,
+            )
+        elif has_w8 and _WO_A_QUANT == "msd" and num_tokens > _WO_A_MSD_MIN_TOKENS:
+            high, low, activation_scales = ixfops.msd_dynamic_quant(
+                o_view, transpose_scale=True
+            )
+            z = ixfops.w8a16_msd(
+                high,
+                low,
+                self.wo_a.W,
+                activation_scales,
+                self.wo_a.W_scale,
+                output_dtype=o_view.dtype,
+            )
+        elif hasattr(self.wo_a, "W_int8_grouped"):
+            # Raw block-FP8 checkpoint requantised to grouped INT8
+            # (``IluDeepseekV41Fp8GroupedInt8Method``, the ivcore11 default).
+            # ``o`` comes out of the custom op already inverse-RoPE'd, so the
+            # method's fused ``apply_with_rope`` would rotate it twice; quantize
+            # per (token, group) here and hand it the rotated values.
+            o_i8, o_scales = ixfops.scaled_int8_quant(
+                o_view.view(num_tokens * self.n_local_groups, -1)
+            )
+            z = self.wo_a.quant_method.apply_quantized(
+                self.wo_a,
+                o_i8.view(num_tokens, self.n_local_groups, -1)
+                .transpose(0, 1)
+                .contiguous(),
+                o_scales.view(num_tokens, self.n_local_groups).t().contiguous(),
+                output_dtype=o_view.dtype,
+            )
+        elif hasattr(self.wo_a, "W_repacked"):
             z = ixfops.marlin_w8a16(
                 o_view,
                 self.wo_a.W_repacked,
@@ -1166,10 +936,6 @@ class IluDeepseekV4MultiHeadLatentAttentionWrapper(PluggableLayer):
         #    bf16 path here just calls the two RMSNorm modules. q_norm /
         #    kv_norm own learnable weights so we can't fold them into a
         #    weightless variant.
-
-        # 1. origin impl
-        # qr = self.q_norm(qr)
-        # kv = self.kv_norm(kv)
 
         qr_projection_input: torch.Tensor | DynamicInt8Input
         if _can_fuse_qr_norm_quant(self, qr, kv, attn_metadata):
@@ -1290,12 +1056,15 @@ class IluDeepseekV4MultiHeadLatentAttentionWrapper(PluggableLayer):
         # 5) Until this, all kv cache are wrote, do kv transfer if needed
         if has_kv_transfer_group():
             connector = get_kv_transfer_group()
-            connector.save_kv_layer("layer_name", "kv_cache", "attn_metadata")
+            if connector.has_connector_metadata():
+                connector.save_kv_layer(
+                    self.layer_name, self.mla_attn.kv_cache, attn_metadata
+                )
 
         # 6) Run the sparse MLA forward into the pre-allocated ``out`` buffer
         #    (shape ``(T, n_local_heads, head_dim)``). No head-count padding:
-        #    ixformer kernels (``ds4_flash_mla_sparse_fwd`` /
-        #    ``ds4_flash_mla_with_kvcache``) accept arbitrary ``h_q``.
+        #    ixformer kernels (``flash_mla_sparse_fwd`` /
+        #    ``flash_mla_sparse_with_kvcache``) accept arbitrary ``h_q``.
         #    Handing over ``cos_sin_cache`` makes the layer responsible for
         #    the inverse RoPE too, so it can fold the rotation into the
         #    attention kernel wherever that kernel supports it.
@@ -1386,7 +1155,7 @@ class IluDeepseekV4MultiHeadLatentAttentionWrapper(PluggableLayer):
         if self.mla_attn.kv_cache_dtype == "fp8_ds_mla":
             # Pass the 3D uint8 cache directly; the CUDA insert kernel uses
             # stride(0) and must not flatten padded (non-contiguous) blocks.
-            ixfops.ds4_fused_qnorm_rope_fp8_kv_insert(
+            ixfops.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
                 q,
                 kv,
                 swa_kv_cache,
@@ -1397,7 +1166,7 @@ class IluDeepseekV4MultiHeadLatentAttentionWrapper(PluggableLayer):
                 swa_metadata.block_size,
             )
         else:
-            ixfops.ds4_fused_qnorm_rope_kv_insert(
+            ixfops.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert(
                 q,
                 kv,
                 swa_kv_cache,
@@ -1435,6 +1204,12 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
         **extra_impl_args,
     ) -> None:
         super().__init__()
+        if not callable(getattr(ixfops, "flash_mla_sparse_with_kvcache_plan", None)):
+            raise RuntimeError(
+                "DeepSeek-V4 sparse attention requires the matching IxFormer "
+                "sparse-MLA plan API; rebuild/install the companion IxFormer first."
+            )
+
         self.num_heads = num_heads
         self.num_kv_heads = 1
         self.head_dim = head_dim
@@ -1486,10 +1261,11 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
 
         self.kv_cache = torch.tensor([])
 
-        # Resolved on the first real batch by ``_inv_rope_fusable`` -- it
-        # needs to see the cos/sin table and the position dtype, which only
-        # arrive with the forward call.
-        self._inv_rope_fused: bool | None = None
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        # vLLM v0.31.0 (db9527a468) KV-cache layout: allocate_kv_cache binds a 4D
+        # [B, H=1, N, C] tensor; squeeze the singleton head dim -> 3D [B, N, C]
+        # as required by the ilu ixformer attention kernels (ndim 2 or 3 only).
+        self.kv_cache = kv_cache.squeeze(1)
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return IluDeepseekV4FlashMLASparseBackend
@@ -1504,7 +1280,7 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
                 num_kv_heads=1,
                 head_size=self.head_dim,
                 dtype=torch.uint8,
-                compress_ratio=self.compress_ratio,
+                tokens_per_state=self.compress_ratio,
                 cache_dtype_str="fp8_ds_mla",
                 model_version="deepseek_v4",
                 # Ilu fp8 attention kernels require 64B-aligned block bases.
@@ -1517,7 +1293,7 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
             num_kv_heads=1,
             head_size=self.head_dim,
             dtype=torch.bfloat16,
-            compress_ratio=self.compress_ratio,
+            tokens_per_state=self.compress_ratio,
             cache_dtype_str="bfloat16",
             model_version=None,
         )
@@ -1549,7 +1325,7 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
 
         Passing ``cos_sin_cache`` (the RoPE table the layer's Q/K were
         rotated with) makes this layer own the inverse RoPE on
-        ``output``: the branches backed by ``ds4_flash_mla_with_kvcache``
+        ``output``: the branches backed by ``flash_mla_sparse_with_kvcache``
         hand the rotation to the attention kernel, everything else gets a
         standalone ``ds4_inv_rope`` over its own slice. A mixed
         decode+prefill batch therefore still fuses its decode half. Leave
@@ -1592,8 +1368,10 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
         # The two ``inv_rope_*`` locals are non-None only for the branches
         # that can absorb the rotation; every other slice gets the standalone
         # ``ds4_inv_rope`` after its attention call.
-        fuse_inv_rope = cos_sin_cache is not None and self._inv_rope_fusable(
-            positions, cos_sin_cache
+        # Cache the shared int32 positions once per step. Fusion itself is
+        # decided separately at each complete prefill/decode attention call.
+        fuse_inv_rope = (
+            cos_sin_cache is not None and self.kv_cache_dtype != "fp8_ds_mla"
         )
         inv_rope_cos_sin_cache = cos_sin_cache if fuse_inv_rope else None
         inv_rope_positions = (
@@ -1605,13 +1383,14 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
             prefill_out = output[num_decode_tokens:]
 
             # bf16-only experimental path: run prefill through the per-token
-            # decode sparse MLA kernel (ds4_flash_mla_with_kvcache).
+            # decode sparse MLA kernel (flash_mla_sparse_with_kvcache).
             prefill_as_decode = (
                 envs.VLLM_ILU_DS4_PREFILL_AS_DECODE
                 and self.kv_cache_dtype != "fp8_ds_mla"
             )
+            prefill_fused = False
             if prefill_as_decode:
-                self._forward_prefill_as_decode(
+                prefill_fused = self._forward_prefill_as_decode(
                     q=prefill_q,
                     kv_cache=self_kv_cache,
                     positions=positions[num_decode_tokens:],
@@ -1646,7 +1425,7 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
                     swa_metadata=swa_metadata,
                 )
 
-            if cos_sin_cache is not None and not (prefill_as_decode and fuse_inv_rope):
+            if cos_sin_cache is not None and not prefill_fused:
                 ixfops.ds4_inv_rope(
                     prefill_out,
                     positions[num_decode_tokens:],
@@ -1655,7 +1434,7 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
                 )
         if num_decodes > 0:
             decode_out = output[:num_decode_tokens]
-            self._forward_decode(
+            decode_fused = self._forward_decode(
                 q=q[:num_decode_tokens],
                 kv_cache=self_kv_cache,
                 positions=positions[:num_decode_tokens],
@@ -1669,47 +1448,13 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
                 inv_rope_cos_sin_cache=inv_rope_cos_sin_cache,
             )
 
-            if cos_sin_cache is not None and not fuse_inv_rope:
+            if cos_sin_cache is not None and not decode_fused:
                 ixfops.ds4_inv_rope(
                     decode_out,
                     positions[:num_decode_tokens],
                     cos_sin_cache,
                     inplace=True,
                 )
-
-    def _inv_rope_fusable(
-        self,
-        positions: torch.Tensor,
-        cos_sin_cache: torch.Tensor,
-    ) -> bool:
-        """Whether this layer's ``ds4_flash_mla_with_kvcache`` calls can
-        absorb the inverse RoPE.
-
-        Two things have to line up. The layer must be on the bf16 decode
-        kernel -- the ``fp8_ds_mla`` cache goes through
-        ``ds4_flash_mla_with_fp8_kvcache``, which has no such epilogue. And
-        the ixformer backend that ``ds4_flash_mla_with_kvcache`` resolves to
-        (which ``IXFORMER_DS4_FLASH_MLA_WITH_KVCACHE_VERSION`` can override
-        out from under us) must implement it for the given cos/sin table and
-        position dtype. All of those are fixed for the lifetime of the
-        process, so the answer is resolved on the first batch and cached.
-        """
-        if self._inv_rope_fused is not None:
-            return self._inv_rope_fused
-
-        if self.kv_cache_dtype == "fp8_ds_mla":
-            supported = False
-        else:
-            supported = ixfops.ds4_flash_mla_with_kvcache_supports_inv_rope(
-                positions=positions,
-                cos_sin_cache=cos_sin_cache,
-            )
-        logger.info_once(
-            "ilu DeepSeek-V4: inverse RoPE fused into ds4_flash_mla_with_kvcache: %s.",
-            "enabled" if supported else "unsupported on this configuration",
-        )
-        self._inv_rope_fused = supported
-        return supported
 
     def _forward_decode(
         self,
@@ -1722,19 +1467,19 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
         output: torch.Tensor,
         inv_rope_positions: torch.Tensor | None = None,
         inv_rope_cos_sin_cache: torch.Tensor | None = None,
-    ) -> None:
+    ) -> bool:
         """Decode-side sparse MLA attention (BF16, ilu V4 W4A8).
 
         Three-branch topk sourcing matches the upstream V4 layout:
 
         - ``swa_only`` (``compress_ratio <= 1``): no main-MLA cache, only
           the SWA topk window. ``topk_indices`` / ``topk_lens`` stay
-          ``None`` so :func:`ds4_flash_mla_with_kvcache` runs the SWA-only
+          ``None`` so :func:`flash_mla_sparse_with_kvcache` runs the SWA-only
           single-path code path.
         - ``compress_ratio == 4`` (C4A): the indexer wrote per-token *local*
           (per-request) compressed-domain indices into
           ``self.topk_indices_buffer``. We map them to global compressed
-          paged slots via ``ixfops.ds4_compute_global_topk_indices_and_lens``
+          paged slots via ``ixfops.compute_global_topk_indices_and_lens``
           (the ixformer CUDA op that replaces the upstream Triton
           ``compute_global_topk_indices_and_lens``), using
           ``block_size = attn_metadata.block_size // compress_ratio``
@@ -1744,14 +1489,14 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
           ``c128a_decode_topk_lens`` once per build, shared across all
           C128A layers.
 
-        ``ds4_flash_mla_with_kvcache`` replaces the upstream FP8 FlashMLA
+        ``flash_mla_sparse_with_kvcache`` replaces the upstream FP8 FlashMLA
         op: it skips the tile_scheduler_metadata and the ``is_fp8_kvcache``
         flag because the kv cache is bf16 here. ixformer's kernel accepts
         arbitrary ``h_q``, so no head-count padding is required.
 
         ``inv_rope_cos_sin_cache`` (with ``inv_rope_positions``) folds the
         inverse RoPE into that kernel; the caller only sets it when
-        :meth:`_inv_rope_fusable` said yes, and rotates ``output`` itself
+        the complete-call planner admits it, and rotates ``output`` itself
         otherwise. The fp8 branch below never receives it.
         """
         num_decodes = swa_metadata.num_decodes
@@ -1770,16 +1515,14 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
             if self.compress_ratio == 4:
                 # C4A: per-layer local topk indices written by the indexer.
                 assert self.topk_indices_buffer is not None
-                global_indices, topk_lens = (
-                    ixfops.ds4_compute_global_topk_indices_and_lens(
-                        self.topk_indices_buffer[:num_decode_tokens],
-                        swa_metadata.token_to_req_indices[:num_decode_tokens],
-                        attn_metadata.block_table[:num_decodes],
-                        block_size,
-                        is_valid,
-                        positions,
-                        self.compress_ratio,
-                    )
+                global_indices, topk_lens = ixfops.compute_global_topk_indices_and_lens(
+                    self.topk_indices_buffer[:num_decode_tokens],
+                    swa_metadata.token_to_req_indices[:num_decode_tokens],
+                    attn_metadata.block_table[:num_decodes],
+                    block_size,
+                    is_valid,
+                    positions,
+                    self.compress_ratio,
                 )
                 topk_indices = global_indices.view(num_decode_tokens, 1, -1)
             elif self.compress_ratio == 128:
@@ -1799,15 +1542,16 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
         # sparse MLA kernel can attend over per-token topk slices.
         q = q.unsqueeze(1)
 
+        fused = False
         if self.kv_cache_dtype == "fp8_ds_mla":
             # fp8_ds_mla cache is already (num_blocks, block_size, 584);
             # the fp8 attention kernel accepts 3D directly.
             assert inv_rope_cos_sin_cache is None, (
-                "ds4_flash_mla_with_fp8_kvcache has no fused inverse-RoPE "
-                "epilogue; _inv_rope_fusable must reject fp8_ds_mla layers"
+                "flash_mla_sparse_with_fp8_kvcache has no fused inverse-RoPE "
+                "epilogue; fp8_ds_mla layers keep standalone inverse RoPE"
             )
             swa_cache = self.swa_cache_layer.kv_cache
-            ixfops.ds4_flash_mla_with_fp8_kvcache(
+            ixfops.flash_mla_sparse_with_fp8_kvcache(
                 q=q,
                 k_cache=swa_cache,
                 indices=swa_indices,
@@ -1825,7 +1569,7 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
             if kv_cache is not None:
                 kv_cache = kv_cache.unsqueeze(-2)
 
-            ixfops.ds4_flash_mla_with_kvcache(
+            args = dict(
                 q=q,
                 k_cache=swa_cache,
                 indices=swa_indices,
@@ -1836,9 +1580,19 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
                 extra_indices=topk_indices,
                 extra_topk_length=topk_lens,
                 output=output.unsqueeze(1),
+            )
+            backend, fused = ixfops.flash_mla_sparse_with_kvcache_plan(
+                **args,
                 positions=inv_rope_positions,
                 cos_sin_cache=inv_rope_cos_sin_cache,
             )
+            ixfops.flash_mla_sparse_with_kvcache(
+                **args,
+                backend=backend,
+                positions=inv_rope_positions if fused else None,
+                cos_sin_cache=inv_rope_cos_sin_cache if fused else None,
+            )
+        return fused
 
     def _gather_k_cache(
         self,
@@ -1853,12 +1607,12 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
         """Gather K cache into bf16 workspace, dispatching by cache format.
 
         When ``kv_cache_dtype == "fp8_ds_mla"``, uses
-        ``ds4_gather_fp8_k_cache`` which dequantizes FP8 NoPE dims and
+        ``dequantize_and_gather_k_cache`` which dequantizes FP8 NoPE dims and
         copies bf16 RoPE dims into the bf16 output workspace.
         Otherwise, calls the standard ``ds4_gather_k_cache`` for bf16 cache.
         """
         if self.kv_cache_dtype == "fp8_ds_mla":
-            ixfops.ds4_gather_fp8_k_cache(
+            ixfops.dequantize_and_gather_k_cache(
                 out=out,
                 k_cache=k_cache,
                 seq_lens=seq_lens,
@@ -1868,7 +1622,7 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
                 offset=offset,
             )
         else:
-            ixfops.ds4_gather_k_cache(
+            d4ops.ds4_gather_k_cache(
                 out=out,
                 k_cache=k_cache,
                 seq_lens=seq_lens,
@@ -1889,15 +1643,15 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
         output: torch.Tensor,
         inv_rope_positions: torch.Tensor | None = None,
         inv_rope_cos_sin_cache: torch.Tensor | None = None,
-    ) -> None:
+    ) -> bool:
         """Prefill-side sparse MLA via the per-token *decode* kernel (bf16 only).
 
         Experimental alternative to :meth:`_forward_prefill` /
         :meth:`_forward_prefill_opt` (gated by ``VLLM_ILU_DS4_PREFILL_AS_DECODE``):
         instead of gathering a shared bf16 workspace and calling
-        ``ds4_flash_mla_sparse_fwd``, treat every prefill query token as its own
+        ``flash_mla_sparse_fwd``, treat every prefill query token as its own
         batch element (``b = num_prefill_tokens``, ``s_q = 1``) and reuse the
-        decode kernel ``ds4_flash_mla_with_kvcache``.
+        decode kernel ``flash_mla_sparse_with_kvcache``.
 
         This is well-defined because the per-token SWA window and compressed
         top-k slot sourcing are purely position-based and identical for decode
@@ -1910,7 +1664,7 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
         - C4A (``compress_ratio == 4``): the indexer wrote per-prefill-token
           *local* compressed indices into ``self.topk_indices_buffer``; we map
           them to global paged slots with
-          ``ixfops.ds4_compute_global_topk_indices_and_lens`` -- the same op the
+          ``ixfops.compute_global_topk_indices_and_lens`` -- the same op the
           decode path uses.
         - C128A (``compress_ratio == 128``): the FlashMLA sparse builder
           pre-computed per-prefill-token *local* compressed indices in
@@ -1931,7 +1685,7 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
         num_decode_tokens = swa_metadata.num_decode_tokens
         num_prefill_tokens = swa_metadata.num_prefill_tokens
         if num_prefill_tokens == 0:
-            return
+            return False
 
         swa_indices = swa_metadata.prefill_swa_indices
         swa_lens = swa_metadata.prefill_swa_lens
@@ -1974,7 +1728,7 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
                     f"Unsupported compress_ratio={self.compress_ratio}; "
                     "expected 1, 4, or 128."
                 )
-            global_indices, topk_lens = ixfops.ds4_compute_global_topk_indices_and_lens(
+            global_indices, topk_lens = ixfops.compute_global_topk_indices_and_lens(
                 local_topk,
                 token_to_req,
                 attn_metadata.block_table,
@@ -1994,7 +1748,7 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
         if kv_cache is not None:
             kv_cache = kv_cache.unsqueeze(-2)
 
-        ixfops.ds4_flash_mla_with_kvcache(
+        args = dict(
             q=q,
             k_cache=swa_cache,
             indices=swa_indices,
@@ -2005,9 +1759,19 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
             extra_indices=topk_indices,
             extra_topk_length=topk_lens,
             output=output.unsqueeze(1),
+        )
+        backend, fused = ixfops.flash_mla_sparse_with_kvcache_plan(
+            **args,
             positions=inv_rope_positions,
             cos_sin_cache=inv_rope_cos_sin_cache,
         )
+        ixfops.flash_mla_sparse_with_kvcache(
+            **args,
+            backend=backend,
+            positions=inv_rope_positions if fused else None,
+            cos_sin_cache=inv_rope_cos_sin_cache if fused else None,
+        )
+        return fused
 
     def _forward_prefill(
         self,
@@ -2018,6 +1782,7 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
         output: torch.Tensor,
         attn_metadata: IluFlashMLASparseMetadata | None,
         swa_metadata: DeepseekSparseSWAMetadata,
+        prefill_backend: str | None = None,
     ) -> None:
         """Prefill-side sparse MLA attention (BF16, ilu V4 W4A8).
 
@@ -2029,9 +1794,9 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
         - ``dequantize_and_gather_k_cache`` → :func:`ds4_gather_k_cache`
           (bf16 paged gather, no fp8 dequant).
         - ``combine_topk_swa_indices`` →
-          :func:`ds4_combine_topk_swa_indices` (matches upstream layout
+          :func:`combine_topk_swa_indices` (matches upstream layout
           and pads to ``ceil((topk + window) / 128) * 128`` columns).
-        - ``flash_mla_sparse_fwd`` → :func:`ds4_flash_mla_sparse_fwd`.
+        - ``flash_mla_sparse_fwd`` → :func:`flash_mla_sparse_fwd`.
 
         ``attn_metadata`` may be ``None`` for SWA-only layers (no main
         MLA cache); the loop then gathers only the SWA segment and
@@ -2082,7 +1847,7 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
             # ``topk_indices`` is unused for SWA-only layers (``top_k = 0``
             # tells the kernel to skip its content). We still need a 2D
             # ``[num_tokens, *]`` int32 buffer for the
-            # ``ds4_combine_topk_swa_indices`` shape check; reuse the full
+            # ``combine_topk_swa_indices`` shape check; reuse the full
             # ``topk_indices_buffer[num_decode_tokens:]`` slice (dim-0 only,
             # so it stays contiguous). Slicing ``[:, :1]`` here would yield
             # strides ``(K, 1)`` on shape ``(N, 1)``, which fails the
@@ -2151,7 +1916,7 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
                 query_start_loc_cpu[num_decodes + chunk_end] - prefill_token_base
             )
 
-            combined_indices, combined_lens = ixfops.ds4_combine_topk_swa_indices(
+            combined_indices, combined_lens = ixfops.combine_topk_swa_indices(
                 topk_indices[query_start:query_end],
                 query_start_loc[
                     num_decodes + chunk_start : num_decodes + chunk_end + 1
@@ -2169,7 +1934,8 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
             # 4) Sparse MLA prefill: read from the workspace KV view and
             #    write into the per-token output slice.
             # ------------------------------------------------------------
-            ixfops.ds4_flash_mla_sparse_fwd(
+            ixfops.flash_mla_sparse_fwd(
+                backend=prefill_backend,
                 q=q[query_start:query_end],
                 kv=kv.view(-1, 1, q.shape[-1]),
                 indices=combined_indices.unsqueeze(1),
@@ -2236,7 +2002,7 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
         swa_metadata: DeepseekSparseSWAMetadata,
     ) -> None:
         """SWA-only sliding-window attention (with attn_sink) into ``output``."""
-        ixfops.ds4_swa_attn_fwd(
+        ixfops.swa_attn_fwd(
             q=q,
             kv_cache=swa_k_cache,
             block_table=swa_metadata.prefill_swa_block_table,
@@ -2274,7 +2040,7 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
         assert prefill_seq_lens is not None
 
         # SWA part (no attn_sink -- will be applied in merge)
-        o_swa, lse_swa = ixfops.ds4_swa_attn_fwd(
+        o_swa, lse_swa = ixfops.swa_attn_fwd(
             q=q,
             kv_cache=swa_k_cache,
             block_table=swa_metadata.prefill_swa_block_table,
@@ -2296,7 +2062,7 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
             num_decode_tokens : num_decode_tokens + num_prefill_tokens
         ]
 
-        o_c4, lse_c4 = ixfops.ds4_paged_sparse_attn_fwd(
+        o_c4, lse_c4 = ixfops.paged_sparse_attn_fwd(
             q=q,
             kv_cache=compressed_k_cache,
             block_table=c_block_table,
@@ -2310,7 +2076,7 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
         )
 
         # Merge compressed + SWA via fused kernel
-        ixfops.ds4_merge_attn_outputs(
+        ixfops.merge_attn_outputs(
             output,
             o_c4,
             lse_c4,
@@ -2339,7 +2105,7 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
         assert cu_seqlens_k is not None
 
         # SWA part (no attn_sink -- will be applied in merge)
-        o_swa, lse_swa = ixfops.ds4_swa_attn_fwd(
+        o_swa, lse_swa = ixfops.swa_attn_fwd(
             q=q,
             kv_cache=swa_k_cache,
             block_table=swa_metadata.prefill_swa_block_table,
@@ -2354,7 +2120,7 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
 
         # Dense compressed attention
         c_block_table = attn_metadata.block_table[num_decodes:]
-        o_compressed, lse_compressed = ixfops.ds4_dense_compressed_attn_fwd(
+        o_compressed, lse_compressed = ixfops.dense_compressed_attn_fwd(
             q=q,
             kv_cache=compressed_k_cache,
             block_table=c_block_table,
@@ -2365,7 +2131,7 @@ class IluDeepseekV4MLAAttention(nn.Module, AttentionLayerBase):
         )
 
         # Merge compressed + SWA via fused kernel
-        ixfops.ds4_merge_attn_outputs(
+        ixfops.merge_attn_outputs(
             output,
             o_compressed,
             lse_compressed,
@@ -2403,6 +2169,12 @@ class IluDeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
 
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        # vLLM v0.31.0 (db9527a468) KV-cache layout: allocate_kv_cache binds a 4D
+        # [B, H=1, N, C] tensor; squeeze the singleton head dim -> 3D [B, N, C]
+        # as required by the ilu ixformer indexer kernels (ndim 2 or 3 only).
+        self.kv_cache = kv_cache.squeeze(1)
+
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         # NOTE: Use ``cache_config.block_size`` (default 256) so the indexer
         # cache lives in the same ``KVCacheGroup`` as the main MLA cache,
@@ -2414,9 +2186,9 @@ class IluDeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
         # ``[num_blocks, storage_block_size, head_dim]`` view with no virtual
         # block splitting.
         #
-        # The CUDA ``dsa_indexer_mqa_logits_with_blocks`` kernel itself only
+        # The CUDA ``dsa_indexer_mqa_logits_with_kvcache`` kernel itself only
         # supports block_size in {16, 32, 64}; with block_size=256 the Python
-        # wrapper falls back to ``ref_dsa_indexer_mqa_logits_with_blocks``
+        # wrapper falls back to ``ref_dsa_indexer_mqa_logits_with_kvcache``
         # automatically (see ixformer indexer.py). The fallback is slower but
         # functionally equivalent.
         #
@@ -2428,7 +2200,7 @@ class IluDeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
             num_kv_heads=1,
             head_size=self.head_dim,
             dtype=self.dtype,
-            compress_ratio=self.compress_ratio,
+            tokens_per_state=self.compress_ratio,
         )
 
     def forward(self): ...
@@ -2576,10 +2348,10 @@ class IluDeepseekV4Indexer(nn.Module):
            ``rope_dim`` of ``q`` plus the fused ``weights *
            softmax_scale * (n_head ** -0.5)`` written directly in
            ``q``'s dtype (kernel scales in fp32 and F2T-casts on store),
-           matching the ``dsa_indexer_mqa_logits_with_blocks`` dtype
+           matching the ``dsa_indexer_mqa_logits_with_kvcache`` dtype
            contract for ``weights``.
         5. Per-prefill-chunk and (single) decode batch:
-           ``dsa_indexer_mqa_logits_with_blocks`` (logits) +
+           ``dsa_indexer_mqa_logits_with_kvcache`` (logits) +
            ``dsa_update_topk_indices`` (writes into
            ``self.topk_indices_buffer``).
 
@@ -2603,7 +2375,7 @@ class IluDeepseekV4Indexer(nn.Module):
 
         # ``ds4_fused_indexer_q_rope`` writes ``weights_out`` in q.dtype
         # directly (scaled in fp32 internally, F2T-cast on store), matching
-        # the downstream ``dsa_indexer_mqa_logits_with_blocks`` dtype
+        # the downstream ``dsa_indexer_mqa_logits_with_kvcache`` dtype
         # contract -- no fp32 -> bf16 cast needed.
         weights = torch.empty(
             (q.shape[0], self.n_head),
@@ -2666,7 +2438,7 @@ class IluDeepseekV4Indexer(nn.Module):
                 # ``size(1)`` matches the caller's ``max_context_len`` -- so
                 # callers can pass the raw (possibly odd) token-count
                 # metadata from ``seq_lens.max()`` as-is.
-                logits = ixfops.dsa_indexer_mqa_logits(
+                logits = ixfops.dsa_indexer_mqa_logits_with_kvcache(
                     q[chunk.token_start : chunk.token_end],
                     chunk.cu_seqlens_q,
                     chunk.cu_seq_lens,
@@ -2677,6 +2449,7 @@ class IluDeepseekV4Indexer(nn.Module):
                     max_kv_len=chunk.max_kv_len,
                     max_context_len=chunk.max_context_len,
                     valid_lens=chunk.valid_lens,
+                    packed_queries=True,
                 )
                 ixfops.dsa_update_topk_indices(
                     logits,
@@ -2691,7 +2464,7 @@ class IluDeepseekV4Indexer(nn.Module):
             assert decode_md is not None
             # Ragged (non-uniform query length) decode batches -- e.g. K>=2 MTP
             # where requests carry a variable number of accepted/proposed spec
-            # tokens -- are supported natively. ``dsa_indexer_mqa_logits``
+            # tokens -- are supported natively. ``dsa_indexer_mqa_logits_with_kvcache``
             # iterates requests via ``cu_seqlens_q`` (the same variable-q path
             # prefill uses) and ``cu_seqlen_ks/ke`` carry one causal span per
             # query token, so each decode token is an independent logits/topk
@@ -2706,9 +2479,10 @@ class IluDeepseekV4Indexer(nn.Module):
                 # cannot materialize a bf16 logits matrix with zero columns.
                 topk_buffer[:num_decode_tokens].fill_(-1)
                 return topk_buffer
-            logits = ixfops.dsa_indexer_mqa_logits(
+            score_q, packed_queries = decode_md.float_score_queries()
+            logits = ixfops.dsa_indexer_mqa_logits_with_kvcache(
                 q[:num_decode_tokens],
-                decode_md.cu_seqlens_q,
+                score_q,
                 decode_md.cu_seqlens_kv,
                 kv_cache,
                 decode_md.block_table,
@@ -2717,6 +2491,7 @@ class IluDeepseekV4Indexer(nn.Module):
                 max_kv_len=decode_md.max_kv_len,
                 max_context_len=decode_md.max_context_len,
                 valid_lens=decode_md.valid_lens,
+                packed_queries=packed_queries,
             )
             ixfops.dsa_update_topk_indices(
                 logits,
@@ -2923,3 +2698,201 @@ direct_register_custom_op(
     mutates_args=["out"],
     fake_impl=ilu_deepseek_v4_attention_fake,
 )
+
+
+class IluDeepseekV4Attention(nn.Module):
+    """Top-level attention for an ilu DeepSeek-V4 layer.
+
+    Wires the per-layer modules required by ``load_weights`` and delegates
+    to :class:`IluDeepseekV4MultiHeadLatentAttentionWrapper`.
+
+    This is the bf16-KV stack: the float ``mla_sparse`` / float compressor /
+    int8 indexer kernels, which is what ivcore11 has. The packed fp8 pipeline in
+    ``fp8_attention.py`` registers its sparse-MLA kernels for ivcore30 only and
+    silently falls back to ixformer's ``torch`` reference backend elsewhere, so
+    ``model._build_attention`` picks between the two by architecture.
+
+    The submodule names match :class:`IluDeepseekV4Fp8Attention` exactly, so a
+    checkpoint loads either way; only the compressor sits one level deeper here
+    (on the wrapper), which ``_make_v4_fp8_weights_mapper`` accounts for.
+    """
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        prefix: str,
+        topk_indices_buffer: torch.Tensor | None = None,
+        aux_stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        super().__init__()
+        config = vllm_config.model_config.hf_config
+        quant_config = vllm_config.quant_config
+        layer_id = extract_layer_index(prefix)
+
+        self.layer_id = layer_id
+        self.hidden_size = config.hidden_size
+        self.n_heads = config.num_attention_heads
+        tp_size = get_tensor_model_parallel_world_size()
+        assert self.n_heads % tp_size == 0
+        self.n_local_heads = self.n_heads // tp_size
+
+        self.q_lora_rank = config.q_lora_rank
+        self.o_lora_rank = config.o_lora_rank
+        self.head_dim = config.head_dim
+        self.rope_head_dim = config.qk_rope_head_dim
+        self.nope_head_dim = self.head_dim - self.rope_head_dim
+        self.n_groups = config.o_groups
+        self.n_local_groups = self.n_groups // tp_size
+        self.window_size = config.sliding_window
+
+        if layer_id < config.num_hidden_layers:
+            self.compress_ratio = max(1, config.compress_ratios[layer_id])
+        else:
+            self.compress_ratio = 1
+        self.eps = config.rms_norm_eps
+        self.max_position_embeddings = config.max_position_embeddings
+
+        # Per-head sparse-MLA attn sink (ixformer kernels require
+        # `attn_sink.shape == [h_q]`; h_q == n_local_heads, no head padding).
+        # Init to -inf so a missing/partial load leaves the sink in the
+        # "no effect" state (an attended row with -inf sink behaves as if
+        # the sink weren't merged into the online softmax).
+        self.attn_sink = nn.Parameter(
+            torch.full((self.n_local_heads,), -float("inf"), dtype=torch.float32),
+            requires_grad=False,
+        )
+
+        self.fused_wqa_wkv = MergedColumnParallelLinear(
+            self.hidden_size,
+            [self.q_lora_rank, self.head_dim],
+            bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.fused_wqa_wkv",
+            disable_tp=True,
+        )
+        self.q_norm = RMSNorm(self.q_lora_rank, self.eps)
+        self.wq_b = ColumnParallelLinear(
+            self.q_lora_rank,
+            self.n_heads * self.head_dim,
+            bias=False,
+            quant_config=quant_config,
+            return_bias=False,
+            prefix=f"{prefix}.wq_b",
+        )
+        self.kv_norm = RMSNorm(self.head_dim, self.eps)
+        self.wo_a = ColumnParallelLinear(
+            self.n_heads * self.head_dim // self.n_groups,
+            self.n_groups * self.o_lora_rank,
+            bias=False,
+            quant_config=quant_config,
+            return_bias=False,
+            prefix=f"{prefix}.wo_a",
+        )
+        self.wo_a.is_bmm = True
+        self.wo_a.bmm_batch_size = self.n_local_groups
+        self.wo_b = RowParallelLinear(
+            self.n_groups * self.o_lora_rank,
+            self.hidden_size,
+            bias=False,
+            quant_config=quant_config,
+            # The W4A8 layer used to leave this unreduced and fold the TP
+            # all-reduce into ``allreduce_mhc_post``. The FP8 decoder layer that
+            # builds this class has no ``reduce_x`` on its ``hc_post``, so the
+            # linear reduces on its own.
+            reduce_results=True,
+            return_bias=False,
+            prefix=f"{prefix}.wo_b",
+        )
+        self.softmax_scale = self.head_dim**-0.5
+        # The compressed-tensors IluQuantConfig path doesn't carry scale_fmt;
+        # default to ue8m0 for forward-time helpers (stage 1 doesn't use it).
+        self.scale_fmt = (
+            (config.quantization_config or {}).get("scale_fmt", "ue8m0")
+            if isinstance(config.quantization_config, dict)
+            else "ue8m0"
+        )
+
+        rope_parameters = config.rope_parameters
+        rope_parameters["rope_theta"] = (
+            config.compress_rope_theta if self.compress_ratio > 1 else config.rope_theta
+        )
+        if config.rope_parameters["rope_type"] != "default":
+            config.rope_parameters["rope_type"] = (
+                "deepseek_yarn"
+                if config.rope_parameters.get("apply_yarn_scaling", True)
+                else "deepseek_llama_scaling"
+            )
+        rope_parameters["mscale"] = 0
+        rope_parameters["mscale_all_dim"] = 0
+        rope_parameters["is_deepseek_v4"] = True
+        rope_parameters["rope_dim"] = self.rope_head_dim
+        self.rotary_emb = get_rope(
+            self.head_dim,
+            max_position=self.max_position_embeddings,
+            rope_parameters=rope_parameters,
+            is_neox_style=False,
+            dtype=config.torch_dtype,
+        )
+
+        self.indexer = None
+        if self.compress_ratio == 4:
+            self.indexer = IluDeepseekV4Indexer(
+                vllm_config,
+                config=config,
+                hidden_size=self.hidden_size,
+                q_lora_rank=self.q_lora_rank,
+                quant_config=quant_config,
+                cache_config=vllm_config.cache_config,
+                topk_indices_buffer=topk_indices_buffer,
+                compress_ratio=self.compress_ratio,
+                prefix=f"{prefix}.indexer",
+            )
+
+        mla_modules = IluDeepseekV4MLAModules(
+            vllm_config=vllm_config,
+            fused_wqa_wkv=self.fused_wqa_wkv,
+            q_norm=self.q_norm,
+            wq_b=self.wq_b,
+            kv_norm=self.kv_norm,
+            wo_a=self.wo_a,
+            wo_b=self.wo_b,
+            attn_sink=self.attn_sink,
+            rotary_emb=self.rotary_emb,
+            indexer=self.indexer,
+            indexer_rotary_emb=self.rotary_emb,
+            topk_indices_buffer=topk_indices_buffer,
+            aux_stream=aux_stream,
+        )
+        self.mla_attn = IluDeepseekV4MultiHeadLatentAttentionWrapper(
+            hidden_size=self.hidden_size,
+            num_heads=self.n_local_heads,
+            head_dim=self.head_dim,
+            scale=self.softmax_scale,
+            qk_nope_head_dim=self.nope_head_dim,
+            qk_rope_head_dim=self.rope_head_dim,
+            v_head_dim=self.head_dim,
+            q_lora_rank=self.q_lora_rank,
+            kv_lora_rank=self.head_dim,
+            o_lora_rank=self.o_lora_rank,
+            mla_modules=mla_modules,
+            window_size=self.window_size,
+            compress_ratio=self.compress_ratio,
+            cache_config=vllm_config.cache_config,
+            quant_config=quant_config,
+            prefix=prefix,
+        )
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        llama_4_scaling: torch.Tensor | None,
+        fused_wqa_wkv_input: tuple[torch.Tensor, torch.Tensor, torch.dtype]
+        | None = None,
+    ):
+        return self.mla_attn(
+            positions,
+            hidden_states,
+            llama_4_scaling,
+            fused_wqa_wkv_input=fused_wqa_wkv_input,
+        )

@@ -16,10 +16,7 @@ No GPU required.
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 from vllm_iluvatar.config.speculative import (
-    make_create_draft_parallel_config,
     make_hf_config_override,
     make_post_init,
 )
@@ -101,14 +98,15 @@ def test_remaps_deepseek_v32_after_community_routing():
     assert result.architectures == ["DeepseekV32MTPModel"]
 
 
-def test_remaps_deepseek_v4_after_community_routing():
-    orig = _make_orig([], out_architectures=["DeepSeekV4MTPModel"])
+def test_remaps_hy_v4_after_community_routing():
+    orig = _make_orig([], out_architectures=["DeepSeekMTPModel"])
     wrapped = make_hf_config_override(orig)
 
-    cfg = _FakeHFConfig(["IluDeepseekV4ForCausalLM"])
+    cfg = _FakeHFConfig(["HYV4ForCausalLM"])
     result = wrapped(cfg)
 
-    assert result.architectures == ["IluDeepSeekV4MTPModel"]
+    assert result.architectures == ["HYV4MTPModel"]
+    assert result.model_type == "deepseek_mtp"
 
 
 # --- factory: non-ilu passthrough ------------------------------------------
@@ -172,32 +170,23 @@ def test_preserves_orig_metadata():
     assert wrapped.__name__ == "hf_config_override"
 
 
-# --- factory: DSpark post-init remap ----------------------------------------
+# --- factory: DSpark post-init ----------------------------------------------
 
 
-def test_post_init_remaps_dspark_draft_for_ilu_deepseek_v4():
+def test_post_init_never_remaps_the_dspark_draft_arch():
+    # Every ilu DSpark draft registers itself under the community
+    # ``DSparkDraftModel`` name, so there is nothing left to remap here.
     calls = []
 
     def orig(self):
         calls.append(self)
 
     wrapped = make_post_init(orig)
-    cfg = _FakeSpeculativeConfig(target_architectures=["IluDeepseekV4ForCausalLM"])
-
-    wrapped(cfg)
-
-    assert calls == [cfg]
-    assert cfg.draft_model_config.hf_config.architectures == ["IluDSparkDraftModel"]
-    assert cfg.draft_model_config.architectures == ["IluDSparkDraftModel"]
-    assert cfg.update_arch_calls == 1
-
-
-def test_post_init_leaves_non_ilu_dspark_draft_unchanged():
-    wrapped = make_post_init(lambda self: None)
     cfg = _FakeSpeculativeConfig(target_architectures=["DeepseekV32ForCausalLM"])
 
     wrapped(cfg)
 
+    assert calls == [cfg]
     assert cfg.draft_model_config.hf_config.architectures == ["DSparkDraftModel"]
     assert cfg.update_arch_calls == 0
 
@@ -206,75 +195,13 @@ def test_post_init_skips_non_dspark_methods():
     wrapped = make_post_init(lambda self: None)
     cfg = _FakeSpeculativeConfig(
         method="mtp",
-        target_architectures=["IluDeepseekV4ForCausalLM"],
+        target_architectures=["DeepseekV32ForCausalLM"],
     )
 
     wrapped(cfg)
 
     assert cfg.draft_model_config.hf_config.architectures == ["DSparkDraftModel"]
     assert cfg.update_arch_calls == 0
-
-
-# --- factory: draft PP=1 ---------------------------------------------------
-
-
-def test_draft_parallel_config_forces_pp1_on_two_arg_orig():
-    from dataclasses import dataclass
-
-    @dataclass
-    class _Cfg:
-        pipeline_parallel_size: int
-        tensor_parallel_size: int
-
-    def orig(target, tp):
-        return _Cfg(
-            pipeline_parallel_size=target.pipeline_parallel_size,
-            tensor_parallel_size=tp,
-        )
-
-    wrapped = make_create_draft_parallel_config(orig)
-    out = wrapped(SimpleNamespace(pipeline_parallel_size=8), 4)
-    assert out.pipeline_parallel_size == 1
-    assert out.tensor_parallel_size == 4
-
-
-def test_draft_parallel_config_passes_pp_to_three_arg_orig():
-    from dataclasses import dataclass
-
-    @dataclass
-    class _Cfg:
-        pipeline_parallel_size: int
-        tensor_parallel_size: int
-
-    def orig(target, tp, speculative_draft_pipeline_parallel_size):
-        return _Cfg(
-            pipeline_parallel_size=speculative_draft_pipeline_parallel_size,
-            tensor_parallel_size=tp,
-        )
-
-    wrapped = make_create_draft_parallel_config(orig)
-    out = wrapped(SimpleNamespace(pipeline_parallel_size=8), 4, 8)
-    assert out.pipeline_parallel_size == 1
-
-
-def test_draft_parallel_config_keeps_pp1_when_target_is_pp1():
-    from dataclasses import dataclass
-
-    @dataclass
-    class _Cfg:
-        pipeline_parallel_size: int
-        tensor_parallel_size: int
-
-    def orig(target, tp):
-        return _Cfg(
-            pipeline_parallel_size=target.pipeline_parallel_size,
-            tensor_parallel_size=tp,
-        )
-
-    wrapped = make_create_draft_parallel_config(orig)
-    out = wrapped(SimpleNamespace(pipeline_parallel_size=1), 4)
-    assert out.pipeline_parallel_size == 1
-    assert out.tensor_parallel_size == 4
 
 
 # --- wiring: general patch binds onto the real class -----------------------
@@ -284,9 +211,8 @@ def test_patch_binds_wrapper_as_staticmethod():
     import inspect
 
     from vllm.config.speculative import SpeculativeConfig
-    from vllm.engine.arg_utils import EngineArgs
 
-    from vllm_iluvatar.ilu_patch.general_patches import patch_speculative_config
+    from vllm_iluvatar.ilu_patch.general_patches.models import patch_speculative_config
 
     patch_speculative_config.register()
 
@@ -300,35 +226,18 @@ def test_patch_binds_wrapper_as_staticmethod():
     assert hasattr(SpeculativeConfig.__post_init__, "__wrapped__"), (
         "__post_init__ not wrapped by the ilu override"
     )
-    draft_pp = inspect.getattr_static(
-        SpeculativeConfig, "create_draft_parallel_config"
-    )
-    assert isinstance(draft_pp, staticmethod), (
-        "create_draft_parallel_config must stay a staticmethod"
-    )
-    assert hasattr(SpeculativeConfig.create_draft_parallel_config, "__wrapped__"), (
-        "create_draft_parallel_config not wrapped by the ilu override"
-    )
-    assert hasattr(EngineArgs.create_speculative_config, "__wrapped__"), (
-        "create_speculative_config not wrapped by the ilu override"
-    )
 
 
 def test_patch_register_is_idempotent():
     from vllm.config.speculative import SpeculativeConfig
-    from vllm.engine.arg_utils import EngineArgs
 
-    from vllm_iluvatar.ilu_patch.general_patches import patch_speculative_config
+    from vllm_iluvatar.ilu_patch.general_patches.models import patch_speculative_config
 
     patch_speculative_config.register()
     first = SpeculativeConfig.hf_config_override
     first_post_init = SpeculativeConfig.__post_init__
-    first_draft_pp = SpeculativeConfig.create_draft_parallel_config
-    first_create = EngineArgs.create_speculative_config
     patch_speculative_config.register()
     patch_speculative_config.register()
 
     assert SpeculativeConfig.hf_config_override is first
     assert SpeculativeConfig.__post_init__ is first_post_init
-    assert SpeculativeConfig.create_draft_parallel_config is first_draft_pp
-    assert EngineArgs.create_speculative_config is first_create

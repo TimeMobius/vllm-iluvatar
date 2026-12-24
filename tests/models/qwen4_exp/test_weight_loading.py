@@ -2,13 +2,103 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import pytest
-
+import torch
 from vllm.model_executor.models.qwen3_vl import Qwen3_VisionTransformer
+
 from vllm_iluvatar.models.qwen4_exp.model import (
     Qwen4ExpForConditionalGeneration,
     Qwen4ExpModel,
     _remap_qsa_cache_scale_name,
 )
+
+
+def test_quantized_loading_rejects_missing_scale_even_if_weight_loaded() -> None:
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.models.qwen4_exp.loading import verify_quantized_weights_loaded
+
+    model = torch.nn.Module()
+    model.register_parameter("weight", torch.nn.Parameter(torch.ones(4, 4)))
+    model.register_parameter("weight_scale", torch.nn.Parameter(torch.ones(4, 1)))
+    config = SimpleNamespace(get_name=lambda: "compressed-tensors")
+    with pytest.raises(RuntimeError, match="weight_scale"):
+        verify_quantized_weights_loaded(model, {"weight"}, config)
+    verify_quantized_weights_loaded(model, {"weight", "weight_scale"}, config)
+
+
+def test_quantized_loading_resolves_real_moe_runner_parameter_paths() -> None:
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+
+    from vllm_iluvatar.models.qwen4_exp.loading import verify_quantized_weights_loaded
+
+    runner = MoERunner.__new__(MoERunner)
+    torch.nn.Module.__init__(runner)
+    runner.routed_experts = torch.nn.Module()
+    runner.routed_experts.register_parameter(
+        "w13_weight", torch.nn.Parameter(torch.ones(1))
+    )
+    runner.routed_experts.register_parameter(
+        "w13_weight_scale", torch.nn.Parameter(torch.ones(1))
+    )
+    model = torch.nn.Module()
+    model.experts = runner
+    config = SimpleNamespace(get_name=lambda: "compressed-tensors")
+    with pytest.raises(RuntimeError, match="w13_weight_scale"):
+        verify_quantized_weights_loaded(model, {"experts.w13_weight"}, config)
+    verify_quantized_weights_loaded(
+        model, {"experts.w13_weight", "experts.w13_weight_scale"}, config
+    )
+
+
+def test_conditional_generation_quantized_loading_handles_interleaved_visual_weights() -> (
+    None
+):
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.models.qwen4_exp.model import Qwen4ExpForCausalLM
+
+    lm = Qwen4ExpForCausalLM.__new__(Qwen4ExpForCausalLM)
+    torch.nn.Module.__init__(lm)
+    lm.config = SimpleNamespace(ple_layer_ids=[])
+    lm.quant_config = SimpleNamespace(
+        get_name=lambda: "compressed-tensors",
+        get_cache_scale_mapper=lambda: Qwen4ExpModel.hf_to_vllm_mapper,
+        get_checkpoint_weight_mapper=lambda: Qwen4ExpModel.hf_to_vllm_mapper,
+        _ignore_unexpected_suffixes=[],
+    )
+    lm._verify_quantized_weights = False
+    lm.model = torch.nn.Module()
+    lm.model.register_parameter("weight", torch.nn.Parameter(torch.zeros(2, 2)))
+    lm.model.register_parameter("weight_scale", torch.nn.Parameter(torch.zeros(2, 1)))
+    lm.lm_head = torch.nn.Module()
+    lm.lm_head.register_parameter("weight", torch.nn.Parameter(torch.zeros(2, 2)))
+
+    visual = torch.nn.Module()
+    visual.register_parameter("weight", torch.nn.Parameter(torch.zeros(2, 2)))
+
+    vl = Qwen4ExpForConditionalGeneration.__new__(Qwen4ExpForConditionalGeneration)
+    torch.nn.Module.__init__(vl)
+    vl.language_model_only = False
+    vl.language_model = lm
+    vl.visual = visual
+
+    # Shard 1 has language_model weights followed by visual weights; a later
+    # shard has lm_head.weight, splitting language_model into two groupby chunks.
+    interleaved = [
+        ("model.language_model.weight", torch.ones(2, 2)),
+        ("model.language_model.weight_scale", torch.ones(2, 1)),
+        ("model.visual.weight", torch.ones(2, 2)),
+        ("lm_head.weight", torch.ones(2, 2)),
+    ]
+    loaded = vl.load_weights(interleaved)
+    assert loaded == {
+        "language_model.model.weight",
+        "language_model.model.weight_scale",
+        "visual.weight",
+        "language_model.lm_head.weight",
+    }
 
 
 @pytest.mark.parametrize(
@@ -141,62 +231,11 @@ def test_only_qsa_main_cache_scales_move_to_the_merged_owner(
     assert _remap_qsa_cache_scale_name(checkpoint_name, frozenset({0})) == model_name
 
 
-@pytest.mark.parametrize(
-    ("checkpoint_name", "model_name"),
-    [
-        ("mtp.fc_embedding.weight", "model.fc_embedding.weight"),
-        (
-            "model.mtp.layers.0.self_attn.q_proj.weight",
-            "model.layers.0.self_attn.q_proj.weight",
-        ),
-        (
-            "model.language_model.mtp.pre_fc_norm_hidden.weight",
-            "model.pre_fc_norm_hidden.weight",
-        ),
-        ("model.shared_head.head.weight", "lm_head.weight"),
-        (
-            "language_model.model.shared_head.head.weight",
-            "lm_head.weight",
-        ),
-        (
-            "model.language_model.model.embed_tokens.weight",
-            "model.embed_tokens.weight",
-        ),
-        (
-            "model.language_model.embed_tokens.weight",
-            "model.embed_tokens.weight",
-        ),
-        (
-            "language_model.embed_tokens.weight",
-            "model.embed_tokens.weight",
-        ),
-        (
-            "model.language_model.shared_head.head.weight",
-            "lm_head.weight",
-        ),
-        (
-            "model.language_model.model.lm_head.weight",
-            "lm_head.weight",
-        ),
-        (
-            "model.language_model.mtp.layers.0.mlp.experts.gate_up_proj",
-            "model.layers.0.mlp.experts.gate_up_proj",
-        ),
-        ("model.language_model.layers.0.mlp.down_proj.weight", None),
-    ],
-)
-@pytest.mark.skip(reason="Qwen4Exp MTP weight remapping is gated off")
-def test_qwen4_exp_mtp_weight_name_mapping(
-    checkpoint_name: str,
-    model_name: str | None,
-) -> None:
-    assert _remap_mtp_weight_name(checkpoint_name) == model_name
-
-
 def test_ple_backbone_only_skips_ple_weight_names() -> None:
     from types import SimpleNamespace
 
     from vllm.model_executor.models.utils import WeightsMapper
+
     from vllm_iluvatar.models.qwen4_exp.model import _ple_skip_substrs
 
     assert _ple_skip_substrs(SimpleNamespace(ple_layer_ids=[2])) == ()

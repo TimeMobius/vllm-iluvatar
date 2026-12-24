@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """fp8-only sliding-window-attention (SWA) stack for DeepSeek-V4.
 
-The fp8 attention unifies prefill and decode onto a single
-``ds4_sparse_mla_fp8_decode`` call over all tokens, which needs a
-contiguous ``[0:num_actual]`` SWA index buffer covering both. So fp8 gets its
-own lean ``IluFp8SWAMetadata`` and a builder that fully overrides ``build()``
+Packed decode and small-prefill batches use a contiguous ``[0:num_actual]``
+SWA index buffer. Large causal TP1 prefill additionally consumes request-local
+coordinates and gather lengths. FP8 therefore has its own
+``IluFp8SWAMetadata`` and a builder that fully overrides ``build()``
 (one position-based SWA pass over the full token range) while still subclassing
 the community builder to inherit ``__init__`` (CUDA-graph-fixed persistent
 buffers + spec-decode ``decode_threshold`` / ``window_size``). Kept model-local
@@ -18,9 +18,12 @@ from typing import TYPE_CHECKING
 
 import ixformer.inference.functions as ixfops
 import torch
+from vllm.config import get_current_vllm_config
+from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
+from vllm.v1.kv_cache_interface import SlidingWindowMLASpec, get_kv_quant_mode
 
 from vllm_iluvatar.v1.attention.backends.mla.ilu_sparse_swa import (
     IluDeepseekSparseSWABackend,
@@ -38,11 +41,10 @@ _FP8_SWA_INDEX_ALIGN = 256
 
 @dataclass
 class IluFp8SWAMetadata:
-    """Lean SWA metadata for the fp8 unified (single-call) MQA path.
+    """SWA metadata for packed decode and eager sparse FP8 prefill.
 
-    Only carries what ``fp8_attention.py`` consumes; every tensor is a slice of
-    a persistent, fixed-address buffer so CUDA-graph capture / replay stays
-    valid.
+    Decode tensors remain views of persistent buffers for graph replay.
+    Request-local prefill fields are optional and used only in eager prefill.
     """
 
     # Contiguous all-token (decode + prefill) SWA window slots / lengths.
@@ -69,9 +71,27 @@ class IluFp8SWAMetadata:
     num_decode_tokens: int = 0
     num_prefill_tokens: int = 0
 
+    # Eager prefill consumes local query/request coordinates and paged caches.
+    # Pure decode leaves these tensor fields None (its graph buffers unchanged).
+    num_decodes: int = 0
+    num_prefills: int = 0
+    # Scheduler's CPU bound; selecting a measured short-context crossover must
+    # not require reading the GPU seq_lens tensor back to the host.
+    max_prefill_seq_len: int = 0
+    query_start_loc: torch.Tensor | None = None
+    query_start_loc_cpu: torch.Tensor | None = None
+    block_table: torch.Tensor | None = None
+    prefill_seq_lens: torch.Tensor | None = None
+    prefill_gather_lens: torch.Tensor | None = None
+
+    # False for a DSpark draft block (all queries attend bidirectionally within
+    # the block). Mirrors the ``causal`` field the W4A8 builder exposes so a
+    # DSpark/DFlash proposer can verify the builder honored the request.
+    causal: bool = True
+
 
 class IluDeepseekV4Fp8SWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
-    """fp8-only SWA metadata builder for the unified (single-call) MQA path.
+    """FP8 SWA builder for the packed path and request-local prefill gather.
 
     Reuses the community ``__init__`` write buffer (``size(-1)==window_size``).
     ``build()`` is fully overridden and, when ``window_size`` is not 256-aligned,
@@ -97,22 +117,35 @@ class IluDeepseekV4Fp8SWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
         else:
             self._packed_swa_indices = None
 
+        # Each DSpark draft query sees the context window and the whole draft
+        # block. Its wider output buffer still needs 256-aligned backing rows.
+        spec_config = get_current_vllm_config().speculative_config
+        self.is_dspark = spec_config is not None and spec_config.use_dspark()
+        if self.is_dspark:
+            draft_width = self.window_size + self.num_speculative_tokens
+            self.noncausal_index_width = (
+                cdiv(draft_width, _FP8_SWA_INDEX_ALIGN) * _FP8_SWA_INDEX_ALIGN
+            )
+            self._decode_swa_indices_noncausal = self.decode_swa_indices.new_full(
+                (self.decode_swa_indices.shape[0], 1, self.noncausal_index_width),
+                -1,
+            )
+            # Entry zero stays zero, making prefix[offset] an exclusive count.
+            self._dspark_valid_prefix = self.decode_swa_lens.new_zeros(
+                (self.decode_swa_lens.numel() + 1,)
+            )
+        else:
+            self.noncausal_index_width = 0
+            self._decode_swa_indices_noncausal = None
+
     def build(
         self,
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
+        replay_start: torch.Tensor | None = None,
     ) -> IluFp8SWAMetadata:
-        # The community builder branches on ``causal`` and switches to a
-        # non-causal kernel with wider index buffers for DSpark. This builder
-        # only implements the causal window, so reject the other mode instead
-        # of silently computing the wrong windows.
-        if not getattr(common_attn_metadata, "causal", True):
-            raise NotImplementedError(
-                "IluDeepseekV4Fp8SWAMetadataBuilder only supports causal "
-                "attention; the non-causal (DSpark) path is not implemented "
-                "for the raw-FP8 DeepSeek-V4 model."
-            )
+        causal = getattr(common_attn_metadata, "causal", True)
 
         seq_lens = common_attn_metadata.seq_lens
         query_start_loc = common_attn_metadata.query_start_loc
@@ -128,6 +161,15 @@ class IluDeepseekV4Fp8SWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
         )
         num_swa_tokens = num_decode_tokens + num_prefill_tokens
 
+        # The shared prefill combiner uses the full causal SWA window. Until
+        # bounded replay is carried through both gather and combine, reject an
+        # explicit boundary instead of gathering a shorter, incompatible pool.
+        # Pure decode and non-causal DSpark keep their existing behavior.
+        if num_prefills > 0 and causal and replay_start is not None:
+            raise ValueError(
+                "FP8 sparse prefill does not support explicit replay_start"
+            )
+
         # Fixed-address buffers (allocated in the inherited __init__) keep CUDA
         # graph capture valid across replays.
         token_to_req_indices = common_attn_metadata.token_to_req_indices(
@@ -137,38 +179,91 @@ class IluDeepseekV4Fp8SWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
         is_valid_token.copy_(slot_mapping >= 0)
 
         if num_swa_tokens > 0:
-            # ``ds4_compute_swa_decode_indices_and_lens`` is purely
-            # position-based, so a single pass over the full range yields the
-            # correct causal SWA windows for both decode and prefill tokens.
             # CUDA-graph padding safety: zero ``decode_swa_lens`` past the real
             # token count so padded rows the captured op still visits carry
             # ``topk_length == 0`` (attend nothing); their stale index contents
             # are never read.
             self.decode_swa_lens[num_swa_tokens:] = 0
-            ixfops.ds4_compute_swa_decode_indices_and_lens(
-                swa_indices=self.decode_swa_indices,
-                swa_lens=self.decode_swa_lens,
-                window_size=self.window_size,
-                query_start_loc=query_start_loc,
-                seq_lens=seq_lens,
-                token_to_req_indices=token_to_req_indices,
-                is_valid_token=is_valid_token,
-                block_table=block_table,
-                block_size=self.block_size,
-                num_decode_tokens=num_swa_tokens,
-            )
-            if self._packed_swa_indices is not None:
-                self._packed_swa_indices[:num_swa_tokens, :, : self.window_size].copy_(
-                    self.decode_swa_indices[:num_swa_tokens]
+            if not causal:
+                assert self.is_dspark, (
+                    "Non-causal DeepseekV4 fp8 SWA is only supported for the "
+                    "DSpark speculation mode, but causal=False was set without "
+                    "DSpark."
                 )
+                # ixformer uses offset differences as draft lengths. Count only
+                # valid queries when a draft is truncated at max_model_len.
+                torch.cumsum(
+                    is_valid_token[:num_swa_tokens],
+                    dim=0,
+                    dtype=torch.int32,
+                    out=self._dspark_valid_prefix[1 : num_swa_tokens + 1],
+                )
+                valid_query_start_loc = self._dspark_valid_prefix.index_select(
+                    0, query_start_loc.clamp_max(num_swa_tokens)
+                )
+                ixfops.ds4_compute_dspark_noncausal_swa_indices_and_lens(
+                    swa_indices=self._decode_swa_indices_noncausal,
+                    swa_lens=self.decode_swa_lens,
+                    window_size=self.window_size,
+                    index_width=self.noncausal_index_width,
+                    query_start_loc=valid_query_start_loc,
+                    seq_lens=seq_lens,
+                    token_to_req_indices=token_to_req_indices,
+                    is_valid_token=is_valid_token,
+                    block_table=block_table,
+                    block_size=self.block_size,
+                    num_decode_tokens=num_swa_tokens,
+                    backend="ixformer_native",
+                )
+            else:
+                # ``ds4_compute_swa_decode_indices_and_lens`` is purely
+                # position-based, so a single pass over the full range yields the
+                # correct causal SWA windows for both decode and prefill tokens.
+                ixfops.ds4_compute_swa_decode_indices_and_lens(
+                    swa_indices=self.decode_swa_indices,
+                    swa_lens=self.decode_swa_lens,
+                    window_size=self.window_size,
+                    query_start_loc=query_start_loc,
+                    seq_lens=seq_lens,
+                    token_to_req_indices=token_to_req_indices,
+                    is_valid_token=is_valid_token,
+                    block_table=block_table,
+                    block_size=self.block_size,
+                    num_decode_tokens=num_swa_tokens,
+                )
+                if self._packed_swa_indices is not None:
+                    self._packed_swa_indices[
+                        :num_swa_tokens, :, : self.window_size
+                    ].copy_(self.decode_swa_indices[:num_swa_tokens])
 
-        # Narrow to window_size: squeezed 2D view is (T, window_size) with
-        # stride(0) 256-aligned.
-        all_swa_indices = (
-            self._packed_swa_indices[:num_swa_tokens, :, : self.window_size]
-            if self._packed_swa_indices is not None
-            else self.decode_swa_indices[:num_swa_tokens]
-        )
+        # Both paths expose 256-aligned rows. Only causal rows need narrowing.
+        if not causal and self.is_dspark:
+            all_swa_indices = self._decode_swa_indices_noncausal[:num_swa_tokens]
+        elif self._packed_swa_indices is not None:
+            all_swa_indices = self._packed_swa_indices[
+                :num_swa_tokens, :, : self.window_size
+            ]
+        else:
+            all_swa_indices = self.decode_swa_indices[:num_swa_tokens]
+
+        prefill_seq_lens = None
+        prefill_gather_lens = None
+        if num_prefills > 0 and causal:
+            prefill_seq_lens = seq_lens[num_decodes : num_decodes + num_prefills]
+            prefill_gather_lens = torch.empty(
+                num_prefills,
+                dtype=torch.int32,
+                device=seq_lens.device,
+            )
+            ixfops.ds4_compute_swa_prefill_gather_lens(
+                prefill_gather_lens,
+                seq_lens,
+                query_start_loc,
+                num_prefills,
+                num_decodes,
+                self.window_size,
+                replay_start=self.no_replay_start,
+            )
 
         return IluFp8SWAMetadata(
             all_swa_indices=all_swa_indices,
@@ -180,6 +275,19 @@ class IluDeepseekV4Fp8SWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
             num_actual_tokens=num_swa_tokens,
             num_decode_tokens=num_decode_tokens,
             num_prefill_tokens=num_prefill_tokens,
+            num_decodes=num_decodes,
+            num_prefills=num_prefills,
+            max_prefill_seq_len=(
+                common_attn_metadata.max_seq_len if num_prefills else 0
+            ),
+            query_start_loc=query_start_loc if num_prefills else None,
+            query_start_loc_cpu=(
+                common_attn_metadata.query_start_loc_cpu if num_prefills else None
+            ),
+            block_table=block_table if num_prefills else None,
+            prefill_seq_lens=prefill_seq_lens,
+            prefill_gather_lens=prefill_gather_lens,
+            causal=causal,
         )
 
 
@@ -204,3 +312,21 @@ class IluDeepseekV4Fp8SWACache(IluDeepseekV4SWACache):
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return IluDeepseekV4Fp8SWABackend
+
+    def get_kv_cache_spec(self, vllm_config):
+        if self.dtype != torch.float8_e4m3fn:
+            return super().get_kv_cache_spec(vllm_config)
+        return SlidingWindowMLASpec(
+            bounded_replay=self.bounded_replay,
+            block_size=self.block_size,
+            num_kv_heads=1,
+            max_tp_shards=1,
+            head_size=self.head_dim,
+            head_size_v=0,
+            dtype=self.dtype,
+            sliding_window=self.window_size,
+            cache_dtype_str="fp8",
+            model_version="deepseek_v4",
+            alignment=64,
+            kv_quant_mode=get_kv_quant_mode("fp8"),
+        )

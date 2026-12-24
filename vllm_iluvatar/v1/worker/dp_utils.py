@@ -1,18 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Upstream reference: vLLM v0.27.1 (6e448d0),
-# vllm/v1/worker/dp_utils.py.
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 """Corresponds to: vllm/v1/worker/dp_utils.py
 
 ILU override implementation for DP batch coordination. This module holds only
 the upstream-mirrored implementation; the runtime wiring, source fingerprint,
 and signature checks live in
-``ilu_patch.general_patches.patch_dp_utils`` and are auto-discovered during
+``ilu_patch.general_patches.distributed.patch_dp_utils`` and are auto-discovered during
 ``register_general``.
 
 Target   : vllm.v1.worker.dp_utils.coordinate_batch_across_dp
-Baseline : plugin/vllm 0.24.0 runtime source
+Baseline : v0.31.0 (db9527a468) runtime source
 Why      : DeepSeek-V4 hybrid DP+EP must know whether every DP rank is in
            decode-only mode before switching decode to the LL collective path.
            The same coordination also disables CUDA graph replay when any DP
@@ -33,6 +29,7 @@ import torch.distributed as dist
 from vllm.config import ParallelConfig
 from vllm.distributed.parallel_state import get_dp_group
 from vllm.logger import init_logger
+from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.ubatch_utils import (
     check_ubatch_thresholds,
     is_last_ubatch_empty,
@@ -48,6 +45,12 @@ _ILU_LAST_ALL_RANKS_DECODE_ONLY = False
 
 def get_last_all_ranks_decode_only() -> bool:
     return _ILU_LAST_ALL_RANKS_DECODE_ONLY
+
+
+def set_last_all_ranks_decode_only(value: bool) -> None:
+    """Publish the decode phase agreed by any V1 or external DP coordinator."""
+    global _ILU_LAST_ALL_RANKS_DECODE_ONLY
+    _ILU_LAST_ALL_RANKS_DECODE_ONLY = bool(value)
 
 
 def _get_device_and_group(parallel_config: ParallelConfig):
@@ -179,6 +182,32 @@ def coordinate_batch_across_dp(
         num_tokens_pre_cudagraph_padding = num_tokens_padded
     assert num_tokens_padded >= num_tokens_unpadded
     assert num_tokens_pre_cudagraph_padding >= num_tokens_unpadded
+    # <<< ILU MODIFICATION <<<
+
+    # >>> ILU MODIFICATION — mirror the community 0.31.0 skip_dp_coordination
+    # early exit. No all-reduce runs here, so all_ranks_decode_only stays as
+    # the local uniform_decode value; publish it and honor the opt-in 4-value
+    # return contract the same way as the DP-size-1 early exit above.
+    if should_skip_dp_coordination():
+        should_ubatch = should_attempt_ubatching and not is_last_ubatch_empty(
+            num_tokens_unpadded,
+            num_tokens_padded,
+            parallel_config.num_ubatches,
+        )
+        num_tokens_after_padding = torch.full(
+            (parallel_config.data_parallel_size,),
+            num_tokens_padded,
+            dtype=torch.int32,
+        )
+        _ILU_LAST_ALL_RANKS_DECODE_ONLY = all_ranks_decode_only
+        if return_all_ranks_decode_only:
+            return (
+                should_ubatch,
+                num_tokens_after_padding,
+                cudagraph_mode,
+                all_ranks_decode_only,
+            )
+        return should_ubatch, num_tokens_after_padding, cudagraph_mode
     # <<< ILU MODIFICATION <<<
 
     tensor = _run_ar(

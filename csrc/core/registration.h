@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-// Upstream reference: vLLM v0.27.1 (6e448d0),
-// csrc/core/registration.h.
-// Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 // Mirror of vLLM upstream csrc/core/registration.h.
 //
 // Provides the small set of macros the plugin's torch_bindings.cpp relies on:

@@ -1,7 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Upstream reference: vLLM v0.27.1 (6e448d0), setup.py (requirements reader).
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 """Build entry point for the vllm_iluvatar plugin.
 
 Project metadata lives in pyproject.toml (PEP 621); the version is loaded from
@@ -44,6 +41,7 @@ ROOT_DIR = Path(__file__).resolve().parent
 
 STARTUP_PATCH_ENV = "VLLM_ILUVATAR_ENABLE_STARTUP_PATCH"
 PTH_NAME = "vllm_iluvatar_startup_patch.pth"
+PRELOAD_LIB_NAME = "libilu_malloc_tail_pad.so"
 # Inert unless the env flag is "1" (set by register_platform); only then does
 # Python startup call into the plugin to apply the early compat shims.
 PTH_CONTENT = (
@@ -66,8 +64,9 @@ def _load_version() -> str:
 
 
 def write_git_id() -> None:
-    """Bake `[branch] <sha>` into vllm_iluvatar/_git_id.py for the installed wheel."""
+    """Record the source commit and working tree state in the wheel."""
     git_id = "unknown"
+    git_dirty = None
     if (ROOT_DIR / ".git").exists():
         try:
             git = ["git", "-c", f"safe.directory={ROOT_DIR}", "-C", str(ROOT_DIR)]
@@ -80,12 +79,17 @@ def write_git_id() -> None:
                 text=True,
             ).strip()
             git_id = f"[{branch}] {sha}"
+            status = subprocess.check_output(
+                git + ["status", "--porcelain=v1"], text=True
+            )
+            git_dirty = bool(status.strip())
         except (OSError, subprocess.CalledProcessError):
             pass
     (ROOT_DIR / "vllm_iluvatar" / "_git_id.py").write_text(
-        f'__git_id__ = "{git_id}"\n', encoding="utf-8"
+        f"__git_id__ = {git_id!r}\n__git_dirty__ = {git_dirty!r}\n",
+        encoding="utf-8",
     )
-    logging.info("Wrote vllm_iluvatar/_git_id.py: %s", git_id)
+    logging.info("Wrote vllm_iluvatar/_git_id.py: %s, dirty=%s", git_id, git_dirty)
 
 
 def get_requirements() -> list[str]:
@@ -233,11 +237,27 @@ class CMakeBuildExt(build_ext):
             "--target",
             "_C",
             "_C_self_id",
+            "ilu_malloc_tail_pad",
             "--parallel",
             str(num_jobs),
         ]
         logging.info("Running CMake build: %s", " ".join(build_cmd))
         subprocess.run(build_cmd, cwd=build_temp, env=cmake_env, check=True)
+
+    def get_outputs(self):
+        outputs = list(super().get_outputs())
+        preload_out = str(Path(self.build_lib) / "vllm_iluvatar" / PRELOAD_LIB_NAME)
+        if preload_out not in outputs:
+            outputs.append(preload_out)
+        return outputs
+
+    def copy_extensions_to_source(self) -> None:
+        super().copy_extensions_to_source()
+        built = (Path(self.build_lib) / "vllm_iluvatar" / PRELOAD_LIB_NAME).resolve()
+        if built.is_file():
+            self.copy_file(
+                str(built), str(ROOT_DIR / "vllm_iluvatar" / PRELOAD_LIB_NAME)
+            )
 
 
 class BuildPyWithStartupPatch(build_py):
@@ -303,9 +323,5 @@ setup(
     install_requires=get_requirements(),
     ext_modules=EXT_MODULES,
     cmdclass=CMDCLASS,
-    license_files=["LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/*.txt"],
-    package_data={
-        "vllm_iluvatar": ["_git_id.py"],
-        "vllm_iluvatar.third_party.flash_linear_attention": ["LICENSE"],
-    },
+    package_data={"vllm_iluvatar": ["_git_id.py"]},
 )

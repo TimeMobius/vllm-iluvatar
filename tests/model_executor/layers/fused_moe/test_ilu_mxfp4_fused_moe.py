@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU-only tests for ``ilu_mxfp4_fused_experts`` (Phase 1 torch path).
+"""CPU-only tests for ``ilu_mxfp4_fused_experts_torch`` (Phase 1 torch path).
 
 This is the compute layer the DeepSeek-V4 FP8 routed experts run on: MXFP4 ->
 bf16 dequant per expert plus a grouped ``w13 -> SwiGLU(clamp) -> w2`` MLP,
@@ -33,16 +33,11 @@ import torch
 import vllm_iluvatar._C  # noqa: F401
 
 from vllm_iluvatar.model_executor.layers.activation import swiglu_clamp
-from vllm_iluvatar.model_executor.layers.fused_moe import (
-    ilu_mxfp4_fused_moe,
-)
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_mxfp4_fused_moe import (
     MXFP4_BLOCK,
     _ilu_mxfp4_fused_experts_ixformer,
-    _resolve_backend,
     _swigluoai_uninterleave,
     dequant_mxfp4_to_bf16,
-    ilu_mxfp4_fused_experts,
     ilu_mxfp4_fused_experts_torch,
 )
 
@@ -521,211 +516,8 @@ def test_w13_bias_changes_the_result(weights, hidden_states):
 
 
 # ---------------------------------------------------------------------------
-# dispatcher + dtype normalisation + ixformer pipeline wiring
+# dtype normalisation + ixformer pipeline wiring
 # ---------------------------------------------------------------------------
-
-
-class _FakeHidden:
-    """Minimal stand-in for ``hidden_states`` in ``_resolve_backend`` unit tests.
-
-    Only the three attributes the auto path reads (``is_cuda``, ``shape``,
-    ``dtype``) are populated, so the fallback matrix can be exercised without a
-    real CUDA tensor. ``w13_weight`` is covered separately via the ``w13_weight``
-    kwarg (only ``.dtype`` is read).
-    """
-
-    def __init__(self, *, is_cuda=True, num_tokens=5, dtype=torch.bfloat16):
-        self.is_cuda = is_cuda
-        self.shape = (num_tokens, _H)
-        self.dtype = dtype
-
-
-def _resolve_auto(
-    hidden_states,
-    *,
-    swiglu_limit=_SWIGLU_LIMIT,
-    w13_bias=None,
-    w2_bias=None,
-    w13_weight_dtype=torch.int8,
-):
-    """Call ``_resolve_backend`` on the explicit ``auto`` path with the
-    ``is_ivcore30`` gate forced True, so the only variables are the fallback
-    conditions.
-
-    ``_resolve_backend`` imports ``is_ivcore30`` lazily from
-    ``vllm_iluvatar.ilu_util.arch`` at call time, so patching that module's
-    attribute is sufficient.
-    """
-    import vllm_iluvatar.ilu_util.arch as arch
-
-    saved = arch.is_ivcore30
-    arch.is_ivcore30 = lambda: True
-    try:
-        w13 = type("_W", (), {"dtype": w13_weight_dtype})()
-        w2 = type("_W", (), {"dtype": w13_weight_dtype})()
-        scale_dtype = (
-            torch.float32 if w13_weight_dtype is torch.uint8 else torch.float8_e8m0fnu
-        )
-        s13 = type("_S", (), {"dtype": scale_dtype})()
-        s2 = type("_S", (), {"dtype": scale_dtype})()
-        return _resolve_backend(
-            "auto",
-            hidden_states,
-            swiglu_limit=swiglu_limit,
-            w13_bias=w13_bias,
-            w2_bias=w2_bias,
-            w13_weight=w13,
-            w13_weight_scale=s13,
-            w2_weight=w2,
-            w2_weight_scale=s2,
-        )
-    finally:
-        arch.is_ivcore30 = saved
-
-
-def test_resolve_backend_explicit_torch_bypasses_ixformer_conditions():
-    hs = _FakeHidden(is_cuda=False, num_tokens=0, dtype=torch.float16)
-    assert (
-        _resolve_backend(
-            "torch",
-            hs,
-            swiglu_limit=None,
-            w13_bias=None,
-            w2_bias=None,
-            w13_weight=type("_W", (), {"dtype": torch.uint8})(),
-            w13_weight_scale=type("_S", (), {"dtype": torch.uint8})(),
-            w2_weight=type("_W", (), {"dtype": torch.uint8})(),
-            w2_weight_scale=type("_S", (), {"dtype": torch.uint8})(),
-        )
-        == "torch"
-    )
-
-
-def test_resolve_backend_unknown_name_is_rejected():
-    hs = _FakeHidden()
-    with pytest.raises(ValueError, match="Unknown MXFP4 MoE backend"):
-        _resolve_backend(
-            "nonsense",
-            hs,
-            swiglu_limit=_SWIGLU_LIMIT,
-            w13_bias=None,
-            w2_bias=None,
-            w13_weight=type("_W", (), {"dtype": torch.int8})(),
-            w13_weight_scale=type("_S", (), {"dtype": torch.float8_e8m0fnu})(),
-            w2_weight=type("_W", (), {"dtype": torch.int8})(),
-            w2_weight_scale=type("_S", (), {"dtype": torch.float8_e8m0fnu})(),
-        )
-
-
-def test_resolve_backend_auto_cpu_falls_back_to_torch(monkeypatch):
-    """``is_cuda=False`` is the first hard condition (§3.4 row 2). Even with
-    ``is_ivcore30`` forced True the answer must be torch."""
-    hs = _FakeHidden(is_cuda=False)
-    assert _resolve_auto(hs) == "torch"
-
-
-def test_resolve_backend_auto_non_ivcore30_falls_back_to_torch(monkeypatch):
-    """Condition 2: ``is_ivcore30()`` False -> torch, even on a CUDA tensor."""
-    import vllm_iluvatar.ilu_util.arch as arch
-
-    monkeypatch.setattr(arch, "is_ivcore30", lambda: False)
-    hs = _FakeHidden(is_cuda=True)
-    assert (
-        _resolve_backend(
-            None,
-            hs,
-            swiglu_limit=_SWIGLU_LIMIT,
-            w13_bias=None,
-            w2_bias=None,
-            w13_weight=type("_W", (), {"dtype": torch.int8})(),
-            w13_weight_scale=type("_S", (), {"dtype": torch.float8_e8m0fnu})(),
-            w2_weight=type("_W", (), {"dtype": torch.int8})(),
-            w2_weight_scale=type("_S", (), {"dtype": torch.float8_e8m0fnu})(),
-        )
-        == "torch"
-    )
-
-
-def test_resolve_backend_auto_zero_tokens_falls_back_to_torch():
-    hs = _FakeHidden(is_cuda=True, num_tokens=0)
-    assert _resolve_auto(hs) == "torch"
-
-
-def test_resolve_backend_auto_non_bf16_falls_back_to_torch():
-    hs = _FakeHidden(is_cuda=True, dtype=torch.float16)
-    assert _resolve_auto(hs) == "torch"
-
-
-def test_resolve_backend_auto_no_swiglu_limit_falls_back_to_torch():
-    hs = _FakeHidden(is_cuda=True)
-    assert _resolve_auto(hs, swiglu_limit=None) == "torch"
-
-
-def test_resolve_backend_auto_with_bias_falls_back_to_torch():
-    hs = _FakeHidden(is_cuda=True)
-    bias = torch.zeros(4, 2 * _I, dtype=torch.bfloat16)
-    assert _resolve_auto(hs, w13_bias=bias) == "torch"
-    assert _resolve_auto(hs, w2_bias=bias) == "torch"
-
-
-def test_resolve_backend_auto_ixmm_format_selects_ixmm(monkeypatch):
-    hs = _FakeHidden(is_cuda=True)
-    monkeypatch.setattr(ilu_mxfp4_fused_moe, "_ixmm_backend_available", lambda: True)
-    assert _resolve_auto(hs, w13_weight_dtype=torch.uint8) == "ixmm"
-
-
-def test_resolve_backend_explicit_ixmm_rejects_original_layout(monkeypatch):
-    import vllm_iluvatar.ilu_util.arch as arch
-
-    monkeypatch.setattr(arch, "is_ivcore30", lambda: True)
-    hs = _FakeHidden(is_cuda=True)
-    with pytest.raises(RuntimeError, match="preprocess_weight_for_ixmm"):
-        _resolve_backend(
-            "ixmm",
-            hs,
-            swiglu_limit=_SWIGLU_LIMIT,
-            w13_bias=None,
-            w2_bias=None,
-            w13_weight=type("_W", (), {"dtype": torch.int8})(),
-            w13_weight_scale=type("_S", (), {"dtype": torch.float8_e8m0fnu})(),
-            w2_weight=type("_W", (), {"dtype": torch.int8})(),
-            w2_weight_scale=type("_S", (), {"dtype": torch.float8_e8m0fnu})(),
-        )
-
-
-def test_dispatcher_on_cpu_routes_to_torch_and_does_not_import_ixformer(
-    weights, hidden_states, monkeypatch
-):
-    """End-to-end dispatcher behaviour on CPU: must produce the torch result
-    and must not pull ixformer into ``sys.modules`` (§6 CPU suite)."""
-    w13, w13_scale, w2, w2_scale = weights
-    topk_weights, topk_ids = _rand_routing(_TOKENS, 4, _TOPK, seed=14)
-
-    before = {k for k in sys.modules if k.startswith("ixformer")}
-    got = ilu_mxfp4_fused_experts(
-        hidden_states,
-        w13,
-        w13_scale,
-        w2,
-        w2_scale,
-        topk_weights,
-        topk_ids,
-        swiglu_limit=_SWIGLU_LIMIT,
-    )
-    after = {k for k in sys.modules if k.startswith("ixformer")}
-    assert after == before, f"dispatcher imported ixformer: {after - before}"
-
-    want = ilu_mxfp4_fused_experts_torch(
-        hidden_states,
-        w13,
-        w13_scale,
-        w2,
-        w2_scale,
-        topk_weights,
-        topk_ids,
-        swiglu_limit=_SWIGLU_LIMIT,
-    )
-    torch.testing.assert_close(got, want)
 
 
 def test_dequant_is_dtype_agnostic_after_normalisation():
@@ -789,15 +581,16 @@ def _install_fake_ixfops(monkeypatch):
     fake_ixfops = MagicMock()
     _routing_out = {}
 
-    def _routing(topk_ids, start, end, expert_map=None):
+    def _routing(*args, **kwargs):
+        topk_ids = args[0] if args else kwargs["topk_ids"]
         M = topk_ids.numel()
         src_to_dst = torch.arange(M, dtype=torch.int32)
-        dst_to_src = torch.arange(M, dtype=torch.int32)
-        group_layout = (
-            torch.tensor([[0, M]], dtype=torch.int32)
-            .expand(end - start, 2)
-            .contiguous()
-        )
+        dst_to_src = kwargs.get("dst_to_src")
+        if dst_to_src is None:
+            dst_to_src = torch.arange(M, dtype=torch.int32)
+        else:
+            dst_to_src.copy_(torch.arange(M, dtype=torch.int32))
+        group_layout = kwargs["group_layout"]
         result = (src_to_dst, dst_to_src, group_layout)
         _routing_out["v"] = result
         return result
@@ -822,7 +615,10 @@ def _install_fake_ixfops(monkeypatch):
     return fake_ixfops, _routing_out
 
 
-def test_ixformer_pipeline_wires_args_correctly(weights, hidden_states, monkeypatch):
+@pytest.mark.parametrize("gemm_mode,w13_gemm_mode", [(0, None), (None, 1)])
+def test_ixformer_pipeline_wires_args_correctly(
+    weights, hidden_states, monkeypatch, gemm_mode, w13_gemm_mode
+):
     """Mock-based argument assertion for the six-step pipeline (§6 CPU suite:
     'CPU 侧改为对传给每个 op 的实参做 MagicMock 断言'). Pins
     ``fuse_swiglu=False`` / ``row_mapping=None`` / ``scaling_factor=output_scale``
@@ -866,20 +662,23 @@ def test_ixformer_pipeline_wires_args_correctly(weights, hidden_states, monkeypa
         w13_bias=None,
         w2_bias=None,
         gemm_backend="ixformer_native",
-        gemm_mode=0,
+        gemm_mode=gemm_mode,
+        w13_gemm_mode=w13_gemm_mode,
         swiglu_variant="dsv4_clamp",
     )
 
     src_to_dst, dst_to_src, group_layout = routing_out["v"]
 
-    # 1) routing: topk_ids forwarded untouched, start=0, end=E_local, and the
-    # expert_map remap delegated to the op.
     routing_call = fake_ixfops.moe_compute_token_index_ep_group_layout
     routing_call.assert_called_once()
-    r_args = routing_call.call_args.args
-    assert r_args[0] is topk_ids
-    assert r_args[1] == 0 and r_args[2] == w13_n.shape[0]
-    assert routing_call.call_args.kwargs["expert_map"] is None
+    r_args, r_kwargs = routing_call.call_args
+    assert r_args[0].dtype == torch.int32
+    assert r_args[1] == 0
+    assert r_args[2] == w13_n.shape[0]
+    assert r_kwargs["expert_map"] is None
+    assert r_kwargs["group_layout"] is group_layout
+    # Small batches retain sorting unless the model caller explicitly opts in.
+    assert tuple(r_kwargs["group_layout"].shape) == (w13_n.shape[0], 3)
 
     # 2) expand: dst_to_src + top_k forwarded.
     expand_call = fake_ixfops.moe_expand_input_dynamic_scaled_fp8
@@ -892,8 +691,9 @@ def test_ixformer_pipeline_wires_args_correctly(weights, hidden_states, monkeypa
     for call in fake_ixfops.group_gemm_fp4.call_args_list:
         assert call.kwargs["fuse_swiglu"] is False
         assert call.kwargs["row_mapping"] is None
-        assert call.kwargs["mode"] == 0
         assert call.kwargs["backend"] == "ixformer_native"
+    modes = [call.kwargs["mode"] for call in fake_ixfops.group_gemm_fp4.call_args_list]
+    assert modes == [gemm_mode if w13_gemm_mode is None else w13_gemm_mode, gemm_mode]
     # GEMM1 gets w13, GEMM2 gets w2.
     assert fake_ixfops.group_gemm_fp4.call_args_list[0].args[2] is w13_n
     assert fake_ixfops.group_gemm_fp4.call_args_list[1].args[2] is w2_n
@@ -916,15 +716,9 @@ def test_ixmm_uses_parameterized_fused_packed_swiglu_quant(
     hidden_states, monkeypatch, alpha, beta
 ):
     expert_count = 4
-    w13 = torch.zeros(
-        expert_count, _H // 2, 2 * _I, dtype=torch.uint8
-    )
-    w13_scale = torch.ones(
-        expert_count, 1, 2 * _I, dtype=torch.float32
-    )
-    w2 = torch.zeros(
-        expert_count, 256 // 2, _H, dtype=torch.uint8
-    )
+    w13 = torch.zeros(expert_count, _H // 2, 2 * _I, dtype=torch.uint8)
+    w13_scale = torch.ones(expert_count, 1, 2 * _I, dtype=torch.float32)
+    w2 = torch.zeros(expert_count, 256 // 2, _H, dtype=torch.uint8)
     w2_scale = torch.ones(expert_count, 1, _H, dtype=torch.float32)
     topk_weights, topk_ids = _rand_routing(_TOKENS, 4, _TOPK, seed=29)
     fake_ixfops, routing_out = _install_fake_ixfops(monkeypatch)
@@ -967,7 +761,9 @@ def test_ixmm_uses_parameterized_fused_packed_swiglu_quant(
     fake_ixfops.fp8_per_token_dynamic_scaled.assert_not_called()
 
 
-def test_ixmm_pipeline_pads_only_w2_k(monkeypatch):
+@pytest.mark.parametrize("skip_sort", [False, True])
+@pytest.mark.parametrize("packed", [False, True])
+def test_ixmm_pipeline_pads_only_w2_k(monkeypatch, skip_sort, packed):
     """w13 keeps its K while w2 and the SwiGLU activation pad 640 to 768."""
     expert_count = 4
     hidden_size = 256
@@ -991,15 +787,36 @@ def test_ixmm_pipeline_pads_only_w2_k(monkeypatch):
     )
     topk_weights, topk_ids = _rand_routing(_TOKENS, expert_count, _TOPK, seed=25)
 
-    fake_ixfops, _ = _install_fake_ixfops(monkeypatch)
-    fake_ixfops.moe_expand_input_dynamic_scaled_fp8.return_value = (
+    fake_ixfops, routing = _install_fake_ixfops(monkeypatch)
+    expanded_input = (
         torch.empty(_TOKENS * _TOPK, hidden_size, dtype=torch.float8_e4m3fn),
         torch.ones(_TOKENS * _TOPK, dtype=torch.float32),
     )
-    fake_ixfops.swiglu_limit_dynamic_scaled_fp8.return_value = (
-        torch.empty(_TOKENS * _TOPK, logical_inter_size, dtype=torch.float8_e4m3fn),
-        torch.ones(_TOKENS * _TOPK, dtype=torch.float32),
-    )
+    fake_ixfops.moe_expand_input_dynamic_scaled_fp8.return_value = expanded_input
+
+    packet_input = None
+    if packed:
+        from vllm_iluvatar.model_executor.layers.fused_moe import (
+            ilu_fp8_packed_dispatch,
+        )
+
+        packet_input = (
+            torch.empty_like(hidden_states, dtype=torch.float8_e4m3fn),
+            torch.ones(_TOKENS, dtype=torch.float32),
+        )
+        expand = MagicMock(return_value=expanded_input)
+        monkeypatch.setattr(
+            ilu_fp8_packed_dispatch, "expand_prequantized_input", expand
+        )
+
+    def _swiglu(*args, fp8_output):
+        assert fp8_output.shape == (_TOKENS * _TOPK, padded_inter_size)
+        out = fp8_output.view(torch.uint8)
+        out[:, :logical_inter_size].fill_(0x38)
+        out[:, logical_inter_size:].zero_()
+        return fp8_output, torch.ones(_TOKENS * _TOPK, dtype=torch.float32)
+
+    fake_ixfops.swiglu_limit_dynamic_scaled_fp8.side_effect = _swiglu
     fake_ixfops.moe_gather_output_reduce_sum.return_value = torch.zeros(
         _TOKENS, hidden_size, dtype=torch.bfloat16
     )
@@ -1019,20 +836,34 @@ def test_ixmm_pipeline_pads_only_w2_k(monkeypatch):
         w13_bias=None,
         w2_bias=None,
         gemm_backend="ixmm",
+        skip_moe_sort=skip_sort,
+        quantized_input=packet_input,
         gemm_mode=0,
         swiglu_variant="dsv4_clamp",
     )
 
-    expand_input = fake_ixfops.moe_expand_input_dynamic_scaled_fp8.call_args.args[0]
-    assert expand_input is hidden_states
+    layout = fake_ixfops.moe_compute_token_index_ep_group_layout.call_args.kwargs[
+        "group_layout"
+    ]
+    assert layout.shape == (expert_count, 2 if skip_sort else 3)
+
+    if packed:
+        expand.assert_called_once_with(*packet_input, routing["v"][1], _TOPK)
+        fake_ixfops.moe_expand_input_dynamic_scaled_fp8.assert_not_called()
+    else:
+        expand_input = fake_ixfops.moe_expand_input_dynamic_scaled_fp8.call_args.args[0]
+        assert expand_input is hidden_states
 
     gemm_calls = fake_ixfops.group_gemm_fp4.call_args_list
     assert w13.shape[1] * 2 == hidden_size
-    assert gemm_calls[0].args[0].shape[-1] == hidden_size
+    assert gemm_calls[0].args[0] is expanded_input[0]
+    assert gemm_calls[0].args[1] is expanded_input[1]
     assert gemm_calls[0].args[5].shape == (
         _TOKENS * _TOPK,
         2 * logical_inter_size,
     )
+    quant_call = fake_ixfops.swiglu_limit_dynamic_scaled_fp8.call_args
+    assert gemm_calls[1].args[0] is quant_call.kwargs["fp8_output"]
     assert gemm_calls[1].args[0].shape[-1] == padded_inter_size
     assert (
         torch.count_nonzero(gemm_calls[1].args[0][:, logical_inter_size:].float()) == 0
@@ -1085,7 +916,43 @@ def test_ixformer_pipeline_forwards_expert_map_without_remapping(
 
     routing_call = fake_ixfops.moe_compute_token_index_ep_group_layout
     routing_call.assert_called_once()
-    assert routing_call.call_args.args[0] is topk_ids
-    assert routing_call.call_args.args[1] == 0
-    assert routing_call.call_args.args[2] == expert_count
-    assert routing_call.call_args.kwargs["expert_map"] is expert_map
+    r_args, r_kwargs = routing_call.call_args
+    assert r_args[0] is topk_ids
+    assert r_args[1] == 0
+    assert r_args[2] == expert_count
+    assert r_kwargs["expert_map"] is expert_map
+    assert tuple(r_kwargs["group_layout"].shape) == (expert_count, 3)
+
+
+@pytest.mark.parametrize(
+    "v41,enabled,prefill,dp_decode,expected",
+    [
+        (False, True, 0, None, False),
+        (True, False, 0, None, False),
+        (True, True, 0, None, True),
+        (True, True, 1, None, False),
+        (True, True, 0, False, False),
+        (True, True, 0, True, True),
+    ],
+)
+def test_skip_sort_is_model_opt_in(
+    monkeypatch, v41, enabled, prefill, dp_decode, expected
+):
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+        decode_skip_sort,
+    )
+
+    monkeypatch.setenv("VLLM_ILU_V41_MOE_SKIP_SORT", str(int(enabled)))
+    ctx = SimpleNamespace(
+        dp_metadata=None
+        if dp_decode is None
+        else SimpleNamespace(all_ranks_decode_only=dp_decode),
+        attn_metadata={
+            "attn": SimpleNamespace(num_prefill_tokens=prefill, num_decode_tokens=1)
+        },
+    )
+    monkeypatch.setattr("vllm.forward_context.get_forward_context", lambda: ctx)
+    layer = SimpleNamespace(_ilu_v41_skip_sort_supported=v41)
+    assert decode_skip_sort(layer) == expected

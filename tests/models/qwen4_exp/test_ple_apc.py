@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import torch
 import vllm
 from torch import nn
-
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
 )
@@ -24,9 +23,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
-from vllm_iluvatar.models.qwen4_exp.ple_utils import (
-    ple_conv_window_state_shape,
-)
+
 from vllm_iluvatar.models.qwen4_exp.model import (
     Qwen4ExpForCausalLM,
     _install_ple_window_states,
@@ -35,6 +32,9 @@ from vllm_iluvatar.models.qwen4_exp.model_state import (
     Qwen4ExpModelState,
 )
 from vllm_iluvatar.models.qwen4_exp.ple import Qwen4ExpPLELayer
+from vllm_iluvatar.models.qwen4_exp.ple_utils import (
+    ple_conv_window_state_shape,
+)
 
 BLOCK_SIZE = 1024
 PAGE_SIZE = 1_048_576
@@ -110,18 +110,47 @@ def test_copy_funcs_track_the_state_shapes() -> None:
     assert funcs[2] is get_temporal_copy_spec
 
 
+def test_prefix_cache_copy_funcs_are_resolved_on_the_instance() -> None:
+    """The classmethod path calls get_mamba_state_copy_func without self."""
+    from vllm_iluvatar.models.qwen4_exp.model import (
+        Qwen4ExpForConditionalGeneration,
+    )
+
+    model = Qwen4ExpForCausalLM.__new__(Qwen4ExpForCausalLM)
+    nn.Module.__init__(model)
+    model.vllm_config = _vllm_config()
+
+    by_type = model.get_mamba_state_copy_funcs({"gdn"})
+
+    assert set(by_type) == {"gdn"}
+    assert by_type["gdn"][2] is get_temporal_copy_spec
+
+    outer = Qwen4ExpForConditionalGeneration.__new__(Qwen4ExpForConditionalGeneration)
+    nn.Module.__init__(outer)
+    outer.language_model = model
+    assert outer.get_mamba_state_copy_funcs({"gdn"})["gdn"][2] is get_temporal_copy_spec
+
+
 def test_mamba_copy_funcs_are_only_called_on_model_instances() -> None:
     worker_root = Path(vllm.__file__).resolve().parent / "v1" / "worker"
     call_lines = []
     for path in worker_root.rglob("*.py"):
         for line in path.read_text(encoding="utf-8").splitlines():
-            if "get_mamba_state_copy_func()" in line and not line.lstrip().startswith(
+            if "get_mamba_state_copy_funcs(" in line and not line.lstrip().startswith(
                 "def "
             ):
                 call_lines.append(line.strip())
 
-    assert len(call_lines) == 5
-    assert all("self.model.get_mamba_state_copy_func()" in line for line in call_lines)
+    # v0.31.0 routes through a cached ``_get_mamba_state_copy_funcs()`` wrapper;
+    # the only direct model-instance call sites are that wrapper's body (one in
+    # gpu_model_runner, one in the mamba_hybrid model state).
+    direct = [ln for ln in call_lines if "self.model.get_mamba_state_copy_funcs(" in ln]
+    assert len(direct) == 2
+    assert all(
+        "self.model.get_mamba_state_copy_funcs(" in ln
+        or "self._get_mamba_state_copy_funcs(" in ln
+        for ln in call_lines
+    )
 
 
 class _FakeGDN(QwenGatedDeltaNetAttention):
@@ -267,6 +296,7 @@ def test_dummy_graph_inputs_use_persistent_non_none_buffers(monkeypatch) -> None
     )
     state = Qwen4ExpModelState.__new__(Qwen4ExpModelState)
     state.ple = object()
+    state.vllm_config = SimpleNamespace(num_speculative_tokens=0)
     state.ngram_ctx_len = 2
     state.ngram_eos_token_id = 42
     state.device = torch.device("cpu")
@@ -301,6 +331,7 @@ def test_live_graph_inputs_refresh_padded_tails_in_place(monkeypatch) -> None:
     state = Qwen4ExpModelState.__new__(Qwen4ExpModelState)
     state.ple = object()
     state._ple_state_indices_ready = True
+    state.vllm_config = SimpleNamespace(num_speculative_tokens=0)
     state.ngram_ctx_len = 2
     state.ngram_eos_token_id = 42
     state._state_indices_buf = torch.full((4,), 99, dtype=torch.int32)

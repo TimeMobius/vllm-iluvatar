@@ -1,25 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
-# Copyright 2023 The vLLM team.
-# Adapted from
-# https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/parallel_state.py
-# Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
-# Upstream reference: vLLM v0.27.1 (6e448d0),
-# vllm/distributed/parallel_state.py.
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 """Corresponds to: vllm/distributed/parallel_state.py
 
 ILU override implementations for GroupCoordinator.{broadcast,
 broadcast_tensor_dict, isend_tensor_dict, irecv_tensor_dict}.
 This module holds ONLY the override implementations; the wiring
 (register/_apply, fingerprint + signature guards, global binding) lives in
-``ilu_patch.general_patches.patch_parallel_state`` and is auto-discovered
+``ilu_patch.general_patches.distributed.patch_parallel_state`` and is auto-discovered
 during ``register_general``.
 
 Target   : vllm.distributed.parallel_state.GroupCoordinator.{broadcast,
            broadcast_tensor_dict, isend_tensor_dict, irecv_tensor_dict}
-Baseline : main_6e448d0
+Baseline : v0.31.0 (db9527a468)
 Why      : 1) route broadcast / GPU-tensor broadcast through the device
               communicator so Iluvatar (ixformer) collectives are used instead
               of torch.distributed defaults.
@@ -49,6 +40,8 @@ lazy so importing this module never pulls in vllm/torch).
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
+
+from vllm import envs
 
 from vllm_iluvatar.ilu_util.arch import is_ivcore30 as _is_ivcore30_fn
 
@@ -221,12 +214,20 @@ def _ilu_isend_tensor_dict_sync(
     metadata_group = self.cpu_group
 
     metadata_list, tensor_list = _split_tensor_dict(tensor_dict)
-    self.send_object(metadata_list, dst=dst)
 
     tensor_keys = [k for k, v in tensor_dict.items() if isinstance(v, torch.Tensor)]
     assert len(tensor_keys) == len(tensor_list)
 
+    # >>> ILU MODIFICATION >>>
+    # ivcore30 blocking path. Community v0.31.0 (db9527a468) sends metadata via
+    # an async isend_object whose handle is self-retained in _pending_isends
+    # and reaped lazily. ivcore30 keeps the blocking send_object so metadata
+    # lands before the tensors, and returns no async handles (the tensor
+    # sends below are blocking too, so no self-retention is needed).
+    self.send_object(metadata_list, dst=dst)
     handles: list[Handle] = []
+    # <<< ILU MODIFICATION <<<
+
     for key, tensor in zip(tensor_keys, tensor_list):
         if tensor.numel() == 0:
             continue
@@ -280,6 +281,13 @@ def _ilu_irecv_tensor_dict_sync(
     metadata_group = self.cpu_group
 
     recv_metadata_list = self.recv_object(src=src)
+    # >>> ILU MODIFICATION >>>
+    # A model can request full-shaped receives for a subset of this payload.
+    plan = getattr(self, "_ilu_pp_receive_plan", None)
+    direct_keys, finish = (
+        plan(recv_metadata_list, all_gather_size) if plan is not None else ((), None)
+    )
+    # <<< ILU MODIFICATION <<<
     tensor_dict: dict[str, Any] = {}
     handles: list[Handle] = []
     postprocess: list[Callable[[], None]] = []
@@ -293,7 +301,7 @@ def _ilu_irecv_tensor_dict_sync(
                 tensor_dict[key] = full_tensor
                 continue
 
-            if self._should_use_all_gather(
+            if key not in direct_keys and self._should_use_all_gather(
                 key, full_tensor.numel(), all_gather_group, all_gather_tensors
             ):
                 orig_shape = full_tensor.shape
@@ -329,16 +337,26 @@ def _ilu_irecv_tensor_dict_sync(
         else:
             tensor_dict[key] = value
 
+    # >>> ILU MODIFICATION >>>
+    # Complete direct tensors before the runner copies its intermediate buffers.
+    if finish is not None:
+        finish(tensor_dict)
+    # <<< ILU MODIFICATION <<<
     return tensor_dict, handles, postprocess
 
 
+def uses_sync_pp_transport() -> bool:
+    """Whether PP tensor dictionaries use the blocking device transport."""
+    return _is_ivcore30_fn() and envs.VLLM_ILU_PP_SYNC_SENDRECV
+
+
 def _make_isend_tensor_dict(orig):
-    """Wrapper: ivcore30 → blocking send; ivcore11 → community isend."""
+    """Use sync PP send on ivcore30 unless explicitly disabled by env."""
 
     def isend_tensor_dict(
         self, tensor_dict, dst=None, all_gather_group=None, all_gather_tensors=None
     ):
-        if _is_ivcore30_fn():
+        if uses_sync_pp_transport():
             return _ilu_isend_tensor_dict_sync(
                 self, tensor_dict, dst, all_gather_group, all_gather_tensors
             )
@@ -348,12 +366,12 @@ def _make_isend_tensor_dict(orig):
 
 
 def _make_irecv_tensor_dict(orig):
-    """Wrapper: ivcore30 → blocking recv; ivcore11 → community irecv."""
+    """Use sync PP recv on ivcore30 unless explicitly disabled by env."""
 
     def irecv_tensor_dict(
         self, src=None, all_gather_group=None, all_gather_tensors=None
     ):
-        if _is_ivcore30_fn():
+        if uses_sync_pp_transport():
             return _ilu_irecv_tensor_dict_sync(
                 self, src, all_gather_group, all_gather_tensors
             )

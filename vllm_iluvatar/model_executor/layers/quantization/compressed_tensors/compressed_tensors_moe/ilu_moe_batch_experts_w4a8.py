@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Iluvatar batched W4A8 MoE expert implementation.
 
-Corresponds to:
-    vllm/model_executor/layers/quantization/compressed_tensors/
-    compressed_tensors_moe/*
+Corresponds to: vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/*
 Target   : W4A8 batched expert kernel for Iluvatar MoE.
-Baseline : plugin/vllm 0.24.0 runtime source
+Baseline : v0.31.0 (db9527a468) plugin runtime source
 Why      : Iluvatar DP+EP MoE uses ixformer grouped kernels and fork metadata
            for W4A8 expert dispatch.
 How      : subclass ``BaseBatchExperts`` and route W4A8 compute through ixformer
@@ -25,6 +23,9 @@ from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compres
     _group_gemv_format,
     grouped_act_int8,
 )
+from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.ilu_w4a8_gemv import (
+    w4a8_group_gemv,
+)
 
 
 class IluMoEBatchedExpertsW4A8(BaseBatchExperts):
@@ -34,6 +35,13 @@ class IluMoEBatchedExpertsW4A8(BaseBatchExperts):
             raise ValueError(
                 f"IluMoEBatchedExpertsW4A8 requires quant_mode='w4a8', got {self.quant_mode!r}"
             )
+
+    def moe_problem_size(self, a1, w1, w2, topk_ids):
+        # BaseBatchExperts reads N from w1.shape[1], which is K for packed NN.
+        experts, tokens, _, hidden, topk = super().moe_problem_size(
+            a1, w1, w2, topk_ids
+        )
+        return experts, tokens, self.gemm1_info.get_pad_n(), hidden, topk
 
     def apply(self, *args, **kwargs):
         if MOE_ALGO == "FUSED":
@@ -233,7 +241,7 @@ class IluMoEBatchedExpertsW4A8(BaseBatchExperts):
         w1_bias = self.w1_bias
         w2_bias = self.w2_bias
 
-        output_1 = ixff.moe_w4a8_group_gemv(
+        output_1 = w4a8_group_gemv(
             input=input_1,
             weight=w1,
             i_scales=scale_1,
@@ -253,9 +261,10 @@ class IluMoEBatchedExpertsW4A8(BaseBatchExperts):
             input=output_1,
             expert_num_tokens=expert_num_tokens_gpu,
             max_num_tokens_per_expert=max_num_tokens_per_expert,
+            limit=self.swiglu_limit,
         )
 
-        ixff.moe_w4a8_group_gemv(
+        w4a8_group_gemv(
             input=output_2,
             weight=w2,
             i_scales=a2_scale,
@@ -303,7 +312,6 @@ class IluMoEBatchedExpertsW4A8(BaseBatchExperts):
             torch.int8,
         ]
 
-        origin_shape = hidden_states.shape
         hidden_states = hidden_states.reshape(-1, hidden_states.shape[-1])
 
         num_tokens, hidden_size = hidden_states.size()
@@ -311,10 +319,6 @@ class IluMoEBatchedExpertsW4A8(BaseBatchExperts):
             return hidden_states
 
         num_experts, N, _ = w1.size()
-        top_k = topk_weights.size(1)
-
-        w1_bias = self.w1_bias
-        w2_bias = self.w2_bias
 
         max_num_tokens_per_expert = hidden_states.shape[0] // num_experts
         num_tokens_per_local_experts = expert_tokens_meta.expert_num_tokens.cpu()

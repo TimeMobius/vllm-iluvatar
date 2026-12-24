@@ -5,11 +5,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import requires_cuda
 from torch import nn
 from torch.nn import functional as F
-
-from conftest import requires_cuda
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
 from vllm_iluvatar.models.qwen4_exp import ple as ple_layer_module
 from vllm_iluvatar.models.qwen4_exp.ple import (
     Qwen4ExpNGramEmbedding,
@@ -37,6 +37,7 @@ def _make_ngram_embedding_for_load_test() -> Qwen4ExpNGramEmbedding:
     module = Qwen4ExpNGramEmbedding.__new__(Qwen4ExpNGramEmbedding)
     nn.Module.__init__(module)
     module.split_ngram_parts = 2
+    module.quantize_ngram_at_load = False
     module.register_buffer("layer_multipliers", torch.zeros(1, dtype=torch.long))
     module.register_buffer("ngram_heads_offsets", torch.zeros(1, dtype=torch.long))
     module.register_buffer("ngram_heads_vocab_sizes", torch.zeros(1, dtype=torch.long))
@@ -123,6 +124,101 @@ def test_ngram_embedding_loads_shards_and_ignores_legacy_token_lookup() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "settings,weight_dtype,has_scale",
+    [
+        ({}, torch.int8, True),
+        ({"backend": "auto"}, torch.int8, True),
+        ({"backend": "int8"}, torch.int8, True),
+        pytest.param({"backend": "int8_cpu"}, torch.int8, True, marks=requires_cuda),
+        ({"backend": "original"}, torch.bfloat16, False),
+    ],
+)
+def test_native_ple_backend_dispatch(monkeypatch, settings, weight_dtype, has_scale):
+    from vllm_iluvatar.config import ilu_compute
+    from vllm_iluvatar.model_executor.layers.quantization.configs.native import (
+        IluNativeQuantConfig,
+    )
+
+    _single_rank(monkeypatch)
+    monkeypatch.setattr(
+        ilu_compute,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(
+            additional_config={
+                "ilu_compute": {
+                    "linear": {"native_backend": "original"},
+                    "moe": {"mode": "original"},
+                    "ple": settings,
+                }
+            },
+        ),
+    )
+    config = SimpleNamespace(
+        ngram_size=3,
+        heads_per_ngram=1,
+        eos_token_id=3,
+        vocab_size=4,
+        split_ngram_parts=2,
+        ngram_vocab_size_base=11,
+        make_ngram_vocab_size_divisible_by=1,
+    )
+    embedding = Qwen4ExpNGramEmbedding(
+        config,
+        4,
+        0,
+        8,
+        1,
+        "ple",
+        quant_config=IluNativeQuantConfig(),
+        params_dtype=torch.bfloat16,
+    )
+    table = embedding.ngram_embedding
+    assert table.weight.dtype == weight_dtype
+    if settings.get("backend") == "int8_cpu":
+        assert table.weight._ple_host_data.is_pinned()
+        assert table.weight_scale._ple_host_data.is_pinned()
+    assert embedding.quantize_ngram_at_load is has_scale
+    if has_scale:
+        assert table.weight_scale.dtype == torch.float32
+    else:
+        assert table.weight_scale is None
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("split", [False, True])
+def test_native_ple_quantizes_only_tp_rows(dtype, split) -> None:
+    module = _make_ngram_embedding_for_load_test()
+    module.quantize_ngram_at_load = True
+    table = module.ngram_embedding
+    table.weight = torch.zeros(4, 2, dtype=torch.int8)
+    table.weight_scale = torch.zeros(4, 1, dtype=torch.float32)
+
+    checkpoint = torch.tensor(
+        [[1, 1], [2, 2], [0, 127], [0, 0], [-254, 254], [64, -127], [3, 3], [4, 4]],
+        dtype=dtype,
+    )
+    weights = (
+        [
+            ("ngram_embedding.shard_0.weight", checkpoint[:4]),
+            ("ngram_embedding.shard_1.weight", checkpoint[4:]),
+        ]
+        if split
+        else [("ngram_embedding.weight", checkpoint)]
+    )
+    assert module.load_weights(weights) == {
+        "ngram_embedding.weight",
+        "ngram_embedding.weight_scale",
+    }
+    torch.testing.assert_close(
+        table.weight,
+        torch.tensor([[0, 127], [0, 0], [-127, 127], [64, -127]], dtype=torch.int8),
+    )
+    torch.testing.assert_close(
+        table.weight_scale, torch.tensor([[1.0], [1.0], [2.0], [1.0]])
+    )
+
+
 def test_ngram_embedding_rejects_mismatched_checkpoint_shard() -> None:
     module = _make_ngram_embedding_for_load_test()
 
@@ -163,6 +259,55 @@ def test_ngram_table_dequantizes_int8_rows(monkeypatch) -> None:
     assert output.dtype == torch.bfloat16
     expected = torch.tensor([[16.0, 32.0], [1.0, 2.0]]) * torch.tensor([[0.125], [0.5]])
     torch.testing.assert_close(output.float(), expected)
+
+
+@requires_cuda
+@pytest.mark.parametrize("split", [False, True])
+def test_cpu_int8_table_reloads_and_replays(monkeypatch, split):
+    _single_rank(monkeypatch)
+    embedding = _make_ngram_embedding_for_load_test()
+    embedding.quantize_ngram_at_load = True
+    table = Qwen4ExpNGramTable(
+        8,
+        2,
+        quant_kind="int8",
+        params_dtype=torch.bfloat16,
+        divisible_by=1,
+        cpu_offload=True,
+    )
+    embedding.ngram_embedding = table
+    with torch.device("cuda"):
+        ref = Qwen4ExpNGramTable(
+            8, 2, quant_kind="int8", params_dtype=torch.bfloat16, divisible_by=1
+        )
+    ref_embedding = _make_ngram_embedding_for_load_test()
+    ref_embedding.quantize_ngram_at_load = True
+    ref_embedding.ngram_embedding = ref
+    for param in (table.weight, table.weight_scale):
+        assert param.is_cuda and param._ple_host_data.is_pinned()
+        assert param._ple_host_data.device.type == "cpu"
+    checkpoint = torch.arange(-8, 8, dtype=torch.bfloat16).reshape(8, 2)
+    ids = torch.tensor([[0, 7], [3, 3]], device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    for generation in range(2):
+        weights = (
+            [
+                ("ngram_embedding.shard_0.weight", checkpoint[:4]),
+                ("ngram_embedding.shard_1.weight", checkpoint[4:]),
+            ]
+            if split
+            else [("ngram_embedding.weight", checkpoint)]
+        )
+        embedding.load_weights(weights)
+        ref_embedding.load_weights(weights)
+        if generation == 0:
+            torch.testing.assert_close(table(ids), ref(ids), rtol=0, atol=0)
+            with torch.cuda.graph(graph):
+                result = table(ids)
+        graph.replay()
+        torch.testing.assert_close(result, ref(ids), rtol=0, atol=0)
+        checkpoint.neg_()
+        ids.copy_(ids.flip([0]))
 
 
 def test_ngram_table_masks_foreign_ids_and_sums_across_ranks(monkeypatch) -> None:
@@ -424,8 +569,23 @@ def test_resolve_conv_state_indexes_the_assigned_gdn_group() -> None:
     assert torch.equal(indices, torch.tensor([9, 11], dtype=torch.int32))
 
 
+def _skip_without_ple_kernels() -> None:
+    """ixformer registers the PLE kernels with ``archs=("ivcore30",)``.
+
+    On any other arch qwen_ple_dilated_conv and qwen_ple_ngram_hash raise
+    "not available on ivcore11" rather than falling back, so the tests that
+    reach them cannot run on BI150. Checked inside the test, not at import:
+    the arch probe needs a device.
+    """
+    from vllm_iluvatar.ilu_util.arch import is_ivcore30
+
+    if not is_ivcore30():
+        pytest.skip("the qwen_ple_* kernels are built for ivcore30 only")
+
+
 @requires_cuda
 def test_cuda_dilated_conv_accepts_a_padded_kv_page_stride() -> None:
+    _skip_without_ple_kernels()
     channels, state_len, num_blocks, padding = 256, 9, 5, 128
     module = _make_conv_layer(channels, kernel=4, dilation=3).cuda().bfloat16()
     storage = torch.randn(
@@ -486,3 +646,165 @@ def test_splitmix64_and_ngram_vocab_primes_are_deterministic() -> None:
     second = _nth_prime_after(20_000 - 1, 2)
     assert first > 19_999
     assert second > first
+
+
+@requires_cuda
+def test_int8_ple_actual_forward_preserves_chunk_and_request_state(monkeypatch) -> None:
+    """Execute hash -> INT8 lookup -> projections -> gate -> conv on CoreX30."""
+    from vllm_iluvatar.models.qwen4_exp.ple import Qwen4ExpPLEGroupedNorm
+
+    _skip_without_ple_kernels()
+    _single_rank(monkeypatch)
+    torch.manual_seed(17)
+    config = SimpleNamespace(
+        ngram_size=3,
+        heads_per_ngram=8,
+        eos_token_id=31,
+        vocab_size=32,
+        split_ngram_parts=4,
+        ngram_vocab_size_base=31,
+        make_ngram_vocab_size_divisible_by=4,
+    )
+    quant_config = SimpleNamespace(get_name=lambda: "compressed-tensors", ignore=[])
+    embedding = Qwen4ExpNGramEmbedding(
+        config,
+        32,
+        0,
+        32,
+        4,
+        "ple.ple_embedding",
+        quant_config=quant_config,
+        params_dtype=torch.bfloat16,
+    ).cuda()
+    table = embedding.ngram_embedding
+    rows = table.org_vocab_size
+    weight = torch.randint(-127, 128, (rows, 2), dtype=torch.int8)
+    scale = torch.rand(rows, 1) / 128
+    shard_rows = (rows + 3) // 4
+    weights = []
+    for shard in range(4):
+        section = slice(shard * shard_rows, min((shard + 1) * shard_rows, rows))
+        prefix = f"ngram_embedding.shard_{shard}"
+        weights.extend(
+            [
+                (prefix + ".weight", weight[section]),
+                (prefix + ".weight_scale", scale[section]),
+            ]
+        )
+    assert embedding.load_weights(weights) == {
+        "ngram_embedding.weight",
+        "ngram_embedding.weight_scale",
+    }
+    torch.testing.assert_close(table.weight.cpu(), weight)
+    torch.testing.assert_close(table.weight_scale.cpu(), scale)
+
+    class Projection(nn.Linear):
+        def forward(self, x):
+            return super().forward(x), None
+
+    layer = _make_conv_layer(128, 4, 3).cuda().bfloat16()
+    layer.hc_hidden_size, layer.hidden_size = 128, 32
+    layer.ple_embedding = embedding
+    layer.key_proj = Projection(32, 128, bias=False).cuda().bfloat16()
+    layer.value_proj = Projection(32, 32, bias=False).cuda().bfloat16()
+    for name in ("norm_key", "norm_query", "norm_conv"):
+        setattr(
+            layer, name, Qwen4ExpPLEGroupedNorm(128, 1e-6, 32, torch.bfloat16).cuda()
+        )
+    tokens = torch.tensor([1, 2, 3, 4, 31, 5, 6, 7, 8, 9, 10], device="cuda")
+    hidden = torch.randn(11, 128, device="cuda", dtype=torch.bfloat16)
+    context = torch.full((1, 2), 31, device="cuda", dtype=torch.int32)
+    state = torch.zeros(4, 128, 9, device="cuda", dtype=torch.bfloat16)
+    slot = torch.tensor([3], device="cuda", dtype=torch.int32)
+    starts = torch.tensor([0, 11], device="cuda", dtype=torch.int32)
+    expected = layer(hidden, tokens, starts, context, state, slot)
+    chunk_state = torch.zeros_like(state)
+    pieces = []
+    for lo, hi in ((0, 4), (4, 7), (7, 11)):
+        cu = torch.tensor([0, hi - lo], device="cuda", dtype=torch.int32)
+        ctx = context if lo == 0 else tokens[lo - 2 : lo].int().unsqueeze(0)
+        pieces.append(layer(hidden[lo:hi], tokens[lo:hi], cu, ctx, chunk_state, slot))
+    torch.testing.assert_close(torch.cat(pieces), expected, atol=0, rtol=0)
+    torch.testing.assert_close(chunk_state, state, atol=0, rtol=0)
+    assert torch.count_nonzero(state[:3]) == 0
+
+    batch_state = torch.zeros_like(state)
+    batched = layer(
+        hidden,
+        tokens,
+        torch.tensor([0, 5, 11], device="cuda", dtype=torch.int32),
+        context.expand(2, -1).contiguous(),
+        batch_state,
+        torch.tensor([1, 3], device="cuda", dtype=torch.int32),
+    )
+    outputs = []
+    for lo, hi, index in ((0, 5, 1), (5, 11, 3)):
+        reference_state = torch.zeros_like(state)
+        outputs.append(
+            layer(
+                hidden[lo:hi],
+                tokens[lo:hi],
+                torch.tensor([0, hi - lo], device="cuda", dtype=torch.int32),
+                context,
+                reference_state,
+                torch.tensor([index], device="cuda", dtype=torch.int32),
+            )
+        )
+        torch.testing.assert_close(
+            batch_state[index], reference_state[index], atol=0, rtol=0
+        )
+    torch.testing.assert_close(batched, torch.cat(outputs), atol=0, rtol=0)
+    assert torch.count_nonzero(batch_state[[0, 2]]) == 0
+
+
+@requires_cuda
+def test_int8_actual_lookup_masks_tp_rows_before_reduce(monkeypatch) -> None:
+    _single_rank(monkeypatch, rank=1, size=2)
+    reduced = []
+    monkeypatch.setattr(
+        ple_layer_module,
+        "tensor_model_parallel_all_reduce",
+        lambda x: reduced.append(x.clone()) or x,
+    )
+    table = Qwen4ExpNGramTable(
+        6, 2, quant_kind="int8", params_dtype=torch.bfloat16, divisible_by=1
+    ).cuda()
+    table.weight.data.fill_(4)
+    table.weight_scale.data.copy_(torch.tensor([[0.25], [0.5], [1]], device="cuda"))
+    embedding = Qwen4ExpNGramEmbedding.__new__(Qwen4ExpNGramEmbedding)
+    nn.Module.__init__(embedding)
+    embedding.ngram_embedding = table
+    output = embedding._cuda_ngram_lookup(torch.tensor([[0, 3, 4, 5]], device="cuda"))
+    expected = torch.tensor(
+        [[0, 0, 1, 1, 2, 2, 4, 4]], device="cuda", dtype=torch.bfloat16
+    )
+    torch.testing.assert_close(output, expected)
+    assert len(reduced) == 1
+
+
+@requires_cuda
+def test_unquantized_actual_lookup_masks_tp_rows_before_reduce(monkeypatch) -> None:
+    _single_rank(monkeypatch, rank=1, size=2)
+    reduced = []
+    monkeypatch.setattr(
+        ple_layer_module,
+        "tensor_model_parallel_all_reduce",
+        lambda x: reduced.append(x.clone()) or x,
+    )
+    table = Qwen4ExpNGramTable(
+        6, 2, quant_kind=None, params_dtype=torch.bfloat16, divisible_by=1
+    ).cuda()
+    table.weight.data.copy_(
+        torch.tensor(
+            [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], device="cuda", dtype=torch.bfloat16
+        )
+    )
+    embedding = Qwen4ExpNGramEmbedding.__new__(Qwen4ExpNGramEmbedding)
+    nn.Module.__init__(embedding)
+    embedding.ngram_embedding = table
+    output = embedding._cuda_ngram_lookup(torch.tensor([[0, 3, 4, 5]], device="cuda"))
+    expected = torch.tensor(
+        [[0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]], device="cuda", dtype=torch.bfloat16
+    )
+    torch.testing.assert_close(output, expected)
+    assert len(reduced) == 1

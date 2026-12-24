@@ -16,10 +16,9 @@ from dataclasses import dataclass
 from typing import ClassVar
 
 import torch
-from ixformer.inference.functions.qwen38 import qwen_qsa_build_metadata
-from torch import nn
-
 import vllm.envs as envs
+from ixformer.inference.functions.models.qwen3_next import qwen_qsa_build_metadata
+from torch import nn
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -37,6 +36,9 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MLAAttentionSpec,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.worker.block_table import get_block_table_width
+
 from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
     split_indexer_prefill_chunks,
 )
@@ -145,10 +147,14 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         if isinstance(kv_cache_spec, MLAAttentionSpec):
-            compress_ratio = kv_cache_spec.compress_ratio
-            assert isinstance(
-                compress_ratio, int
-            ), "QSA compression requires an integer compress_ratio"
+            # v0.31.0: ``MLAAttentionSpec.compress_ratio`` is dropped;
+            # the ratio is carried on ``tokens_per_state`` (one stored
+            # state per ``compress_ratio`` logical tokens), matching the rest of
+            # the ILU MLA path (ilu_indexer / ilu_flashmla_sparse / deepseek_v4).
+            compress_ratio = kv_cache_spec.tokens_per_state
+            assert isinstance(compress_ratio, int), (
+                "QSA compression requires an integer compress_ratio"
+            )
             self.compress_ratio = compress_ratio
             if compress_ratio > 1:
                 self.storage_block_size = kv_cache_spec.block_size // compress_ratio
@@ -183,11 +189,16 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
         self.max_model_len = int(vllm_config.model_config.max_model_len)
         self.max_num_seqs = max_requests
         self.max_num_batched_tokens = max_tokens
+        max_num_blocks = kv_cache_spec.max_num_blocks_per_req(
+            vllm_config, self.max_model_len
+        )
+        max_num_blocks = get_block_table_width(
+            max_num_blocks,
+            kv_cache_spec.block_size,
+            token_alignment=kv_cache_spec.block_table_token_alignment,
+        )
         self.decode_block_table_buffer = torch.zeros(
-            (
-                max_requests,
-                kv_cache_spec.max_num_blocks_per_req(vllm_config, self.max_model_len),
-            ),
+            (max_requests, max_num_blocks),
             dtype=torch.int32,
             device=device,
         )
@@ -209,6 +220,11 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
         self._prefill_cu_q_pool: list[torch.Tensor] = []
         self._prefill_cu_kv_pool: list[torch.Tensor] = []
         self.has_indexer_buffers = True
+        # Uniform spec-decode queries are 1 + num_speculative_tokens. The
+        # builder already advertises UNIFORM_BATCH, so those queries stay on
+        # the decode side of the split. Threshold 1 marks them as prefill and
+        # the MoE decode GEMV then refuses the CUDA graph.
+        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
 
     def build_for_cudagraph_capture(
         self,
@@ -445,6 +461,14 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
         max_kv = int((seq_cpu // ratio).max().item()) if num_decodes else 0
         if pad_b:
             max_kv = self.max_model_len // max(ratio, 1)
+        # Host int. A pure decode batch, including spec decode, uses the real
+        # query width. A mixed batch's decode rows are at most the reorder
+        # threshold; the batch max belongs to the prefill chunks.
+        threshold = int(self.reorder_batch_threshold or 1)
+        if common_attn_metadata.num_reqs == num_decodes:
+            max_q_len = max(int(common_attn_metadata.max_query_len), 1)
+        else:
+            max_q_len = threshold
         return QSAIndexerDecodeMetadata(
             cu_seqlens_q=cu_q,
             cu_seqlens_kv=cu_kv,
@@ -456,7 +480,7 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
                 if pad_b
                 else common_attn_metadata.block_table_tensor[:b]
             ),
-            max_q_len=1,
+            max_q_len=max_q_len,
             max_kv_len=max_kv,
             max_context_len=max_kv,
         )
@@ -497,7 +521,7 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
             num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
                 split_decodes_and_prefills(
                     common_attn_metadata,
-                    decode_threshold=1,
+                    decode_threshold=self.reorder_batch_threshold or 1,
                     require_uniform=False,
                 )
             )
@@ -557,26 +581,9 @@ class QSAStateBackend(AttentionBackend):
     def get_builder_cls() -> type[QSAMetadataBuilder]:
         return QSAMetadataBuilder
 
-    @staticmethod
-    def get_kv_cache_shape(
-        num_blocks: int,
-        block_size: int,
-        num_kv_heads: int,
-        head_size: int,
-        cache_dtype_str: str = "auto",
-    ) -> tuple[int, ...]:
-        del cache_dtype_str
-        return (num_blocks, num_kv_heads, block_size, head_size)
-
     @classmethod
-    def supported_kv_cache_layouts(cls) -> tuple[str, ...]:
-        return ("NHD", "HND")
-
-    @classmethod
-    def indexes_kv_by_block_stride(cls) -> bool:
-        # get_kv_cache_shape puts num_blocks outermost, so a page padded up to
-        # the main KV page stays readable as a strided view over the block dim.
-        return True
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.LBHNC,)
 
 
 class _QSAStateCache(nn.Module, AttentionLayerBase):
@@ -661,7 +668,7 @@ class QSACompressedKeyCache(_QSAStateCache):
             num_kv_heads=1,
             head_size=self.head_size,
             dtype=self.dtype,
-            compress_ratio=self.compress_ratio,
+            tokens_per_state=self.compress_ratio,
             page_size_padded=page_size_padded,
         )
 

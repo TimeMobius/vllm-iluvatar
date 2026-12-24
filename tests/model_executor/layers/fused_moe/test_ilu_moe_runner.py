@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for IluMoERunner.
 
-CPU-only tests use mocks to verify override behaviour without constructing
-a full MoE layer stack. GPU-only tests (marked ``requires_cuda``) would
-exercise the numerical forward path — those are deferred to P2 and can be
-added when the full environment is available.
+CPU-only tests verify scheduling, phase selection and real context boundaries.
+Native two-rank DP/PCP collectives and CUDA Graph replay are covered in
+``tests/distributed/test_moe_runner_ag.py``. These are not full-model accuracy
+or DeepEP HT/LL kernel validation.
 """
 
 from __future__ import annotations
 
 from contextlib import nullcontext
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 import torch
@@ -25,6 +25,7 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod as CommunityUnquantizedFusedMoEMethod,
 )
 
+from tests.conftest import requires_corex30
 from vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner import (
     IluMoERunner,
 )
@@ -64,9 +65,11 @@ def _make_stub_runner(
     moe_config.hidden_dim_unpadded = 128
 
     obj.moe_config = moe_config
+    obj.__dict__["_ilu_fused_ep_combine_eligible_cached"] = False
     obj.routed_scaling_factor = routed_scaling_factor
     obj.shared_experts_scaling_factor = 1.0
-
+    obj._ag_shared_overlap_enabled = False
+    obj._shared_routed_overlap_enabled = False
     shared = MagicMock() if has_shared_experts else None
     obj._shared_experts = shared
 
@@ -129,10 +132,13 @@ class TestFP16ScalingFactor:
 
         vllm_config = MagicMock()
         vllm_config.parallel_config.enable_elastic_ep = False
-        with patch.object(MoERunner, "__init__", fake_super_init), patch(
-            "vllm_iluvatar.model_executor.layers.fused_moe.runner"
-            ".ilu_moe_runner.get_current_vllm_config",
-            return_value=vllm_config,
+        with (
+            patch.object(MoERunner, "__init__", fake_super_init),
+            patch(
+                "vllm_iluvatar.model_executor.layers.fused_moe.runner"
+                ".ilu_moe_runner.get_current_vllm_config",
+                return_value=vllm_config,
+            ),
         ):
             runner = IluMoERunner(routed_scaling_factor=4.0)
 
@@ -155,10 +161,13 @@ class TestFP16ScalingFactor:
 
         vllm_config = MagicMock()
         vllm_config.parallel_config.enable_elastic_ep = False
-        with patch.object(MoERunner, "__init__", fake_super_init), patch(
-            "vllm_iluvatar.model_executor.layers.fused_moe.runner"
-            ".ilu_moe_runner.get_current_vllm_config",
-            return_value=vllm_config,
+        with (
+            patch.object(MoERunner, "__init__", fake_super_init),
+            patch(
+                "vllm_iluvatar.model_executor.layers.fused_moe.runner"
+                ".ilu_moe_runner.get_current_vllm_config",
+                return_value=vllm_config,
+            ),
         ):
             runner = IluMoERunner(routed_scaling_factor=4.0)
 
@@ -355,6 +364,42 @@ class TestKernelHandlesOwnDispatch:
 
 
 class TestForward:
+    @requires_corex30
+    @pytest.mark.parametrize("defer,tp", [(False, 1), (True, 1), (True, 2)])
+    def test_prequantized_expert_sum(self, defer, tp):
+        pytest.importorskip("dsv41_kernels.ivcore30")
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.moe import CQMoERunner
+
+        runner = _make_stub_runner()
+        runner.__class__ = CQMoERunner
+        runner.router = MagicMock()
+        runner.moe_config.tp_size = tp
+        runner.moe_config.is_sequence_parallel = False
+        runner.routed_input_transform = None
+        runner.routed_output_transform = None
+        shared = torch.full((2, 3), 3.0, dtype=torch.bfloat16)
+        routed = torch.full_like(shared, 7.0)
+        runner._maybe_pad_hidden_states = MagicMock(return_value=(shared, None, None))
+        runner._encode_layer_name = MagicMock(return_value="test")
+        runner._forward_entry = MagicMock(return_value=(shared, routed))
+        runner._maybe_reduce_shared_expert_output = lambda x: x
+        runner._maybe_apply_routed_scale_to_output = lambda s, r: (s, r)
+        runner._maybe_reduce_final_output = MagicMock(side_effect=lambda x, _: x)
+        runner._maybe_add_zero_expert_output = lambda x: x
+        module = "vllm_iluvatar.models.deepseek_v41.perf.ivcore30.moe"
+        with patch(module + ".get_tp_group", return_value=MagicMock(world_size=tp)):
+            result = runner.forward(
+                (shared.to(torch.int8), torch.ones(2, 1), shared),
+                shared,
+                return_uncombined_outputs=defer,
+            )
+        if defer and tp == 1:
+            assert result[0] is shared and result[1] is routed
+            runner._maybe_reduce_final_output.assert_not_called()
+        else:
+            torch.testing.assert_close(result, shared + routed)
+            runner._maybe_reduce_final_output.assert_called_once()
+
     def test_non_tuple_hidden_states_delegate_to_community_forward(self):
         runner = _make_stub_runner()
         hidden_states = torch.ones((2, 3))
@@ -397,7 +442,6 @@ class TestForwardImpl:
             ]
         )
 
-        runner._maybe_sync_shared_experts_stream = MagicMock()
         runner._maybe_dispatch = MagicMock(
             side_effect=lambda hidden, logits, input_ids: (
                 hidden,
@@ -424,3 +468,943 @@ class TestForwardImpl:
             expected_router_logits,
         )
         torch.testing.assert_close(result, torch.full((2, 3), 7.0))
+
+
+def test_pcp_shared_output_stays_local_until_routed_reduce_scatter():
+    runner = _make_stub_runner()
+    runner.moe_config.pcp_size = 2
+    runner.moe_config.is_sequence_parallel = False
+    runner._shared_experts._determine_shared_experts_order.return_value = (
+        SharedExpertsOrder.NO_OVERLAP
+    )
+    runner.routed_experts.quant_method.is_monolithic = False
+    runner.router = MagicMock()
+    runner.router.select_experts.return_value = (torch.ones(6, 1), torch.zeros(6, 1))
+    shared = torch.randn(3, 128)
+    routed = torch.randn(6, 128)
+    runner._shared_experts.output = shared
+    runner.routed_experts.forward_modular.return_value = routed
+    runner._maybe_apply_shared_experts = MagicMock()
+    out_shared, out_routed = runner._apply_quant_method(
+        routed, torch.zeros(6, 1), torch.zeros(3, 128)
+    )
+    assert out_shared is shared
+    assert out_routed is routed
+    assert (
+        runner.routed_experts.forward_modular.call_args.kwargs["shared_experts_input"]
+        is None
+    )
+
+
+@pytest.mark.parametrize("all2all", [False, True])
+@pytest.mark.parametrize("kernel_dispatch", [False, True])
+def test_pcp_moe_collectives_are_owned_by_one_dispatch_path(all2all, kernel_dispatch):
+    runner = _make_stub_runner(has_shared_experts=False)
+    runner.moe_config.pcp_size = 2
+    runner.moe_config.is_sequence_parallel = False
+    runner.moe_config.moe_parallel_config.use_all2all_kernels = all2all
+    group = MagicMock()
+    group.all_gather.side_effect = lambda x, dim: torch.cat((x, x), dim=dim)
+    group.reduce_scatter.side_effect = lambda x, dim: x.chunk(2, dim=dim)[0] * 2
+    x, logits, ids = torch.ones(3, 4), torch.ones(3, 2), torch.arange(3)
+    runner_dispatch = not all2all or not kernel_dispatch
+    with (
+        patch(
+            "vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner.get_pcp_group",
+            return_value=group,
+        ),
+        patch.object(
+            IluMoERunner,
+            "_kernel_handles_own_dispatch",
+            new_callable=PropertyMock,
+            return_value=kernel_dispatch,
+        ),
+    ):
+        routed, scores, tokens = runner._maybe_dispatch(x, logits, ids)
+        output = runner._maybe_combine(None, routed)
+    assert group.all_gather.call_count == (3 if runner_dispatch else 0)
+    assert group.reduce_scatter.call_count == (1 if runner_dispatch else 0)
+    assert scores.shape[0] == tokens.shape[0] == (6 if runner_dispatch else 3)
+    torch.testing.assert_close(output, x * 2 if runner_dispatch else x)
+
+
+@pytest.mark.parametrize("deferred_gate", [False, True])
+@pytest.mark.parametrize("quantized", [False, True])
+def test_pcp_dispatch_keeps_scales_and_token_ids_aligned(quantized, deferred_gate):
+    runner = _make_stub_runner(has_shared_experts=False)
+    runner.moe_config.pcp_size = 2
+    runner.moe_config.moe_parallel_config.use_all2all_kernels = False
+    x = torch.arange(12).reshape(3, 4).to(torch.int8 if quantized else torch.bfloat16)
+    scale = torch.tensor([[0.1], [0.2], [0.3]])
+    ids = torch.tensor([17, 42, 83])
+    logits = None if deferred_gate else torch.arange(6).reshape(3, 2).float()
+    group = MagicMock()
+    # Distinct remote values expose permutations and missing gathers.
+    group.all_gather.side_effect = lambda tensor, dim: torch.cat(
+        (tensor, tensor + 1), dim=dim
+    )
+    with patch(
+        "vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner.get_pcp_group",
+        return_value=group,
+    ):
+        routed, scores, tokens = runner._maybe_dispatch(
+            (x, scale, torch.bfloat16) if quantized else x, logits, ids
+        )
+    torch.testing.assert_close(tokens, torch.cat((ids, ids + 1)))
+    if quantized:
+        values, scales, dtype = routed
+        assert dtype == torch.bfloat16
+        torch.testing.assert_close(scales, torch.cat((scale, scale + 1)))
+    else:
+        values = routed
+    torch.testing.assert_close(values, torch.cat((x, x + 1)))
+    if deferred_gate:
+        assert scores is None
+    else:
+        torch.testing.assert_close(scores, torch.cat((logits, logits + 1)))
+    assert group.all_gather.call_count == 2 + quantized + (not deferred_gate)
+
+
+@pytest.mark.parametrize("pcp_size", [1, 2])
+def test_precomputed_shared_stays_separate_until_combine(pcp_size):
+    runner = _make_stub_runner()
+    runner.moe_config.pcp_size = pcp_size
+    runner.moe_config.moe_parallel_config.use_all2all_kernels = False
+    runner.routed_experts.quant_method.is_monolithic = False
+    runner.routed_output_transform = None
+    runner.router = MagicMock()
+    runner.router.select_experts.return_value = (
+        torch.ones(6, 8),
+        torch.zeros(6, 8, dtype=torch.int32),
+    )
+    local_shared = torch.full((6 // pcp_size, 6144), 5, dtype=torch.bfloat16)
+    routed = torch.full((6, 6144), 2, dtype=torch.bfloat16)
+    runner.routed_experts.forward_modular.return_value = routed
+    runner._maybe_apply_shared_experts = MagicMock()
+    group = MagicMock()
+    group.reduce_scatter.side_effect = lambda x, dim: x.chunk(2, dim=dim)[0] * 2
+    shared, output = runner._apply_quant_method(
+        routed, torch.zeros(6, 8), None, shared_output=local_shared
+    )
+    with patch(
+        "vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner.get_pcp_group",
+        return_value=group,
+    ):
+        shared, output = runner._maybe_combine(shared, output)
+    assert shared is local_shared
+    torch.testing.assert_close(
+        shared + output, torch.full_like(local_shared, 5 + 2 * pcp_size)
+    )
+    runner._maybe_apply_shared_experts.assert_not_called()
+    assert group.reduce_scatter.call_count == (pcp_size > 1)
+
+
+@pytest.mark.parametrize(
+    "decode",
+    [False, True, None],
+    ids=["dp-prefill", "dp-decode", "pcp-decode-no-metadata"],
+)
+@pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("fp8", [False, True])
+def test_phase_schedule_uses_original_dispatch_and_join_before_gate(
+    decode, overlap, dtype, fp8
+):
+    from types import SimpleNamespace
+
+    import ixformer.inference.functions as ops
+
+    runner = _make_stub_runner(in_dtype=dtype)
+    runner.moe_config.moe_parallel_config.all2all_backend = "allgather_reducescatter"
+    runner.routed_experts.quant_method.is_monolithic = False
+    runner.routed_experts.quant_method.supports_prequantized_input = not fp8
+    runner.routed_experts.quant_method.supports_prequant_fp8_dispatch = fp8
+    runner.routed_experts.custom_routing_function = None
+    runner.routed_input_transform = None
+    runner._fse_fuse_gate = False
+    runner._ag_shared_overlap_enabled = overlap
+    runner._sequence_parallel_context = nullcontext
+    runner._shared_can_reuse_routed_quant = lambda: False
+    events = []
+    x = torch.ones(3, 256, dtype=dtype)
+    q = x.to(torch.float8_e4m3fn if fp8 else torch.int8)
+    scale = torch.ones(3, 1)
+    shared = x * 2
+
+    def gate(value):
+        events.append("gate")
+        assert value.dtype == dtype
+        return torch.ones(value.shape[0], 8), None
+
+    def begin(value, *, overlap):
+        events.append("shared")
+        assert value is x
+        assert overlap == runner._ag_shared_overlap_enabled
+        return None
+
+    def join(stream):
+        events.append("join")
+        return shared
+
+    def dispatch(value, logits, ids):
+        events.append("dispatch")
+        if decode:
+            assert value is x and logits is None
+        else:
+            assert value[0].dtype == q.dtype and value[2] == dtype
+            torch.testing.assert_close(value[0].float(), q.float())
+            torch.testing.assert_close(value[1], scale)
+            assert logits is not None
+        return value, logits, ids
+
+    def apply(**kw):
+        events.append("experts")
+        assert kw["shared_output"] is shared
+        assert kw["router_logits"] is not None
+        return shared, x
+
+    runner.gate = gate
+    runner._shared_experts.begin_dispatch.side_effect = begin
+    runner._shared_experts.end_dispatch.side_effect = join
+    runner._maybe_dispatch = dispatch
+    runner._apply_quant_method = apply
+    runner._maybe_combine = lambda s, r: s + r
+    if decode is None:
+        from vllm.forward_context import get_forward_context, set_forward_context
+
+        # Production context creation: PCP alone does not create DPMetadata.
+        runner.moe_config.pcp_size = 2
+        config = SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                data_parallel_size=1,
+                prefill_context_parallel_size=2,
+                use_sequence_parallel_moe=False,
+                is_moe_model=True,
+            ),
+            compilation_config=SimpleNamespace(
+                fast_moe_cold_start=False,
+                static_forward_context={},
+            ),
+        )
+        context_scope = set_forward_context(
+            SimpleNamespace(num_prefills=0, num_decode_tokens=3),
+            config,
+            num_tokens=3,
+        )
+        context_patch = nullcontext()
+    else:
+        context_scope = nullcontext()
+        context_patch = patch(
+            "vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner.get_forward_context",
+            return_value=SimpleNamespace(
+                dp_metadata=SimpleNamespace(all_ranks_decode_only=decode)
+            ),
+        )
+
+    def fp8_quant(output, source, output_scale):
+        assert source is x
+        output.copy_(q)
+        output_scale.copy_(scale)
+
+    with (
+        context_scope,
+        context_patch,
+        patch.object(ops, "scaled_int8_quant", return_value=(q, scale)) as quant,
+        patch.object(
+            ops, "dynamic_scaled_fp8_quant", side_effect=fp8_quant
+        ) as quant_fp8,
+    ):
+        if decode is None:
+            assert get_forward_context().dp_metadata is None
+        torch.testing.assert_close(runner._forward_impl(x, None, x), x * 3)
+    assert quant.call_count == (not decode and not fp8)
+    assert quant_fp8.call_count == (not decode and fp8)
+    assert events == (
+        ["shared", "dispatch", "join", "gate", "experts"]
+        if decode
+        else ["gate", "shared", "dispatch", "join", "experts"]
+    )
+
+
+@pytest.mark.parametrize("shared_width", [128, 256])
+def test_shared_quant_reuse_requires_matching_input_shape(shared_width):
+    from types import SimpleNamespace
+
+    import ixformer.inference.functions as ops
+
+    runner = _make_stub_runner()
+    runner.moe_config.moe_parallel_config.all2all_backend = "allgather_reducescatter"
+    runner.routed_experts.quant_method.is_monolithic = False
+    runner.routed_experts.quant_method.supports_prequantized_input = True
+    runner.routed_experts.custom_routing_function = None
+    runner.routed_input_transform = None
+    runner.gate = None
+    runner._fse_fuse_gate = False
+    runner._sequence_parallel_context = nullcontext
+    runner._shared_can_reuse_routed_quant = lambda: True
+    x = torch.ones(3, 256, dtype=torch.bfloat16)
+    shared_x = x[:, :shared_width]
+    q, scale = x.to(torch.int8), torch.ones(3, 1)
+    runner._maybe_dispatch = lambda x, logits, ids: (x, logits, ids)
+    runner._apply_quant_method = MagicMock(return_value=(None, x))
+    runner._maybe_combine = lambda shared, routed: routed
+    with (
+        patch(
+            "vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner.get_forward_context",
+            return_value=SimpleNamespace(dp_metadata=None),
+        ),
+        patch.object(ops, "scaled_int8_quant", return_value=(q, scale)),
+    ):
+        runner._forward_impl(x, torch.zeros(3, 8), shared_x)
+    value = runner._shared_experts.begin_dispatch.call_args.args[0]
+    if shared_width == 256:
+        assert value[0] is q and value[2] == x.dtype
+    else:
+        assert value is shared_x
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_runner_initializes_ag_shared_overlap_without_model_wiring(enabled):
+    runner = _make_stub_runner()
+    module = "vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner"
+    config = MagicMock()
+    config.parallel_config.enable_elastic_ep = False
+    with (
+        patch.object(MoERunner, "__init__", return_value=None),
+        patch(f"{module}.get_current_vllm_config", return_value=config),
+        patch(f"{module}.envs.VLLM_ILU_MOE_AG_SHARED_OVERLAP", enabled),
+        patch(f"{module}.envs.VLLM_ILU_MOE_SHARED_ROUTED_OVERLAP", False),
+    ):
+        IluMoERunner.__init__(runner)
+    assert runner._ag_shared_overlap_enabled is enabled
+    assert runner._shared_routed_overlap_enabled is False
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_runner_initializes_shared_routed_overlap_without_model_wiring(enabled):
+    runner = _make_stub_runner()
+    module = "vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner"
+    config = MagicMock()
+    config.parallel_config.enable_elastic_ep = False
+    with (
+        patch.object(MoERunner, "__init__", return_value=None),
+        patch(f"{module}.get_current_vllm_config", return_value=config),
+        patch(f"{module}.envs.VLLM_ILU_MOE_AG_SHARED_OVERLAP", False),
+        patch(f"{module}.envs.VLLM_ILU_MOE_SHARED_ROUTED_OVERLAP", enabled),
+    ):
+        IluMoERunner.__init__(runner)
+    assert runner._shared_routed_overlap_enabled is enabled
+
+
+def test_local_shared_routed_overlap_joins_after_experts():
+    """DP=1/PCP=1: shared must stay on aux through routed, then join."""
+    from types import SimpleNamespace
+
+    import ixformer.inference.functions as ops
+
+    runner = _make_stub_runner()
+    runner.moe_config.moe_parallel_config.all2all_backend = "allgather_reducescatter"
+    runner.moe_config.dp_size = 1
+    runner.moe_config.pcp_size = 1
+    runner.routed_experts.quant_method.is_monolithic = False
+    runner.routed_experts.quant_method.supports_prequantized_input = False
+    runner.routed_experts.custom_routing_function = None
+    runner.routed_input_transform = None
+    runner._fse_fuse_gate = False
+    runner._ag_shared_overlap_enabled = False
+    runner._shared_routed_overlap_enabled = True
+    runner._sequence_parallel_context = nullcontext
+    runner.gate = None
+    events = []
+    x = torch.ones(3, 256, dtype=torch.bfloat16)
+    shared = x * 2
+
+    def begin(value, *, overlap):
+        events.append("shared")
+        assert overlap is True
+        return "aux"
+
+    def join(stream):
+        events.append("join")
+        assert stream == "aux"
+        return shared
+
+    def dispatch(value, logits, ids):
+        events.append("dispatch")
+        return value, logits, ids
+
+    def apply(**kw):
+        events.append("experts")
+        assert kw["shared_output"] is None
+        assert kw["shared_experts_overlapping"] is True
+        return None, x
+
+    runner._shared_experts.begin_dispatch.side_effect = begin
+    runner._shared_experts.end_dispatch.side_effect = join
+    runner._maybe_dispatch = dispatch
+    runner._apply_quant_method = apply
+    runner._maybe_combine = lambda s, r: s + r
+    with (
+        patch(
+            "vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner.get_forward_context",
+            return_value=SimpleNamespace(dp_metadata=None),
+        ),
+        patch.object(ops, "scaled_int8_quant") as quant,
+    ):
+        torch.testing.assert_close(runner._forward_impl(x, torch.zeros(3, 8), x), x * 3)
+    quant.assert_not_called()
+    assert events == ["shared", "dispatch", "experts", "join"]
+
+
+def test_fused_ep_combine_rs_ag_falls_back_when_ixfd_group_missing(monkeypatch):
+    """VLLM_ILU_MOE_EP_RS_TP_AG=1 must fall back cleanly when ixfd_group is None."""
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.runner import (
+        ilu_moe_runner as mod,
+    )
+
+    runner = _make_stub_runner()
+    runner._quant_method.has_unpadded_output = False
+    runner._maybe_pad_hidden_states = lambda pad_in, x: (x, None, None)
+    runner._encode_layer_name = lambda: "layer0"
+    local_tokens = 24
+    sizes = [local_tokens, local_tokens]
+    fused = torch.arange(sum(sizes) * 4, dtype=torch.bfloat16).reshape(sum(sizes), 4)
+    shared = torch.ones((local_tokens, 4), dtype=torch.bfloat16)
+    runner._forward_entry = lambda *args, **kwargs: (shared, fused.clone())
+    runner._ilu_dp_chunk_sizes = lambda: sizes
+
+    dp_group = SimpleNamespace(
+        rank_in_group=1,
+        reduce_scatterv=MagicMock(
+            side_effect=lambda x, dim=0, sizes=None: x[local_tokens:].clone()
+        ),
+    )
+    tp_group = SimpleNamespace(
+        world_size=2,
+        rank_in_group=0,
+        ranks=[2, 3],
+        device_communicator=SimpleNamespace(ixfd_group=None),
+        all_reduce=MagicMock(side_effect=lambda x: x * 2),
+    )
+    ep_group = SimpleNamespace(
+        world_size=4,
+        rank_in_group=2,
+        ranks=[0, 1, 2, 3],
+        device_communicator=SimpleNamespace(ixfd_group=None),
+        all_reduce=MagicMock(side_effect=lambda x: x),
+    )
+    monkeypatch.setattr(mod, "get_dp_group", lambda: dp_group)
+    monkeypatch.setattr(mod, "get_tp_group", lambda: tp_group)
+    monkeypatch.setattr(mod, "get_ep_group", lambda: ep_group)
+    monkeypatch.setattr(mod.envs, "VLLM_ILU_MOE_EP_RS_TP_AG", True)
+    monkeypatch.setattr(mod.envs, "VLLM_ILU_FUSE_EP_COMBINE", False)
+    rs_mock = MagicMock()
+    monkeypatch.setattr(mod.ixfd, "reduce_scatter_tensor", rs_mock)
+
+    out = runner._forward_fused_ep_combine(
+        torch.zeros((local_tokens, 4), dtype=torch.bfloat16),
+        torch.zeros((local_tokens, 2), dtype=torch.bfloat16),
+        None,
+        shared,
+    )
+    rs_mock.assert_not_called()
+    dp_group.reduce_scatterv.assert_called_once()
+    tp_group.all_reduce.assert_called_once()
+    torch.testing.assert_close(out, (fused[local_tokens:] + shared) * 2)
+
+
+@pytest.mark.parametrize(
+    "ep_ranks,expect_rs_ag", [([0, 1, 2, 3], True), ([0, 2, 1, 3], False)]
+)
+def test_fused_ep_combine_rs_ag_positive_and_topology_guard(
+    monkeypatch, ep_ranks, expect_rs_ag
+):
+    """RS+AG runs only when EP ranks are TP-contiguous (ep_rank == dp_rank * tp + tp_rank)."""
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.runner import (
+        ilu_moe_runner as mod,
+    )
+
+    runner = _make_stub_runner()
+    runner._quant_method.has_unpadded_output = False
+    runner._maybe_pad_hidden_states = lambda pad_in, x: (x, None, None)
+    runner._encode_layer_name = lambda: "layer0"
+    local_tokens = 24
+    sizes = [local_tokens, local_tokens]
+    fused = torch.arange(sum(sizes) * 4, dtype=torch.bfloat16).reshape(sum(sizes), 4)
+    shared = torch.ones((local_tokens, 4), dtype=torch.bfloat16)
+    runner._forward_entry = lambda *args, **kwargs: (shared, fused.clone())
+    runner._ilu_dp_chunk_sizes = lambda: sizes
+
+    dp_group = SimpleNamespace(
+        rank_in_group=1,
+        reduce_scatterv=MagicMock(
+            side_effect=lambda x, dim=0, sizes=None: x[local_tokens:].clone()
+        ),
+    )
+    tp_group = SimpleNamespace(
+        world_size=2,
+        rank_in_group=0,
+        ranks=[2, 3],
+        device_communicator=SimpleNamespace(ixfd_group="tp_ixfd"),
+        all_reduce=MagicMock(side_effect=lambda x: x * 2),
+    )
+    ep_group = SimpleNamespace(
+        world_size=4,
+        rank_in_group=2,
+        ranks=ep_ranks,
+        device_communicator=SimpleNamespace(ixfd_group="ep_ixfd"),
+        all_reduce=MagicMock(side_effect=lambda x: x),
+    )
+    monkeypatch.setattr(mod, "get_dp_group", lambda: dp_group)
+    monkeypatch.setattr(mod, "get_tp_group", lambda: tp_group)
+    monkeypatch.setattr(mod, "get_ep_group", lambda: ep_group)
+    monkeypatch.setattr(mod.envs, "VLLM_ILU_MOE_EP_RS_TP_AG", True)
+    monkeypatch.setattr(mod.envs, "VLLM_ILU_FUSE_EP_COMBINE", False)
+
+    def fake_rs(shard, full, group=None, async_op=True):
+        assert group == "ep_ixfd"
+        assert async_op is True
+        shard.copy_(full[local_tokens : local_tokens + local_tokens // 2])
+
+    def fake_ag(out, shard, group=None, async_op=True):
+        assert group == "tp_ixfd"
+        assert async_op is True
+        out[: local_tokens // 2].copy_(shard)
+        out[local_tokens // 2 :].copy_(shard)
+
+    rs_mock = MagicMock(side_effect=fake_rs)
+    ag_mock = MagicMock(side_effect=fake_ag)
+    monkeypatch.setattr(mod.ixfd, "reduce_scatter_tensor", rs_mock)
+    monkeypatch.setattr(mod.ixfd, "all_gather_into_tensor", ag_mock)
+
+    out = runner._forward_fused_ep_combine(
+        torch.zeros((local_tokens, 4), dtype=torch.bfloat16),
+        torch.zeros((local_tokens, 2), dtype=torch.bfloat16),
+        None,
+        shared,
+    )
+    if expect_rs_ag:
+        rs_mock.assert_called_once()
+        ag_mock.assert_called_once()
+        dp_group.reduce_scatterv.assert_not_called()
+        tp_group.all_reduce.assert_not_called()
+        first_half = (
+            fused[local_tokens : local_tokens + local_tokens // 2]
+            + shared[: local_tokens // 2]
+        )
+        torch.testing.assert_close(out, torch.cat([first_half, first_half], dim=0))
+    else:
+        rs_mock.assert_not_called()
+        ag_mock.assert_not_called()
+        dp_group.reduce_scatterv.assert_called_once()
+        tp_group.all_reduce.assert_called_once()
+        torch.testing.assert_close(out, (fused[local_tokens:] + shared) * 2)
+
+
+def test_decode_switches_do_not_hijack_prefill_or_out_of_range_decode(monkeypatch):
+    """Decode-only switches must keep Prefill/Mixed and out-of-range Decode on MoERunner.forward."""
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.runner import (
+        ilu_moe_runner as mod,
+    )
+
+    runner = _make_stub_runner(has_shared_experts=False)
+    runner.__dict__["_ilu_fused_ep_combine_eligible_cached"] = True
+    runner._fse_fuse_gate = False
+    runner.routed_experts.quant_method.can_use_packed_int8_decode = (
+        lambda _layer, hidden: hidden == 16
+    )
+    runner.routed_experts.expert_map = torch.zeros(4)
+    runner.routed_experts.custom_routing_function = None
+    runner.router = SimpleNamespace()
+
+    dp_group = SimpleNamespace(rank_in_group=0)
+    tp_group = SimpleNamespace(
+        world_size=2,
+        rank_in_group=0,
+        ranks=[0, 1],
+        device_communicator=SimpleNamespace(ixfd_group="tp_ixfd"),
+    )
+    ep_group = SimpleNamespace(
+        world_size=4,
+        rank_in_group=0,
+        ranks=[0, 1, 2, 3],
+        device_communicator=SimpleNamespace(ixfd_group="ep_ixfd"),
+    )
+    monkeypatch.setattr(mod, "get_dp_group", lambda: dp_group)
+    monkeypatch.setattr(mod, "get_tp_group", lambda: tp_group)
+    monkeypatch.setattr(mod, "get_ep_group", lambda: ep_group)
+    monkeypatch.setattr(mod, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(mod.envs, "VLLM_ILU_FUSE_EP_COMBINE", False)
+    monkeypatch.setattr(mod.envs, "VLLM_ILU_MOE_PACKED_INT8_DECODE", True)
+    monkeypatch.setattr(mod.envs, "VLLM_ILU_MOE_EP_RS_TP_AG", True)
+
+    fused_mock = MagicMock(return_value="fused_path")
+    base_mock = MagicMock(return_value="base_path")
+    runner._forward_fused_ep_combine = fused_mock
+    monkeypatch.setattr(MoERunner, "forward", base_mock)
+
+    def run_case(all_ranks_decode_only, sizes):
+        ctx = SimpleNamespace(
+            dp_metadata=SimpleNamespace(
+                all_ranks_decode_only=all_ranks_decode_only,
+                num_tokens_across_dp_cpu=torch.tensor(sizes, dtype=torch.int32),
+            )
+        )
+        monkeypatch.setattr(mod, "get_forward_context", lambda: ctx)
+        x = torch.zeros((sizes[0], 16), dtype=torch.bfloat16)
+        return runner.forward(x, torch.zeros((sizes[0], 4)))
+
+    # Prefill stays on community/base path even if token count is in [18, 162].
+    assert run_case(False, [24, 24]) == "base_path"
+    assert fused_mock.call_count == 0
+    # Out-of-range decode stays on base path.
+    assert run_case(True, [4, 4]) == "base_path"
+    assert fused_mock.call_count == 0
+    # In-range all-ranks decode routes to fused EP combine.
+    assert run_case(True, [24, 24]) == "fused_path"
+    assert fused_mock.call_count == 1
+    assert runner._ilu_in_fused_ep_combine is False
+
+
+def test_packed_int8_decode_positive_path(monkeypatch):
+    """Eligible all-ranks decode must pack -> all_gatherv -> unpack -> pass 3-tuple + pre_routed."""
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.fused_moe import (
+        ilu_int8_packed_prefill_dispatch as packed_mod,
+    )
+    from vllm_iluvatar.model_executor.layers.fused_moe.runner import (
+        ilu_moe_runner as mod,
+    )
+
+    runner = _make_stub_runner(has_shared_experts=False)
+    runner._fse_fuse_gate = False
+    runner._ag_shared_overlap_enabled = False
+    runner._shared_routed_overlap_enabled = False
+    runner._sequence_parallel_context = nullcontext
+    local_tokens, hidden, top_k = 24, 64, 4
+    sizes = [local_tokens, local_tokens]
+    runner._ilu_dp_chunk_sizes = lambda: sizes
+    local_logits = torch.zeros((local_tokens, 8), dtype=torch.float32)
+    runner.gate = MagicMock(return_value=(local_logits, None))
+    local_tw = torch.full((local_tokens, top_k), 0.25, dtype=torch.float32)
+    local_ti = torch.arange(local_tokens * top_k, dtype=torch.int32).view(
+        local_tokens, top_k
+    )
+    runner.router = MagicMock()
+    runner.router.select_experts.return_value = (local_tw, local_ti)
+    runner.router._hash_indices_table = None
+    runner.router.bias_vl = None
+    runner.routed_experts.quant_method.can_use_packed_int8_decode = (
+        lambda _layer, h: h == hidden
+    )
+    runner.routed_experts.expert_map = torch.zeros(4)
+    runner.routed_experts.custom_routing_function = None
+
+    dp_group = SimpleNamespace(
+        rank_in_group=0,
+        all_gatherv=MagicMock(
+            side_effect=lambda pkt, dim=0, sizes=None: torch.cat([pkt, pkt], dim=0)
+        ),
+    )
+    tp_group = SimpleNamespace(world_size=2)
+    monkeypatch.setattr(mod, "get_dp_group", lambda: dp_group)
+    monkeypatch.setattr(mod, "get_tp_group", lambda: tp_group)
+    monkeypatch.setattr(mod.envs, "VLLM_ILU_MOE_PACKED_INT8_DECODE", True)
+    monkeypatch.setattr(mod.envs, "VLLM_MOE_SKIP_PADDING", False)
+    ctx = SimpleNamespace(dp_metadata=SimpleNamespace(all_ranks_decode_only=True))
+    monkeypatch.setattr(mod, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(
+        packed_mod.ops,
+        "moe_expand_input_dynamic_scaled_int8",
+        lambda x, **kw: (
+            torch.ones((x.shape[0], hidden), dtype=torch.int8),
+            torch.full((x.shape[0],), 0.5, dtype=torch.float32),
+        ),
+    )
+
+    seen = {}
+
+    def apply_qm(**kw):
+        seen.update(kw)
+        return None, torch.zeros((sum(sizes), hidden), dtype=torch.bfloat16)
+
+    runner._apply_quant_method = apply_qm
+    x = torch.zeros((local_tokens, hidden), dtype=torch.bfloat16)
+    runner._forward_impl_fused_ep_combine(x, torch.zeros((local_tokens, 8)), None, None)
+
+    assert isinstance(seen["hidden_states"], tuple)
+    gathered_pkt, scale_offset, dtype = seen["hidden_states"]
+    assert gathered_pkt.shape[0] == sum(sizes)
+    assert gathered_pkt.dtype == torch.int8
+    assert scale_offset == hidden
+    assert dtype == torch.bfloat16
+    tw_out, ti_out = seen["pre_routed"]
+    assert torch.equal(tw_out, torch.cat([local_tw, local_tw], dim=0))
+    assert torch.equal(ti_out, torch.cat([local_ti, local_ti], dim=0))
+
+
+def test_fused_ep_combine_shared_experts_with_tp_reduce_skips_overlap_and_double_reduce(
+    monkeypatch,
+):
+    """Shared experts with internal TP all_reduce must not overlap AG or get reduced twice."""
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.runner import (
+        ilu_moe_runner as mod,
+    )
+
+    runner = _make_stub_runner(has_shared_experts=True)
+    runner._shared_experts._layer = SimpleNamespace(
+        down_proj=SimpleNamespace(reduce_results=True)
+    )
+    runner._fse_fuse_gate = False
+    runner._ag_shared_overlap_enabled = True
+    runner._shared_routed_overlap_enabled = True
+    runner._sequence_parallel_context = nullcontext
+    local_tokens = 24
+    sizes = [local_tokens, local_tokens]
+    runner._ilu_dp_chunk_sizes = lambda: sizes
+    runner.gate = MagicMock(
+        side_effect=lambda x: (torch.zeros((x.shape[0], 4), dtype=x.dtype), None)
+    )
+    runner.routed_experts.quant_method.can_use_packed_int8_decode = (
+        lambda _layer, _h: False
+    )
+
+    dp_group = SimpleNamespace(
+        rank_in_group=0,
+        all_gatherv=MagicMock(
+            side_effect=lambda x, dim=0, sizes=None: torch.cat([x, x], dim=0)
+        ),
+        reduce_scatterv=MagicMock(
+            side_effect=lambda x, dim=0, sizes=None: x[:local_tokens].clone()
+        ),
+    )
+    tp_group = SimpleNamespace(
+        world_size=2,
+        rank_in_group=0,
+        ranks=[0, 1],
+        device_communicator=SimpleNamespace(ixfd_group=None),
+        all_reduce=MagicMock(side_effect=lambda x: x * 2),
+    )
+    ep_group = SimpleNamespace(
+        world_size=4,
+        rank_in_group=0,
+        ranks=[0, 1, 2, 3],
+        device_communicator=SimpleNamespace(ixfd_group=None),
+        all_reduce=MagicMock(side_effect=lambda x: x * 2),
+    )
+    monkeypatch.setattr(mod, "get_dp_group", lambda: dp_group)
+    monkeypatch.setattr(mod, "get_tp_group", lambda: tp_group)
+    monkeypatch.setattr(mod, "get_ep_group", lambda: ep_group)
+    monkeypatch.setattr(mod.envs, "VLLM_ILU_MOE_PACKED_INT8_DECODE", False)
+    monkeypatch.setattr(mod.envs, "VLLM_ILU_MOE_EP_RS_TP_AG", False)
+    monkeypatch.setattr(mod.envs, "VLLM_ILU_FUSE_EP_COMBINE", True)
+    ctx = SimpleNamespace(
+        dp_metadata=SimpleNamespace(all_ranks_decode_only=True), is_padding=None
+    )
+    monkeypatch.setattr(mod, "get_forward_context", lambda: ctx)
+
+    shared_out = torch.full((local_tokens, 4), 10.0, dtype=torch.bfloat16)
+    fused_out = torch.full((sum(sizes), 4), 3.0, dtype=torch.bfloat16)
+    runner._apply_quant_method = MagicMock(return_value=(shared_out, fused_out.clone()))
+    runner._forward_impl_fused_ep_combine(
+        torch.zeros((local_tokens, 4), dtype=torch.bfloat16),
+        torch.zeros((local_tokens, 4), dtype=torch.bfloat16),
+        torch.zeros((local_tokens, 4), dtype=torch.bfloat16),
+        None,
+    )
+    # Must NOT launch shared_experts on aux stream concurrently with DP all_gatherv.
+    runner._shared_experts.begin_dispatch.assert_not_called()
+
+    # In _forward_fused_ep_combine, shared_out must be added AFTER EP all_reduce (not doubled).
+    runner._quant_method.has_unpadded_output = False
+    runner._maybe_pad_hidden_states = lambda pad_in, x: (x, None, None)
+    runner._encode_layer_name = lambda: "layer0"
+    runner._forward_entry = lambda *args, **kwargs: (shared_out, fused_out.clone())
+    out = runner._forward_fused_ep_combine(
+        torch.zeros((local_tokens, 4), dtype=torch.bfloat16),
+        torch.zeros((local_tokens, 4), dtype=torch.bfloat16),
+        None,
+        shared_out,
+    )
+    # fused_out (3.0) * 2 (EP all_reduce) + shared_out (10.0) == 16.0 (not (3+10)*2 = 26).
+    torch.testing.assert_close(out, torch.full_like(shared_out, 16.0))
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["fse_fuse_gate", "skip_padding", "no_expert_map", "not_all_ranks_decode_only"],
+)
+def test_packed_int8_decode_guards(monkeypatch, reason):
+    """Verify packed INT8 decode falls back on unsupported gate/padding/decode states."""
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.runner import (
+        ilu_moe_runner as mod,
+    )
+
+    runner = _make_stub_runner(has_shared_experts=False)
+    runner._fse_fuse_gate = reason == "fse_fuse_gate"
+    runner._combined_gate_weight = torch.ones((4, 16), dtype=torch.bfloat16)
+    runner._maybe_fuse_gate_weights = MagicMock()
+    runner._ag_shared_overlap_enabled = False
+    runner._shared_routed_overlap_enabled = False
+    runner._sequence_parallel_context = nullcontext
+    runner.gate = MagicMock(
+        side_effect=lambda x: (torch.zeros((x.shape[0], 4), dtype=x.dtype), None)
+    )
+    runner.router = MagicMock()
+    runner.routed_experts.quant_method.can_use_packed_int8_decode = (
+        lambda _layer, h: h == 16
+    )
+    runner.routed_experts.expert_map = (
+        None if reason == "no_expert_map" else torch.zeros(4)
+    )
+    runner.routed_experts.custom_routing_function = None
+
+    local_tokens = 24
+    sizes = [local_tokens, local_tokens]
+    runner._ilu_dp_chunk_sizes = lambda: sizes
+    dp_group = SimpleNamespace(
+        rank_in_group=0,
+        all_gatherv=MagicMock(
+            side_effect=lambda x, dim=0, sizes=None: torch.cat([x, x], dim=0)
+        ),
+    )
+    monkeypatch.setattr(mod, "get_dp_group", lambda: dp_group)
+    monkeypatch.setattr(mod.envs, "VLLM_ILU_MOE_PACKED_INT8_DECODE", True)
+    monkeypatch.setattr(mod.envs, "VLLM_MOE_SKIP_PADDING", reason == "skip_padding")
+    # Even if stream is capturing with decode attn_metadata, all_ranks_decode_only=False
+    # must stay off the packed path so warmup and capture never split branches.
+    monkeypatch.setattr(
+        torch.cuda,
+        "is_current_stream_capturing",
+        lambda: reason == "not_all_ranks_decode_only",
+    )
+    ctx = SimpleNamespace(
+        dp_metadata=SimpleNamespace(
+            all_ranks_decode_only=(reason != "not_all_ranks_decode_only")
+        ),
+        attn_metadata=SimpleNamespace(num_prefills=0, num_decodes=local_tokens),
+        is_padding=None,
+    )
+    monkeypatch.setattr(mod, "get_forward_context", lambda: ctx)
+
+    seen = {}
+
+    def apply_qm(**kw):
+        seen.update(kw)
+        return None, torch.zeros((sum(sizes), 16), dtype=torch.bfloat16)
+
+    runner._apply_quant_method = apply_qm
+    x = torch.zeros((local_tokens, 16), dtype=torch.bfloat16)
+    runner._forward_impl_fused_ep_combine(x, torch.zeros((local_tokens, 4)), None, None)
+    # Must NOT have passed packed 3-tuple or pre_routed metadata.
+    assert isinstance(seen["hidden_states"], torch.Tensor)
+    assert seen.get("pre_routed") is None
+
+
+@pytest.mark.parametrize(
+    ("backend_name", "layout", "w13_k_padded", "expect_fused"),
+    [
+        ("ixinfer_w4a8", "NN", None, True),
+        ("ixmm_w4a8", "NN", None, True),
+        ("ixinfer_w4a8", "TN", None, False),
+        ("ixinfer_w4a8", "NN", 4160, False),
+        ("ixmm_w4a8", "NN", 4160, False),
+    ],
+)
+def test_online_quant_w4a8_packed_int8_decode_routing(
+    monkeypatch, backend_name, layout, w13_k_padded, expect_fused
+):
+    """Online MoEComputeBindingMixin routes ivcore11 unpadded NN to packed decode, others fall back."""
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        MoEComputeConfig,
+        MoEComputeSelection,
+    )
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixinfer_w4a8 import (
+        IxInferW4A8Backend,
+    )
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import (
+        IxMMW4A8Backend,
+    )
+    from vllm_iluvatar.model_executor.layers.fused_moe.runner import (
+        ilu_moe_runner as mod,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+        MoEComputeBindingMixin,
+    )
+
+    class _DummyOnlineW4A8Method(MoEComputeBindingMixin):
+        def __init__(self):
+            self.moe = SimpleNamespace(num_experts=288, ep_size=16)
+            cfg = MoEComputeConfig(
+                hidden=4096,
+                intermediate=2048,
+                local_num_experts=18,
+                global_num_experts=288,
+                activation="silu",
+                limit=10.0,
+                w13_k_padded=w13_k_padded,
+            )
+            sel = MoEComputeSelection(
+                name=backend_name,
+                layout=layout,
+                arch="ivcore11",
+            )
+            cls = (
+                IxInferW4A8Backend
+                if backend_name == "ixinfer_w4a8"
+                else IxMMW4A8Backend
+            )
+            self._compute = cls(cfg, sel)
+            if isinstance(self._compute, IxInferW4A8Backend) and layout == "NN":
+                self._compute._ixmm_decode_available = True
+
+    online_method = _DummyOnlineW4A8Method()
+    assert online_method.supports_packed_int8_decode is expect_fused
+
+    runner = _make_stub_runner(has_shared_experts=False)
+    runner.__dict__["_ilu_fused_ep_combine_eligible_cached"] = True
+    runner._fse_fuse_gate = False
+    runner.routed_experts.quant_method = online_method
+    runner.routed_experts.expert_map = torch.zeros(18)
+    runner.routed_experts.custom_routing_function = None
+    runner.router = SimpleNamespace()
+
+    monkeypatch.setattr(mod, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(mod.envs, "VLLM_ILU_FUSE_EP_COMBINE", False)
+    monkeypatch.setattr(mod.envs, "VLLM_ILU_MOE_PACKED_INT8_DECODE", True)
+    monkeypatch.setattr(mod.envs, "VLLM_ILU_MOE_EP_RS_TP_AG", False)
+    ctx = SimpleNamespace(
+        dp_metadata=SimpleNamespace(
+            all_ranks_decode_only=True,
+            num_tokens_across_dp_cpu=torch.tensor([24, 24], dtype=torch.int32),
+        )
+    )
+    monkeypatch.setattr(mod, "get_forward_context", lambda: ctx)
+
+    fused_mock = MagicMock(return_value="fused_path")
+    base_mock = MagicMock(return_value="base_path")
+    runner._forward_fused_ep_combine = fused_mock
+    monkeypatch.setattr(MoERunner, "forward", base_mock)
+
+    x = torch.zeros((24, 4096), dtype=torch.bfloat16)
+    expected = "fused_path" if expect_fused else "base_path"
+    assert runner.forward(x, torch.zeros((24, 288))) == expected
+    if expect_fused:
+        fused_mock.assert_called_once()
+        base_mock.assert_not_called()
+    else:
+        fused_mock.assert_not_called()
+        base_mock.assert_called_once()

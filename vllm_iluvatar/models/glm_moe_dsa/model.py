@@ -1,30 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
-# Adapted from
-# https://github.com/huggingface/transformers/blob/v4.28.0/src/transformers/models/llama/modeling_llama.py
-# Copyright 2023 The vLLM team.
-# Copyright 2023 DeepSeek-AI and the HuggingFace Inc. team. All rights reserved.
-#
-# This code is based on EleutherAI's GPT-NeoX library and the GPT-NeoX
-# and OPT implementations in this library. It has been modified from its
-# original forms to accommodate minor architectural differences compared
-# to GPT-NeoX and OPT used by the Meta AI team that trained the model.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-# Upstream reference: vLLM v0.27.1 (6e448d0),
-# vllm/model_executor/models/deepseek_v2.py.
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 """Iluvatar OOT GLM-5.2 W4A8 model (self-contained attention).
 
 Implements GLM-5.2 (``GlmMoeDsa`` arch = DeepSeek-V3.2: MLA + DSA lightning
@@ -68,7 +42,7 @@ separate, so no re-conversion is needed and there is no runtime merge.
 
 from collections.abc import Callable, Iterable
 from itertools import islice
-from typing import Any, cast
+from typing import cast
 
 import torch
 import torch.nn as nn
@@ -85,7 +59,6 @@ from vllm.model_executor.layers.fused_moe import (
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
-    LinearMethodBase,
     MergedColumnParallelLinear,
     RowParallelLinear,
 )
@@ -100,22 +73,29 @@ from vllm.model_executor.models.interfaces import SupportsPP
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     PPMissingLayer,
+    WeightsMapper,
     is_pp_missing_parameter,
     make_layers,
     maybe_prefix,
 )
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
 
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
     IluFusedMoEEP,
     set_max_num_seqs_from_config,
 )
-from vllm_iluvatar.model_executor.layers.quantization import IluvatarQuantRegistry
+from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes import (
+    IluCompressedTensorsW8A8Int8,
+)
 from vllm_iluvatar.models.glm_moe_dsa.attention import (
     GlmDsaTopkConvertCache,
     IluGlmMoeDsaMLAAttention,
     glm_dsa_layer_skip_topk,
+)
+from vllm_iluvatar.v1.attention.backends.mla.hisparse_helper import (
+    make_hisparse_index_group_builder,
 )
 
 logger = init_logger(__name__)
@@ -128,7 +108,7 @@ _FUSE_NORM_QUANT_WARNED = False
 
 
 def _fuse_norm_quant_enabled() -> bool:
-    return bool(getattr(envs, "VLLM_ILU_FUSE_NORM_QUANT", True))
+    return envs.VLLM_ILU_FUSE_NORM_QUANT
 
 
 def _residual_rms_norm_with_quant(
@@ -150,7 +130,7 @@ def _residual_rms_norm_with_quant(
     try:
         import ixformer.inference.functions as ixf_ops
 
-        return ixf_ops.residual_rms_norm_with_quant(
+        return ixf_ops.residual_rmsnorm_with_quant(
             hidden_states,
             weight,
             residual=residual,
@@ -160,114 +140,12 @@ def _residual_rms_norm_with_quant(
     except Exception as exc:  # noqa: BLE001 — fail-closed to split path
         if not _FUSE_NORM_QUANT_WARNED:
             logger.warning(
-                "IluGlm fused residual_rms_norm_with_quant unavailable (%s); "
+                "IluGlm fused residual_rmsnorm_with_quant unavailable (%s); "
                 "falling back to split RMSNorm",
                 exc,
             )
             _FUSE_NORM_QUANT_WARNED = True
         return None
-
-
-@IluvatarQuantRegistry.register_method
-class IluGlmKVBProjW8A16Method(LinearMethodBase):
-    """W8A16 grouped-BMM method for GLM-5.2 ``kv_b_proj``."""
-
-    def __init__(self, parent_config, ilu_params: dict[str, Any]) -> None:
-        self.parent_config = parent_config
-
-    def create_weights(
-        self,
-        layer: torch.nn.Module,
-        input_size_per_partition: int,
-        output_partition_sizes: list[int],
-        input_size: int,
-        output_size: int,
-        params_dtype: torch.dtype,
-        **extra_weight_attrs,
-    ) -> None:
-        from vllm.model_executor.parameter import (
-            ChannelQuantScaleParameter,
-            ModelWeightParameter,
-        )
-
-        out_total = sum(output_partition_sizes)
-        layer.logical_widths = output_partition_sizes
-        weight_loader = extra_weight_attrs.get("weight_loader")
-
-        weight = ModelWeightParameter(
-            data=torch.empty(out_total, input_size_per_partition, dtype=torch.int8),
-            input_dim=1,
-            output_dim=0,
-            weight_loader=weight_loader,
-        )
-        layer.register_parameter("weight", weight)
-
-        weight_scale = ChannelQuantScaleParameter(
-            data=torch.empty((out_total, 1), dtype=torch.float32),
-            output_dim=0,
-            weight_loader=weight_loader,
-        )
-        layer.register_parameter("weight_scale", weight_scale)
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        """Split ``kv_b_proj`` into W_UK/W_UV and Marlin-repack each."""
-        import ixformer.inference.functions as ixf_ops
-
-        geom = getattr(layer, "bmm_geom", None)
-        assert geom is not None, (
-            "IluGlmKVBProjW8A16Method requires layer.bmm_geom to be set by "
-            "the attention wrapper before process_weights_after_loading."
-        )
-        num_heads: int = geom.num_heads
-        nope: int = geom.qk_nope_head_dim
-        v: int = geom.v_head_dim
-        kv_lora: int = geom.kv_lora_rank
-
-        weight = layer.weight.data
-        weight_scale = layer.weight_scale.data
-
-        assert weight.shape == (num_heads * (nope + v), kv_lora), (
-            f"kv_b_proj weight shape {tuple(weight.shape)} does not match "
-            f"({num_heads} * ({nope} + {v}), {kv_lora}) implied by "
-            f"bmm_geom={geom!r}"
-        )
-        assert weight_scale.shape == (num_heads * (nope + v), 1), (
-            f"kv_b_proj weight_scale shape {tuple(weight_scale.shape)} != "
-            f"({num_heads * (nope + v)}, 1)"
-        )
-
-        w = weight.view(num_heads, nope + v, kv_lora)
-        s = weight_scale.view(num_heads, nope + v, 1)
-        w_uk, w_uv = w.split([nope, v], dim=1)
-        w_uk_s, w_uv_s = s.split([nope, v], dim=1)
-
-        layer.W_UK = ixf_ops.marlin_w8_weight_repack(
-            weights=w_uk.contiguous(),
-            weight_format="int8",
-            reformat="k16n16_grouped_n",
-        )
-        layer.W_UK_S = w_uk_s.contiguous()
-        layer.W_UV = ixf_ops.marlin_w8_weight_repack(
-            weights=w_uv.permute(0, 2, 1).contiguous(),
-            weight_format="int8",
-            reformat="k16n16",
-        )
-        layer.W_UV_S = w_uv_s.contiguous()
-
-        delattr(layer, "weight")
-        delattr(layer, "weight_scale")
-
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        raise NotImplementedError(
-            "IluGlmKVBProjW8A16Method.apply must not be called; kv_b_proj is "
-            "consumed by IluGlmMoeDsaSparseMLA via "
-            "marlin_w8a16(W_UK/W_UV, W_UK_S/W_UV_S)."
-        )
 
 
 def _get_moe_router_dtype(config) -> torch.dtype | None:
@@ -298,6 +176,7 @@ class IluGlmMoeDsaMLP(nn.Module):
         quant_config: QuantizationConfig | None = None,
         reduce_results: bool = True,
         prefix: str = "",
+        fuse_act_quant: bool = False,
     ) -> None:
         super().__init__()
         self.gate_up_proj = MergedColumnParallelLinear(
@@ -320,10 +199,24 @@ class IluGlmMoeDsaMLP(nn.Module):
                 f"Unsupported activation: {hidden_act}. Only silu is supported."
             )
         self.act_fn = SiluAndMul()
+        scheme = getattr(self.down_proj, "scheme", None)
+        self.fuse_act_quant = (
+            fuse_act_quant
+            and isinstance(scheme, IluCompressedTensorsW8A8Int8)
+            and not scheme.is_static_input_scheme
+            and scheme.input_symmetric
+        )
 
     def forward(self, x):
         gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        if self.fuse_act_quant:
+            import ixformer.inference.functions as ixf_ops
+
+            x_q, x_s = ixf_ops.silu_and_mul_quant(gate_up)
+            # The W8A8 tuple bypasses down_proj's standalone input quantizer.
+            x = (x_q, x_s, gate_up.dtype)
+        else:
+            x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 
@@ -347,6 +240,9 @@ class IluGlmMoeDsaMoE(nn.Module, IluFusedMoEEP):
     ) -> None:
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
+        self._ll_shared_dispatch_overlap_enabled = (
+            envs.VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP
+        )
         self.prefix = prefix
         self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
         self.n_routed_experts: int = config.n_routed_experts
@@ -364,6 +260,10 @@ class IluGlmMoeDsaMoE(nn.Module, IluFusedMoEEP):
             out_dtype=self.router_dtype,
             prefix=f"{prefix}.gate",
         )
+        # Opt in to the measured BF16 small-batch gate path. Gate shape is
+        # insufficient to identify GLM-5.2 because another model may share
+        # the same [num_experts, hidden_size] dimensions.
+        self.gate.use_bf16_small_batch_gate = True
         if getattr(config, "topk_method", None) == "noaux_tc":
             self.gate.e_score_correction_bias = nn.Parameter(
                 torch.empty(config.n_routed_experts)
@@ -382,6 +282,7 @@ class IluGlmMoeDsaMoE(nn.Module, IluFusedMoEEP):
                 quant_config=quant_config,
                 reduce_results=False,
                 prefix=f"{prefix}.shared_experts",
+                fuse_act_quant=True,
             )
 
         self.experts = FusedMoEFactory(
@@ -431,7 +332,7 @@ class IluGlmMoeDsaMoE(nn.Module, IluFusedMoEEP):
             org_shape = hidden_states.shape
             router_in = hidden_states.view(-1, org_shape[-1])
 
-        if self._should_use_forward_dp_ep():
+        if self._use_decode_ep_override():
             return self.forward_dp_ep(
                 router_in,
                 shared_gate_up_input=shared_gate_up_input,
@@ -442,15 +343,15 @@ class IluGlmMoeDsaMoE(nn.Module, IluFusedMoEEP):
         else:
             experts_in = router_in
 
-        if self.experts.is_internal_router:
-            final_hidden_states = self.experts(
-                hidden_states=experts_in, router_logits=router_in
-            )
-        else:
-            router_logits, _ = self.gate(router_in)
-            final_hidden_states = self.experts(
-                hidden_states=experts_in, router_logits=router_logits
-            )
+        # Adapted to vLLM v0.31.0 (db9527a468): the runner always holds the gate (it was
+        # constructed via ``FusedMoEFactory(gate=self.gate, ...)``), so it
+        # computes ``router_logits`` internally. ``router_logits=router_in``
+        # is the community ``_forward_fused_moe`` placeholder convention (the
+        # runner overwrites it with ``self.gate(hidden_states)``); the
+        # ``is_internal_router`` branch was dropped in the community.
+        final_hidden_states = self.experts(
+            hidden_states=experts_in, router_logits=router_in
+        )
         return final_hidden_states.view(org_shape)
 
 
@@ -471,6 +372,7 @@ class IluGlmMoeDsaDecoderLayer(nn.Module):
         prefix: str,
         topk_indices_buffer: torch.Tensor | None = None,
         topk_convert_cache: GlmDsaTopkConvertCache | None = None,
+        index_group_builder: SparseMLAIndexGroupBuilder | None = None,
     ) -> None:
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -499,6 +401,7 @@ class IluGlmMoeDsaDecoderLayer(nn.Module):
             prefix=f"{prefix}.self_attn",
             topk_indices_buffer=topk_indices_buffer,
             topk_convert_cache=topk_convert_cache,
+            index_group_builder=index_group_builder,
         )
 
         is_moe_layer = (
@@ -626,9 +529,9 @@ class IluGlmMoeDsaModel(nn.Module):
 
         # GLM-5.2 is always sparse (V3.2 DSA indexer): the shared top-k buffer
         # is written by ``full`` layers and reused by ``skip_topk`` layers.
-        self.topk_indices_buffer = torch.empty(
-            vllm_config.scheduler_config.max_num_batched_tokens,
-            config.index_topk,
+        self.topk_indices_buffer = torch.full(
+            (vllm_config.scheduler_config.max_num_batched_tokens, config.index_topk),
+            -1,
             dtype=torch.int32,
             device=self.device,
         )
@@ -636,6 +539,11 @@ class IluGlmMoeDsaModel(nn.Module):
             GlmDsaTopkConvertCache()
             if envs.VLLM_ILU_GLM_DSA_TOPK_CONVERT_CACHE
             else None
+        )
+        # Index groups allocate per-group GPU workspace + side stream; only
+        # needed when HiSparse is enabled.
+        index_group_builder = make_hisparse_index_group_builder(
+            vllm_config, self.topk_indices_buffer
         )
 
         if get_pp_group().is_first_rank:
@@ -655,6 +563,7 @@ class IluGlmMoeDsaModel(nn.Module):
                 prefix=prefix,
                 topk_indices_buffer=self.topk_indices_buffer,
                 topk_convert_cache=self.topk_convert_cache,
+                index_group_builder=index_group_builder,
             ),
             prefix=f"{prefix}.layers",
         )
@@ -840,9 +749,14 @@ class IluGlmMoeDsaForCausalLM(nn.Module, SupportsPP):
         "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
     }
 
-    # MTP (layer 78) is skipped: applied to AutoWeightsLoader skip_substrs and
-    # the strict missing-param check below.
+    # MTP (layer 78) is dropped via ``hf_to_vllm_mapper`` (maps to None) and
+    # excluded from the strict missing-param check below. vLLM v0.31.0 (db9527a468) removed
+    # AutoWeightsLoader.skip_substrs, so the drop is done through the mapper
+    # (matching the community deepseek_v4 pattern).
     _LOAD_SKIP_SUBSTRS: tuple[str, ...] = ("model.layers.78.",)
+    hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_substr={"model.layers.78.": None},
+    )
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -889,8 +803,10 @@ class IluGlmMoeDsaForCausalLM(nn.Module, SupportsPP):
         return self.model.get_expert_mapping()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        loader = AutoWeightsLoader(self, skip_substrs=list(self._LOAD_SKIP_SUBSTRS))
-        loaded = loader.load_weights(weights)
+        # vLLM v0.31.0 (db9527a468) removed AutoWeightsLoader.skip_substrs; ``model.layers.78.*``
+        # (MTP) is dropped by ``hf_to_vllm_mapper`` (``"model.layers.78.": None``).
+        loader = AutoWeightsLoader(self)
+        loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
         # Strict reverse check: every nn.Parameter (except skipped MTP / PP
         # missing) must be filled from the checkpoint. vLLM's DefaultModelLoader

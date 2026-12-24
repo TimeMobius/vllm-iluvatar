@@ -14,6 +14,7 @@ resolving ``current_platform``.
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import wraps
 
 from vllm_iluvatar.ilu_patch import import_hook
 
@@ -38,26 +39,26 @@ def _patch_distributed_utils(module: object) -> None:
     module.create_tcp_store = _make_create_tcp_store(module.create_tcp_store)
 
 
-def _patch_pixtral_use_xformers_ops(module: object) -> None:
-    """Force Pixtral vision code to build xformers block-diagonal metadata.
+def _patch_flash_attn_version(module: object) -> None:
+    """ixformer selects its own kernel. Validate explicit upstream FA requests only."""
+    upstream_version = module.get_flash_attn_version
 
-    Target : vllm.model_executor.models.pixtral.USE_XFORMERS_OPS
-    Why    : Iluvatar swaps Pixtral vision attention to ixformer unpadded flash
-             attention, but still needs the community xformers
-             BlockDiagonalMask sequence metadata (q_seqinfo/k_seqinfo).
-    How    : patch the community module-level flag after import so its
-             VisionTransformer.forward creates BlockDiagonalMask instead of a
-             dense Tensor attention mask.
-    Remove : when the Iluvatar Pixtral attention path no longer depends on
-             xformers BlockDiagonalMask metadata.
-    """
-    module.USE_XFORMERS_OPS = True
+    @wraps(upstream_version)
+    def get_flash_attn_version(*args, **kwargs):
+        from vllm.config import get_current_vllm_config_or_none
+
+        config = get_current_vllm_config_or_none()
+        if config is None or config.attention_config.flash_attn_version is None:
+            return None
+        return upstream_version(*args, **kwargs)
+
+    module.get_flash_attn_version = get_flash_attn_version
 
 
 _HOOKS: tuple[tuple[str, _HookCallback], ...] = (
     # Keep this manifest as the only edit point for platform-stage hooks.
     ("vllm.distributed.utils", _patch_distributed_utils),
-    ("vllm.model_executor.models.pixtral", _patch_pixtral_use_xformers_ops),
+    ("vllm.v1.attention.backends.fa_utils", _patch_flash_attn_version),
 )
 
 

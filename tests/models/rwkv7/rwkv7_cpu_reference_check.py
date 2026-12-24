@@ -296,8 +296,10 @@ def _check_small_model() -> None:
                     mamba_block_size=16,
                     mamba_page_size_padded=None,
                     mamba_cache_mode="align",
+                    use_kda_recoverssm=False,
                 ),
                 speculative_config=None,
+                num_speculative_tokens=0,
             )
         )
         assert spec.shapes == (

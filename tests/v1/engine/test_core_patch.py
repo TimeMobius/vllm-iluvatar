@@ -5,14 +5,18 @@ from __future__ import annotations
 
 import inspect
 import queue
+from collections import deque
+from concurrent.futures import Future
 from types import SimpleNamespace
 
+import pytest
 import torch.distributed as dist
 from vllm.v1.engine import EngineCoreRequestType
-from vllm.v1.engine.core import DPEngineCoreProc
+from vllm.v1.engine.core import DPEngineCoreProc, EngineCore
+from vllm.v1.request import RequestStatus
 
 from vllm_iluvatar.ilu_patch import general_patch
-from vllm_iluvatar.ilu_patch.general_patches import patch_core
+from vllm_iluvatar.ilu_patch.general_patches.engine import patch_core
 from vllm_iluvatar.v1.engine import core
 
 
@@ -46,9 +50,7 @@ def _engine(
         waiting=list(waiting),
         skipped_waiting=[],
         running=list(running),
-        has_unfinished_requests=lambda: bool(
-            scheduler.waiting or scheduler.running
-        ),
+        has_unfinished_requests=lambda: bool(scheduler.waiting or scheduler.running),
     )
     engine = SimpleNamespace(
         scheduler=scheduler,
@@ -91,6 +93,60 @@ def test_local_prefill_state_includes_running_chunks_but_not_blocked_waiting():
     assert core._local_prefill_state(scheduler) == (False, False)
 
 
+def test_local_prefill_state_includes_ready_remote_replay():
+    request = SimpleNamespace(
+        request_id="replay",
+        status=RequestStatus.WAITING_FOR_REMOTE_KVS,
+        replay_start=0,
+    )
+    scheduler = SimpleNamespace(
+        waiting=[],
+        skipped_waiting=[request],
+        running=[],
+        finished_recving_kv_req_ids={"replay"},
+    )
+    assert core._local_prefill_state(scheduler, sync_ready_replay=True) == (
+        True,
+        False,
+    )
+
+    scheduler.finished_recving_kv_req_ids.clear()
+    assert core._local_prefill_state(scheduler, sync_ready_replay=True) == (
+        False,
+        False,
+    )
+
+    request.status = RequestStatus.WAITING
+    request.replay_start = 13_372
+    assert core._local_prefill_state(scheduler, sync_ready_replay=True) == (
+        True,
+        False,
+    )
+
+
+def test_local_prefill_state_uses_community_waiting_queues():
+    request = SimpleNamespace(
+        request_id="replay",
+        status=RequestStatus.WAITING_FOR_REMOTE_KVS,
+        replay_start=0,
+    )
+    scheduler = SimpleNamespace(
+        waiting=[],
+        kv_holding_waiting=[request],
+        running=[],
+        finished_recving_kv_req_ids={"replay"},
+    )
+    assert core._local_prefill_state(scheduler, sync_ready_replay=True) == (
+        True,
+        False,
+    )
+    scheduler.finished_recving_kv_req_ids.clear()
+    assert core._local_prefill_state(scheduler, sync_ready_replay=True) == (
+        False,
+        False,
+    )
+
+
 def test_prefill_sync_state_is_initialized_once_from_env(monkeypatch):
     import vllm.envs as envs
 
@@ -99,6 +155,7 @@ def test_prefill_sync_state_is_initialized_once_from_env(monkeypatch):
     seen_tensors = []
 
     monkeypatch.setattr(envs, "VLLM_ILU_DP_ENABLE_SYNC_PREFILLS", True)
+    monkeypatch.setattr(envs, "VLLM_ILU_DP_SYNC_READY_REPLAY", True)
     monkeypatch.setattr(
         envs,
         "VLLM_ILU_DP_PREFILL_MAX_DEFER_STEPS",
@@ -124,6 +181,7 @@ def test_prefill_sync_state_is_initialized_once_from_env(monkeypatch):
     prefill_sync_state = engine._ilu_dp_prefill_sync_state
     assert prefill_sync_state.max_defer_steps == 3
     assert prefill_sync_state.max_replacement_wait_s == 0.007
+    assert prefill_sync_state.sync_ready_replay is True
     assert prefill_sync_state.sync_group is cloned_group
     assert seen_tensors[0] is seen_tensors[1]
 
@@ -255,3 +313,304 @@ def test_disabled_sync_preserves_start_wave_exclusion():
     )
 
     assert captured == [(EngineCoreRequestType.START_DP_WAVE, (7, 2))]
+
+
+class _PPArrivals:
+    def __init__(self, *items):
+        self.items = deque(items)
+        self.timeouts = []
+
+    def get(self, timeout):
+        self.timeouts.append(timeout)
+        if not self.items:
+            raise queue.Empty
+        return self.items.popleft()
+
+
+def _pp_request(name):
+    return SimpleNamespace(
+        request_id=name,
+        num_tokens=85909,
+        num_prompt_tokens=85909,
+        num_computed_tokens=79040,
+        resumable=False,
+    )
+
+
+def _pp_batch():
+    # Match EngineCore.batch_queue: (output future, scheduler output, exec future).
+    return Future(), None, Future()
+
+
+def _pp_engine():
+    engine = SimpleNamespace(
+        batch_queue=deque(),
+        batch_queue_size=8,
+        is_running=lambda: True,
+        is_pooling_model=False,
+        scheduler=SimpleNamespace(
+            running=[_pp_request("a")],
+            waiting=[],
+            max_num_scheduled_tokens=2048,
+        ),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(data_parallel_size=1),
+            scheduler_config=SimpleNamespace(async_scheduling=False),
+            speculative_config=None,
+            kv_transfer_config=None,
+        ),
+        input_queue=_PPArrivals(
+            ("add", _pp_request("b")),
+            ("add", _pp_request("c")),
+        ),
+        scheduled=[],
+        _ilu_pp_initial_fill=True,
+        _ilu_pp_coalesce_remaining_s=0.2,
+    )
+    engine._handle_client_request = lambda kind, request: (
+        engine.scheduler.running.append(request)
+    )
+    engine._process_input_queue = lambda: None
+    return engine
+
+
+def _pp_original_step(engine):
+    left = 2048
+    for request in engine.scheduler.running:
+        take = min(left, max(0, request.num_tokens - request.num_computed_tokens))
+        request.num_computed_tokens += take
+        left -= take
+    engine.scheduled.append(2048 - left)
+    engine.batch_queue.appendleft(_pp_batch())
+    if len(engine.batch_queue) == 8:
+        engine.batch_queue.pop()
+        return {}, True
+    return None, left < 2048
+
+
+def test_pp_community_method_fingerprint_matches():
+    assert (
+        general_patch.source_sha(
+            inspect.getsource(inspect.unwrap(EngineCore.step_with_batch_queue))
+        )
+        == patch_core.PP_BATCH_STEP_SOURCE_SHA
+    )
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_pp_arrivals_fill_partial_batches_before_first_result(async_scheduling):
+    engine = _pp_engine()
+    engine.vllm_config.scheduler_config.async_scheduling = async_scheduling
+    wrapped = core._make_pp_prefill_coalesce(_pp_original_step, 0.2)
+    for _ in range(8):
+        wrapped(engine)
+    assert engine.scheduled == [2048] * 8
+    assert len(engine.input_queue.timeouts) == 2
+    assert engine._ilu_pp_initial_fill is False
+
+
+def test_pp_disabled_preserves_short_and_empty_batches():
+    engine = _pp_engine()
+    wrapped = core._make_pp_prefill_coalesce(_pp_original_step, 0)
+    for _ in range(8):
+        wrapped(engine)
+    assert engine.scheduled == [2048, 2048, 2048, 725, 0, 0, 0, 0]
+    assert engine.input_queue.timeouts == []
+
+
+def test_pp_new_idle_wave_resets_budget_and_prior_state():
+    engine = _pp_engine()
+    engine._ilu_pp_initial_fill = False
+    engine._ilu_pp_coalesce_remaining_s = 0
+    engine._ilu_pp_coalesce_last = (("a", 85184),)
+    wrapped = core._make_pp_prefill_coalesce(_pp_original_step, 0.2)
+    for _ in range(8):
+        wrapped(engine)
+    assert engine.scheduled == [2048] * 8
+    assert len(engine.input_queue.timeouts) == 2
+
+
+def test_pp_wait_budget_is_shared_across_gaps(monkeypatch):
+    engine = _pp_engine()
+    engine.batch_queue.extend([_pp_batch(), _pp_batch()])
+    engine.scheduler.running[0].num_computed_tokens = 85909
+    wrapped = core._make_pp_prefill_coalesce(lambda _: (None, False), 0.2)
+    times = iter([0, 0.15, 0.16, 0.22])
+    monkeypatch.setattr(core.time, "monotonic", lambda: next(times))
+    wrapped(engine)
+    engine.scheduler.running[-1].num_computed_tokens = 85909
+    wrapped(engine)
+    assert engine.input_queue.timeouts == pytest.approx([0.002, 0.002])
+    assert engine._ilu_pp_coalesce_remaining_s == 0
+    engine.scheduler.running[-1].num_computed_tokens = 85909
+    wrapped(engine)
+    assert len(engine.input_queue.timeouts) == 2
+
+
+def test_pp_unchanged_state_waits_only_once(monkeypatch):
+    engine = _pp_engine()
+    engine.input_queue = _PPArrivals()
+    engine.batch_queue.extend([_pp_batch(), _pp_batch()])
+    engine.scheduler.running[0].num_computed_tokens = 85909
+    wrapped = core._make_pp_prefill_coalesce(lambda _: (None, False), 0.2)
+
+    # Complete the oldest batch during the first empty wait. There is still
+    # budget left, but an unchanged prompt state must not start another wait.
+    def empty_then_complete(timeout):
+        engine.input_queue.timeouts.append(timeout)
+        engine.batch_queue[-1][2].set_result(None)
+        raise queue.Empty
+
+    engine.input_queue.get = empty_then_complete
+    times = iter([0, 0.001])
+    monkeypatch.setattr(core.time, "monotonic", lambda: next(times))
+    wrapped(engine)
+    assert engine._ilu_pp_coalesce_remaining_s == pytest.approx(0.199)
+    engine.batch_queue[-1] = _pp_batch()
+    wrapped(engine)
+    assert engine.input_queue.timeouts == [0.002]
+
+
+@pytest.mark.parametrize(
+    "skip",
+    [
+        "decode",
+        "after_result",
+        "dp",
+        "output_placeholders",
+        "kv",
+        "spec",
+        "pool",
+        "resumable",
+        "in_process",
+    ],
+)
+def test_pp_other_execution_paths_delegate_without_wait(skip):
+    engine = _pp_engine()
+    engine.batch_queue.extend([_pp_batch(), _pp_batch()])
+    engine.scheduler.running[0].num_computed_tokens = 85909
+    if skip == "decode":
+        engine.scheduler.running[0].num_tokens += 1
+    elif skip == "after_result":
+        engine._ilu_pp_initial_fill = False
+    elif skip == "dp":
+        engine.vllm_config.parallel_config.data_parallel_size = 2
+    elif skip == "output_placeholders":
+        engine.scheduler.running[0].num_output_placeholders = 1
+    elif skip == "kv":
+        engine.vllm_config.kv_transfer_config = object()
+    elif skip == "spec":
+        engine.vllm_config.speculative_config = object()
+    elif skip == "pool":
+        engine.is_pooling_model = True
+    elif skip == "resumable":
+        engine.scheduler.running[0].resumable = True
+    else:
+        del engine.input_queue
+    expected = (None, False)
+    assert core._make_pp_prefill_coalesce(lambda _: expected, 0.2)(engine) is expected
+    if hasattr(engine, "input_queue"):
+        assert engine.input_queue.timeouts == []
+
+
+@pytest.mark.parametrize("stop", ["completed_batch", "stopped_engine"])
+def test_pp_wait_stops_before_reading_arrivals(stop):
+    engine = _pp_engine()
+    engine.batch_queue.append(_pp_batch())
+    engine.scheduler.running[0].num_computed_tokens = 85909
+    if stop == "completed_batch":
+        engine.batch_queue[-1][2].set_result(None)
+    else:
+        engine.is_running = lambda: False
+    expected = (None, False)
+    assert core._make_pp_prefill_coalesce(lambda _: expected, 0.2)(engine) is expected
+    assert engine.input_queue.timeouts == []
+
+
+def test_pp_empty_slice_retries_until_wait_budget_expires(monkeypatch):
+    engine = _pp_engine()
+    engine.input_queue = _PPArrivals()
+    engine.batch_queue.append(_pp_batch())
+    engine.scheduler.running[0].num_computed_tokens = 85909
+    engine._ilu_pp_coalesce_remaining_s = 0.005
+    # Use a deterministic clock: no wall-clock busy waiting in the test.
+    times = iter([0, 0.002, 0.002, 0.004, 0.004, 0.005])
+    monkeypatch.setattr(core.time, "monotonic", lambda: next(times))
+    expected = (None, False)
+    assert core._make_pp_prefill_coalesce(lambda _: expected, 0.005)(engine) is expected
+    assert engine.input_queue.timeouts == pytest.approx([0.002, 0.002, 0.001])
+    assert engine._ilu_pp_coalesce_remaining_s == 0
+
+
+@pytest.mark.parametrize(
+    "pp_ms,sync,wait_ms",
+    [(0, False, 0), (2, False, 5), (0, True, 0), (0, True, 5), (2, True, 5)],
+)
+def test_scheduling_registration_gates_and_retry(monkeypatch, pp_ms, sync, wait_ms):
+    import vllm.envs as envs
+    from vllm.v1.engine import core as upstream
+
+    class Engine(EngineCore):
+        pass
+
+    class DP(DPEngineCoreProc):
+        pass
+
+    monkeypatch.setattr(upstream, "EngineCore", Engine)
+    monkeypatch.setattr(upstream, "DPEngineCoreProc", DP)
+    monkeypatch.setattr(general_patch, "_APPLIED", set())
+    for flag, value in (
+        ("VLLM_ILU_PP_PREFILL_COALESCE_MS", pp_ms),
+        ("VLLM_ILU_DP_ENABLE_SYNC_PREFILLS", sync),
+        ("VLLM_ILU_DP_MAX_REPLACEMENT_WAIT_MS", wait_ms),
+        ("VLLM_ILU_PATCH_CHECK_FINGERPRINT", True),
+    ):
+        monkeypatch.setitem(vars(envs), flag, value)
+
+    def bindings():
+        return (
+            Engine.step_with_batch_queue,
+            DP._should_throttle_prefills,
+            DP._process_engine_step,
+            DP._handle_client_request,
+        )
+
+    original = bindings()
+    if pp_ms and sync and wait_ms:
+        with monkeypatch.context() as ctx:
+            ctx.setattr(patch_core, "HANDLE_CLIENT_REQUEST", "upstream changed")
+            with pytest.raises(RuntimeError, match="_handle_client_request"):
+                patch_core.register()
+        assert bindings() == original
+        assert patch_core.__name__ not in general_patch._APPLIED
+
+    if sync and wait_ms:
+        from vllm_iluvatar import envs as ilu_envs
+
+        # Exercise the real reader even when vLLM has cached a valid value.
+        key = "VLLM_ILU_DP_PREFILL_MAX_DEFER_STEPS"
+        read_env = envs.__getattr__
+        with monkeypatch.context() as ctx:
+            ctx.delitem(vars(envs), key, raising=False)
+            ctx.setattr(
+                envs,
+                "__getattr__",
+                lambda name: ilu_envs._lookup_local(key)
+                if name == key
+                else read_env(name),
+            )
+            ctx.setenv(key, "invalid")
+            with pytest.raises(ValueError, match=key):
+                patch_core.register()
+        assert bindings() == original
+        assert patch_core.__name__ not in general_patch._APPLIED
+        monkeypatch.setitem(vars(envs), key, 8)
+
+    patch_core.register()
+    installed = bindings()
+    assert (installed[0] is not original[0]) == (pp_ms > 0)
+    for new, old in zip(installed[1:], original[1:]):
+        assert (new is not old) == (sync and wait_ms > 0)
+    assert Engine.get_kv_cache_group_metadata is EngineCore.get_kv_cache_group_metadata
+    patch_core.register()
+    assert bindings() == installed

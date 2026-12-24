@@ -1,31 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Upstream reference: vLLM v0.27.1 (6e448d0),
-# vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py.
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 # pyright: reportMissingImports=false
 """Iluvatar OOT GDN overrides.
 
-Corresponds to:
-    vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+Corresponds to: vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
 
-Why:
-    Iluvatar routes GDN chunk/prefill/decode work through ixformer/CoreX kernels
-    and needs plugin-owned GDN metadata for speculative decode output ordering.
-How:
-    Official OOT hooks keep community source untouched:
-    ``ChunkGatedDeltaRule.register_oot`` owns the chunk op and
-    ``QwenGatedDeltaNetAttention.register_oot`` narrows the attention delta to
-    CoreX kernel preparation/dispatch.
-Scope:
-    Shared Iluvatar GDN metadata/OOT for Qwen3-Next / Qwen3.5 / Qwen4Exp.
-    CoreX30 uses the ixformer CUDA kernels; other arches keep the plugin FLA
-    path.
+Why      : Iluvatar routes GDN chunk/prefill/decode work through ixformer/CoreX kernels
+           and needs plugin-owned GDN metadata for speculative decode output ordering.
+How      : Official OOT hooks keep community source untouched:
+           ``ChunkGatedDeltaRule.register_oot`` owns the chunk op and
+           ``QwenGatedDeltaNetAttention.register_oot`` narrows the attention delta to
+           CoreX kernel preparation/dispatch.
+Scope    : Shared Iluvatar GDN metadata/OOT for Qwen3-Next / Qwen3.5 / Qwen3.8.
+           On CoreX30, ``_qwen38_kernel()`` returns ``ixformer`` and
+           ``_forward_core`` dispatches to ``_forward_core_ixformer`` (the
+           community ``Falling back to the Triton GDN decode path`` log is
+           parent ``__init__`` only and is not the hot path).
 """
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 import ixformer._C as ixf_c_ops
@@ -41,6 +34,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import _encode_layer_name
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.ilu_util.arch import is_ivcore30
 from vllm_iluvatar.model_executor.layers.mamba.ops.ilu_causal_conv1d import (
     causal_conv1d_fn,
@@ -121,7 +115,7 @@ class IluChunkGatedDeltaRule(ChunkGatedDeltaRule):
         use_qk_l2norm_in_kernel: bool = True,
         core_attn_out: Any = None,
     ):
-        from vllm_iluvatar.third_party.flash_linear_attention.ops.chunk import (
+        from vllm.third_party.flash_linear_attention.ops.chunk import (
             chunk_gated_delta_rule,
         )
 
@@ -295,12 +289,7 @@ class IluQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
 
     @staticmethod
     def _ixformer_spec_enabled() -> bool:
-        return os.getenv("VLLM_ILU_GDN_IXFORMER_SPEC", "1").lower() not in {
-            "0",
-            "false",
-            "off",
-            "no",
-        }
+        return ilu_envs.VLLM_ILU_GDN_IXFORMER_SPEC
 
     def _ensure_ixformer_buffers(
         self, device: torch.device, dtype: torch.dtype | None = None
@@ -524,10 +513,10 @@ class IluQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             )
         conv_state = conv_cache
         ssm_cache = self.kv_cache[1]
-        if ssm_cache.dtype != torch.float32:
+        if ssm_cache.dtype not in (torch.float32, torch.bfloat16, torch.float16):
             raise RuntimeError(
-                "Qwen GDN ixformer kernel needs fp32 SSM cache "
-                f"(got {ssm_cache.dtype}). Pass --mamba-ssm-cache-dtype float32."
+                "Qwen GDN ixformer kernel needs a float32/bfloat16/float16 SSM "
+                f"cache (got {ssm_cache.dtype}). Set --mamba-ssm-cache-dtype."
             )
         # Packed pages are strided on dim0; the CUDA op accepts that stride.
         ssm_state = ssm_cache

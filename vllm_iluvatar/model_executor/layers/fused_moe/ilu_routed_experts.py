@@ -1,7 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# Upstream reference: vLLM v0.27.1 (6e448d0),
-# vllm/model_executor/layers/fused_moe/routed_experts.py.
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 """Corresponds to: vllm/model_executor/layers/fused_moe/routed_experts.py.
@@ -9,7 +6,7 @@
 Iluvatar OOT replacement for routed expert weight loading.
 
 Target     : vllm.model_executor.layers.fused_moe.routed_experts.RoutedExperts
-Baseline   : main_6e448d0 ``RoutedExperts.weight_loader`` and
+Baseline   : v0.31.0 (db9527a468) ``RoutedExperts.weight_loader`` and
              ``RoutedExperts.load_weights``
 Why        : preserve the fork's MoE loading deltas without editing community
              vLLM source.
@@ -31,302 +28,213 @@ import torch
 from vllm.model_executor.layers.fused_moe.routed_experts import (
     FusedMoeWeightScaleSupported,
     RoutedExperts,
+    _index_expert_mapping,
     logger,
 )
 
 from vllm_iluvatar.ilu_patch import general_patch as p
 
+# vLLM loads weights under max_split_size_mb=20 (gpu_worker.load_model), so a
+# cached 20 MiB segment is never handed to a smaller request. Copying a CPU
+# shard into a strided expert slice (w1/w3 halves of w13) stages through a
+# ~6 MiB device buffer, and every one of them opens a fresh 20 MiB segment.
+# torch would free those on its own OOM, but a Corex H2D copy needs free device
+# memory outside the allocator and fails with "invalid argument" first: on
+# TP2/PP8 three MoE layers per rank leave ~20 GiB of such segments behind.
+_LOAD_STAGING_SLACK = 1 << 30
+
+
+def _release_load_staging(device: torch.device) -> None:
+    if device.type != "cuda":
+        return
+    if (
+        torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+        > _LOAD_STAGING_SLACK
+    ):
+        torch.cuda.empty_cache()
+
+
 _ROUTED_EXPERTS_WEIGHT_LOADER_BASELINE = """\
-    def weight_loader(
-        self,
-        param: torch.nn.Parameter,
-        loaded_weight: torch.Tensor,
-        weight_name: str,
-        shard_id: str,
-        expert_id: int,
-        return_success: bool = False,
-    ) -> bool | None:
-        quant_config_name = self.quant_config and self.quant_config.get_name()
-        if quant_config_name == "gpt_oss_mxfp4":
-            # (FIXME) for gpt-oss all experts are combined
-            if "bias" in weight_name:
-                dim1 = loaded_weight.shape[1]
-                param.data[:, :dim1].copy_(loaded_weight)
-            else:
-                dim1 = loaded_weight.shape[1]
-                dim2 = loaded_weight.shape[2]
-                param.data[:, :dim1, :dim2].copy_(loaded_weight)
-            return True if return_success else None
-
-        quant_method_name = self.quant_method.__class__.__name__
-        global_expert_id = expert_id
-        expert_id = self._map_global_expert_id_to_local_expert_id(global_expert_id)
-
-        use_global_sf = (
-            getattr(self.quant_method, "use_global_sf", False)
-            and "input_scale" in weight_name
-        )
-
-        if expert_id == -1 and not use_global_sf:
-            # Failed to load this param since it's not local to this rank
-            return False if return_success else None
-        # Hereafter, `expert_id` is local physical id
-
-        # is_transposed: if the dim to shard the weight
-        # should be flipped. Required by GPTQ, compressed-tensors
-        # should be whatever dimension intermediate_size_per_partition is
-        is_transposed = getattr(param, "is_transposed", False)
-
-        # compressed-tensors checkpoints with packed weights are stored flipped
-        # TODO (mgoin): check self.quant_method.quant_config.quant_format
-        # against known CompressionFormat enum values that have this quality
-        if quant_method_name in (
-            "CompressedTensorsWNA16MoEMethod",
-            "CompressedTensorsWNA16RDNA3MoEMethod",
-            "CompressedTensorsW4A16FlydslMoEMethod",
-        ):
-            if is_transposed:
-                loaded_weight = loaded_weight.t().contiguous()
-            else:
-                loaded_weight = loaded_weight
-
-        if shard_id not in ("w1", "w2", "w3"):
-            raise ValueError(f"shard_id must be ['w1','w2','w3'] but got {shard_id}.")
-
-        # Fetch the dim to shard the parameter/loaded weight
-        # based on the shard id. This will be whatever
-        # dimension intermediate_size_per_partition is used.
-        SHARD_ID_TO_SHARDED_DIM = {"w1": 0, "w2": 1, "w3": 0}
-
-        # Case for BitsAndBytes
-        use_bitsandbytes_4bit = getattr(param, "use_bitsandbytes_4bit", False)
-        if use_bitsandbytes_4bit:
-            shard_dim = 0
-
-            expert_data = param.data[expert_id]
-            if shard_id == "w2":
-                # BnB params are stored as flat packed tensors (e.g.
-                # (packed_size, 1)), not in the logical weight layout.
-                # Narrowing packed data for hidden-dim padding is not
-                # meaningful, so require an exact shape match.
-                if expert_data.shape != loaded_weight.shape:
-                    raise ValueError(
-                        "BitsAndBytes quantization with padded hidden_size "
-                        "(e.g., from DeepEP) is not supported. "
-                        f"Parameter shape {tuple(expert_data.shape)} != "
-                        f"checkpoint shape {tuple(loaded_weight.shape)}"
-                    )
-                expert_data.copy_(loaded_weight)
-            elif shard_id in ("w1", "w3"):
-                # BnB stores weights as flat packed tensors.  _load_w13 is
-                # still used to split the w1/w3 portions along shard_dim.
-                # _narrow_expert_data_for_padding will be a no-op since
-                # packed sizes should already match; if DeepEP padding
-                # causes a mismatch the copy_() will fail with a clear
-                # shape error.
-                full_load = True
-                self._load_w13(
-                    shard_id=shard_id,
-                    shard_dim=shard_dim,
-                    loaded_weight=loaded_weight,
-                    expert_data=expert_data,
-                    tp_rank=self.moe_config.tp_rank,
-                    load_full=full_load,
-                )
-            return True if return_success else None
-
-        shard_dim = SHARD_ID_TO_SHARDED_DIM[shard_id]
-        if is_transposed:
-            shard_dim = int(not shard_dim)
-
-        full_load = len(loaded_weight.shape) == 3
-        if full_load:
-            shard_dim += 1
-
-        expert_data = param.data if full_load else param.data[expert_id]
-
+def weight_loader(
+    self,
+    param: torch.nn.Parameter,
+    loaded_weight: torch.Tensor,
+    weight_name: str,
+    shard_id: str,
+    expert_id: int,
+    return_success: bool = False,
+) -> bool | None:
+    quant_config_name = self.quant_config and self.quant_config.get_name()
+    if quant_config_name == "gpt_oss_mxfp4":
+        # (FIXME) for gpt-oss all experts are combined
         if "bias" in weight_name:
-            self._loaded_expert_biases.add(weight_name.rsplit(".", 1)[-1])
-            if shard_id == "w2":
-                expert_data = self._narrow_expert_data_for_padding(
-                    expert_data,
-                    loaded_weight,
-                    hidden_dim=0,
-                )
-                expert_data.copy_(loaded_weight)
-            else:
-                self._load_w13(
-                    shard_id=shard_id,
-                    shard_dim=0,
-                    loaded_weight=loaded_weight,
-                    expert_data=expert_data,
-                    tp_rank=self.moe_config.tp_rank,
-                )
-            return True if return_success else None
+            dim1 = loaded_weight.shape[1]
+            param.data[:, :dim1].copy_(loaded_weight)
+        else:
+            dim1 = loaded_weight.shape[1]
+            dim2 = loaded_weight.shape[2]
+            param.data[:, :dim1, :dim2].copy_(loaded_weight)
+        return True if return_success else None
 
-        # Case input scale: input_scale loading is only supported for fp8
-        if "input_scale" in weight_name:
-            # this is needed for compressed-tensors only
-            loaded_weight = loaded_weight.to(param.data.device)
+    quant_method_name = self.quant_method.__class__.__name__
+    global_expert_id = expert_id
+    expert_id = self._map_global_expert_id_to_local_expert_id(global_expert_id)
 
-            # ModelOpt NVFP4 stores w13 input scales as two logical shards.
-            # The generic assignment below would broadcast w1/w3 into the
-            # whole expert row, so the second shard would overwrite the first.
-            if (
-                "ModelOpt" in quant_method_name
-                and param.data.ndim == 2
-                and shard_id in ("w1", "w3")
-            ):
-                scale_expert_id = global_expert_id if use_global_sf else expert_id
-                scale_shard_id = 0 if shard_id == "w1" else 1
-                param.data[scale_expert_id][scale_shard_id] = self._to_scalar(
-                    loaded_weight
-                )
-                return True if return_success else None
+    use_global_sf = (
+        getattr(self.quant_method, "use_global_sf", False)
+        and "input_scale" in weight_name
+    )
 
-            if (
-                "compressed" in quant_method_name.lower()
-                and param.data[expert_id] != 1
-                and (param.data[expert_id] - loaded_weight).abs() > 1e-5
-            ):
-                raise ValueError(
-                    "input_scales of w1 and w3 of a layer "
-                    f"must be equal. But got {param.data[expert_id]} "
-                    f"vs. {loaded_weight}"
-                )
+    if expert_id == -1 and not use_global_sf:
+        # Failed to load this param since it's not local to this rank
+        return False if return_success else None
+    # Hereafter, `expert_id` is local physical id
 
-            self._load_single_value(
-                param=param,
-                loaded_weight=loaded_weight,
-                expert_id=global_expert_id if use_global_sf else expert_id,
+    # is_transposed: if the dim to shard the weight
+    # should be flipped. Required by GPTQ/AWQ (K-first format).
+    # should be whatever dimension intermediate_size_per_partition is
+    is_transposed = getattr(param, "is_transposed", False)
+
+    # compressed-tensors checkpoints with packed weights are stored flipped
+    # TODO (mgoin): check self.quant_method.quant_config.quant_format
+    # against known CompressionFormat enum values that have this quality
+    if (
+        quant_method_name
+        in (
+            "CompressedTensorsWNA16MoEMethod",
+            "CompressedTensorsW4A16FlydslMoEMethod",
+        )
+        and is_transposed
+    ):
+        loaded_weight = loaded_weight.t().contiguous()
+
+    if shard_id not in ("w1", "w2", "w3"):
+        raise ValueError(f"shard_id must be ['w1','w2','w3'] but got {shard_id}.")
+
+    # Fetch the dim to shard the parameter/loaded weight
+    # based on the shard id. This will be whatever
+    # dimension intermediate_size_per_partition is used.
+    SHARD_ID_TO_SHARDED_DIM = {"w1": 0, "w2": 1, "w3": 0}
+    shard_dim = SHARD_ID_TO_SHARDED_DIM[shard_id]
+    if is_transposed:
+        shard_dim = int(not shard_dim)
+
+    full_load = len(loaded_weight.shape) == 3
+    if full_load:
+        shard_dim += 1
+
+    expert_data = param.data if full_load else param.data[expert_id]
+
+    if "bias" in weight_name:
+        self._loaded_expert_biases.add(weight_name.rsplit(".", 1)[-1])
+        if shard_id == "w2":
+            expert_data = self._narrow_expert_data_for_padding(
+                expert_data,
+                loaded_weight,
+                hidden_dim=0,
             )
-            return True if return_success else None
-
-        # Case g_idx
-        if "g_idx" in weight_name:
-            self._load_g_idx(
-                shard_dim=0,
+            expert_data.copy_(loaded_weight)
+        else:
+            self._load_w13(
                 shard_id=shard_id,
+                shard_dim=0,
                 loaded_weight=loaded_weight,
                 expert_data=expert_data,
                 tp_rank=self.moe_config.tp_rank,
             )
+        return True if return_success else None
+
+    # Case input scale: input_scale loading is only supported for fp8
+    if "input_scale" in weight_name:
+        # this is needed for compressed-tensors only
+        loaded_weight = loaded_weight.to(param.data.device)
+
+        # ModelOpt NVFP4 stores w13 input scales as two logical shards.
+        # The generic assignment below would broadcast w1/w3 into the
+        # whole expert row, so the second shard would overwrite the first.
+        if (
+            "ModelOpt" in quant_method_name
+            and param.data.ndim == 2
+            and shard_id in ("w1", "w3")
+        ):
+            scale_expert_id = global_expert_id if use_global_sf else expert_id
+            scale_shard_id = 0 if shard_id == "w1" else 1
+            param.data[scale_expert_id][scale_shard_id] = self._to_scalar(
+                loaded_weight
+            )
             return True if return_success else None
 
-        # TODO @dsikka: ModelOpt should follow the proper MoE loading pattern
-        if "ModelOpt" in quant_method_name:
-            # Determine per-tensor weight scale patterns based on variant
-            # Use the dedicated method instead of brittle string matching
-            uses_weight_scale_2 = self.quant_method.uses_weight_scale_2_pattern()
-            quant_method = getattr(param, "quant_method", None)
-
-            # Call _load_per_tensor_weight_scale() to load per-tensor (scalar)
-            # weights scales.
-            # Input scales are always per-tensor.
-            # Weight scales: FP4 uses "weight_scale_2" and FP8 uses
-            # "weight_scale" for per-tensor scales.
-            # NOTE: ModelOpt MXFP8 MoE uses block scales in weight_scale
-            # tensors (quant_method=BLOCK), so those must not be treated
-            # as per-tensor scalars here.
-            is_block_weight_scale = (
-                "weight_scale" in weight_name
-                and quant_method == FusedMoeWeightScaleSupported.BLOCK.value
+        if (
+            "compressed" in quant_method_name.lower()
+            and param.data[expert_id] != 1
+            and (param.data[expert_id] - loaded_weight).abs() > 1e-5
+        ):
+            raise ValueError(
+                "input_scales of w1 and w3 of a layer "
+                f"must be equal. But got {param.data[expert_id]} "
+                f"vs. {loaded_weight}"
             )
-            is_per_tensor = (
-                "weight_scale_2" in weight_name
-                if uses_weight_scale_2
-                else "weight_scale" in weight_name
-            ) or "input_scale" in weight_name
-            is_per_tensor = is_per_tensor and not is_block_weight_scale
-            if is_per_tensor:
-                self._load_per_tensor_weight_scale(
-                    shard_id=shard_id,
-                    param=param,
+
+        self._load_single_value(
+            param=param,
+            loaded_weight=loaded_weight,
+            expert_id=global_expert_id if use_global_sf else expert_id,
+        )
+        return True if return_success else None
+
+    # TODO @dsikka: ModelOpt should follow the proper MoE loading pattern
+    if "ModelOpt" in quant_method_name:
+        # Determine per-tensor weight scale patterns based on variant
+        # Use the dedicated method instead of brittle string matching
+        uses_weight_scale_2 = self.quant_method.uses_weight_scale_2_pattern()
+        quant_method = getattr(param, "quant_method", None)
+
+        # Call _load_per_tensor_weight_scale() to load per-tensor (scalar)
+        # weights scales.
+        # Input scales are always per-tensor.
+        # Weight scales: FP4 uses "weight_scale_2" and FP8 uses
+        # "weight_scale" for per-tensor scales.
+        # NOTE: ModelOpt MXFP8 MoE uses block scales in weight_scale
+        # tensors (quant_method=BLOCK), so those must not be treated
+        # as per-tensor scalars here.
+        is_block_weight_scale = (
+            "weight_scale" in weight_name
+            and quant_method == FusedMoeWeightScaleSupported.BLOCK.value
+        )
+        is_per_tensor = (
+            "weight_scale_2" in weight_name
+            if uses_weight_scale_2
+            else "weight_scale" in weight_name
+        ) or "input_scale" in weight_name
+        is_per_tensor = is_per_tensor and not is_block_weight_scale
+        if is_per_tensor:
+            self._load_per_tensor_weight_scale(
+                shard_id=shard_id,
+                param=param,
+                loaded_weight=loaded_weight,
+                expert_id=expert_id,
+            )
+            return True if return_success else None
+
+        # If the weight is w13_weight_scale and w13_weight_scales are
+        # combined into single loaded_weight, call
+        # _load_combined_w13_weight_scale() to load it.
+        # This is checked by comparing the hidden_out dims of the
+        # loaded_weight and the param.
+        if "w13_weight_scale" in weight_name:
+            loaded_weight_hidden_out = loaded_weight.shape[-2]
+            param_hidden_out = param.data.shape[-2] * self.moe_config.tp_size
+            if loaded_weight_hidden_out == param_hidden_out:
+                self._load_combined_w13_weight_scale(
+                    shard_dim=shard_dim,
                     loaded_weight=loaded_weight,
-                    expert_id=expert_id,
+                    param=expert_data,
+                    tp_rank=self.moe_config.tp_rank,
                 )
                 return True if return_success else None
 
-            # If the weight is w13_weight_scale and w13_weight_scales are
-            # combined into single loaded_weight, call
-            # _load_combined_w13_weight_scale() to load it.
-            # This is checked by comparing the hidden_out dims of the
-            # loaded_weight and the param.
-            if "w13_weight_scale" in weight_name:
-                loaded_weight_hidden_out = loaded_weight.shape[-2]
-                param_hidden_out = param.data.shape[-2] * self.moe_config.tp_size
-                if loaded_weight_hidden_out == param_hidden_out:
-                    self._load_combined_w13_weight_scale(
-                        shard_dim=shard_dim,
-                        loaded_weight=loaded_weight,
-                        param=expert_data,
-                        tp_rank=self.moe_config.tp_rank,
-                    )
-                    return True if return_success else None
-
-            # For other weights, call _load_model_weight_or_group_weight_scale()
-            # to load it.
-            if "weight" in weight_name:
-                self._load_model_weight_or_group_weight_scale(
-                    shard_id=shard_id,
-                    shard_dim=shard_dim,
-                    loaded_weight=loaded_weight,
-                    expert_data=expert_data,
-                    tp_rank=self.moe_config.tp_rank,
-                )
-            return True if return_success else None
-
-        # Case weight scales, zero_points and offset, weight/input global scales
-        if "scale" in weight_name or "zero" in weight_name or "offset" in weight_name:
-            # load the weight scales and zp based on the quantization scheme
-            # supported weight scales/zp can be found in
-            # FusedMoeWeightScaleSupported
-            # TODO @dsikka: once hardened, refactor to use vLLM Parameters
-            # specific to each case
-            quant_method = getattr(param, "quant_method", None)
-            if quant_method == FusedMoeWeightScaleSupported.CHANNEL.value:
-                self._load_per_channel_weight_scale(
-                    shard_id=shard_id,
-                    shard_dim=shard_dim,
-                    loaded_weight=loaded_weight,
-                    expert_data=expert_data,
-                    tp_rank=self.moe_config.tp_rank,
-                )
-            elif quant_method in [
-                FusedMoeWeightScaleSupported.GROUP.value,
-                FusedMoeWeightScaleSupported.BLOCK.value,
-            ]:
-                self._load_model_weight_or_group_weight_scale(
-                    shard_id=shard_id,
-                    shard_dim=shard_dim,
-                    loaded_weight=loaded_weight,
-                    expert_data=expert_data,
-                    tp_rank=self.moe_config.tp_rank,
-                    load_full_w2=getattr(param, "load_full_w2", False),
-                )
-            elif quant_method == FusedMoeWeightScaleSupported.TENSOR.value:
-                self._load_per_tensor_weight_scale(
-                    shard_id=shard_id,
-                    param=param,
-                    loaded_weight=loaded_weight,
-                    expert_id=expert_id,
-                )
-            else:
-                WEIGHT_SCALE_SUPPORTED = [e.value for e in FusedMoeWeightScaleSupported]
-                raise ValueError(
-                    f"quant method must be one of {WEIGHT_SCALE_SUPPORTED}"
-                )
-            return True if return_success else None
-
-        # Case weight_shape
-        if "weight_shape" in weight_name:
-            # only required by compressed-tensors
-            self._load_single_value(
-                param=param, loaded_weight=loaded_weight, expert_id=expert_id
-            )
-            return True if return_success else None
-
-        # Case model weights
+        # For other weights, call _load_model_weight_or_group_weight_scale()
+        # to load it.
         if "weight" in weight_name:
             self._load_model_weight_or_group_weight_scale(
                 shard_id=shard_id,
@@ -335,72 +243,181 @@ _ROUTED_EXPERTS_WEIGHT_LOADER_BASELINE = """\
                 expert_data=expert_data,
                 tp_rank=self.moe_config.tp_rank,
             )
-            return True if return_success else None
+        return True if return_success else None
 
-        return False if return_success else None
+    # Case weight scales, zero_points and offset, weight/input global scales
+    if "scale" in weight_name or "zero" in weight_name or "offset" in weight_name:
+        # load the weight scales and zp based on the quantization scheme
+        # supported weight scales/zp can be found in
+        # FusedMoeWeightScaleSupported
+        # TODO @dsikka: once hardened, refactor to use vLLM Parameters
+        # specific to each case
+        quant_method = getattr(param, "quant_method", None)
+        if quant_method == FusedMoeWeightScaleSupported.CHANNEL.value:
+            self._load_per_channel_weight_scale(
+                shard_id=shard_id,
+                shard_dim=shard_dim,
+                loaded_weight=loaded_weight,
+                expert_data=expert_data,
+                tp_rank=self.moe_config.tp_rank,
+            )
+        elif quant_method in [
+            FusedMoeWeightScaleSupported.GROUP.value,
+            FusedMoeWeightScaleSupported.BLOCK.value,
+        ]:
+            scale_refine = getattr(self.quant_method, "weight_scale_refine", None)
+            if (
+                quant_method == FusedMoeWeightScaleSupported.BLOCK.value
+                and scale_refine is not None
+            ):
+                # FP8 block scales are stored per (block_n, block_k) tile
+                # of the unsharded weight, while the TP-sharded parameters
+                # use a refined block grid (see Fp8MoEMethod). Upsample the
+                # scales to the refined grid (lossless: the refined block
+                # divides the checkpoint block) so per-rank slicing stays
+                # exact. Dim -2 is the weight's N dim, dim -1 is K.
+                loaded_weight = loaded_weight.repeat_interleave(
+                    scale_refine[0], dim=-2
+                ).repeat_interleave(scale_refine[1], dim=-1)
+            self._load_model_weight_or_group_weight_scale(
+                shard_id=shard_id,
+                shard_dim=shard_dim,
+                loaded_weight=loaded_weight,
+                expert_data=expert_data,
+                tp_rank=self.moe_config.tp_rank,
+                is_scale=True,
+            )
+        elif quant_method == FusedMoeWeightScaleSupported.TENSOR.value:
+            self._load_per_tensor_weight_scale(
+                shard_id=shard_id,
+                param=param,
+                loaded_weight=loaded_weight,
+                expert_id=expert_id,
+            )
+        else:
+            WEIGHT_SCALE_SUPPORTED = [e.value for e in FusedMoeWeightScaleSupported]
+            raise ValueError(
+                f"quant method must be one of {WEIGHT_SCALE_SUPPORTED}"
+            )
+        return True if return_success else None
+
+    # Case weight_shape
+    if "weight_shape" in weight_name:
+        # only required by compressed-tensors
+        self._load_single_value(
+            param=param, loaded_weight=loaded_weight, expert_id=expert_id
+        )
+        return True if return_success else None
+
+    # Case model weights
+    if "weight" in weight_name:
+        self._load_model_weight_or_group_weight_scale(
+            shard_id=shard_id,
+            shard_dim=shard_dim,
+            loaded_weight=loaded_weight,
+            expert_data=expert_data,
+            tp_rank=self.moe_config.tp_rank,
+        )
+        return True if return_success else None
+
+    return False if return_success else None
 """
 
 _ROUTED_EXPERTS_LOAD_WEIGHTS_BASELINE = """\
-    def load_weights(
-        self, weights: Iterable[tuple[str, torch.Tensor]]
-    ) -> Iterable[str]:
-        expert_mapping = self.get_expert_mapping(include_fused=True)
-        unpadded_hidden = (
-            self.moe_config.hidden_dim_unpadded or self.moe_config.hidden_dim
-        )
-        for expert_name, loaded_weight in weights:
-            qual_name = f"{self.layer_name}.{expert_name}"
-            # Fused expert weights can be identified by their 3D tensors
-            is_fused = loaded_weight.dim() == 3
-            matched = False
-            for param_name, weight_name, expert_id, shard_id in expert_mapping:
-                if weight_name not in qual_name:
-                    if matched and is_fused:
-                        break
-                    continue
-                matched = True
-                weight_name = qual_name.replace(weight_name, param_name)
-                param_name = weight_name.removeprefix(f"{self.layer_name}.")
-                param = getattr(self, param_name)
-                if is_fused:
-                    # w1 and w3 share one fused tensor; use a local copy so the
-                    # transpose below doesn't mutate loaded_weight across
-                    # iterations (else w3 is transposed twice and wrongly chunked)
-                    fused_weight = self._orient_fused_weight(
-                        loaded_weight, shard_id, unpadded_hidden
-                    )
-                    if shard_id in {"w1", "w3"}:
-                        # Repurpose expert_id for deconcatenating w1 and w3
-                        experts_shard = fused_weight.chunk(2, dim=1)[expert_id]
-                    else:
-                        experts_shard = fused_weight
-                    start = 0
-                else:
-                    # loaded_weight is a single expert weight, so we add a dummy expert
-                    # dimension to unify the loading logic with the fused case
-                    experts_shard = loaded_weight.unsqueeze(0)
-                    start = expert_id
+def load_weights(
+    self, weights: Iterable[tuple[str, torch.Tensor]]
+) -> Iterable[str]:
+    expert_mapping = self.get_expert_mapping(include_fused=True)
+    mapping_by_expert = _index_expert_mapping(expert_mapping)
 
-                # Unified loading logic for fused and non-fused experts
-                loaded_experts = experts_shard.unbind()
-                for expert_id, loaded_expert in enumerate(loaded_experts, start=start):
-                    success = param.weight_loader(
-                        param=param,
-                        loaded_weight=loaded_expert,
-                        weight_name=weight_name,
-                        shard_id=shard_id,
-                        expert_id=expert_id,
-                        return_success=True,
+    for expert_name, loaded_weight in weights:
+        qual_name = f"{self.layer_name}.{expert_name}"
+        is_fused = loaded_weight.dim() == 3
+        # Fused tensors and ambiguous names keep the full mapping.
+        candidates = expert_mapping
+        if not is_fused and qual_name.count("experts.") == 1:
+            expert_key = qual_name.partition("experts.")[2].partition(".")[0]
+            candidates = mapping_by_expert.get(expert_key, expert_mapping)
+
+        matched = False
+        for param_name, weight_name, expert_id, shard_id in candidates:
+            if weight_name not in qual_name:
+                if matched and is_fused:
+                    # Fused tensors use the first contiguous run of matches.
+                    break
+                continue
+            matched = True
+            is_per_expert_fused_w13 = (
+                not is_fused
+                and shard_id in {"w1", "w3"}
+                and any(
+                    f".{fused_name}." in qual_name
+                    for fused_name in ("gate_up_proj", "w13")
+                )
+            )
+            weight_name = qual_name.replace(weight_name, param_name)
+            param_name = weight_name.removeprefix(f"{self.layer_name}.")
+            param = getattr(self, param_name, None)
+            if param is None:
+                if param_name.endswith(("w13_bias", "w2_bias")):
+                    continue
+                raise AttributeError(
+                    f"Layer {self.layer_name} has no parameter {param_name!r} "
+                    f"for checkpoint weight {qual_name!r}"
+                )
+            if is_fused:
+                quant_method = getattr(param, "quant_method", None)
+                # Block scales share the weight's two-dimensional layout.
+                # Other quantization metadata can use independent layouts.
+                uses_weight_layout = (
+                    "scale" not in weight_name
+                    or quant_method == FusedMoeWeightScaleSupported.BLOCK.value
+                )
+                # w1 and w3 share one fused tensor; use a local copy so the
+                # transpose below doesn't mutate loaded_weight across
+                # iterations (else w3 is transposed twice and wrongly chunked)
+                fused_weight = self._orient_fused_weight(
+                    loaded_weight,
+                    self.is_fused_checkpoint_transposed and uses_weight_layout,
+                )
+                if shard_id in {"w1", "w3"}:
+                    # Repurpose expert_id for deconcatenating w1 and w3
+                    experts_shard = fused_weight.chunk(2, dim=1)[expert_id]
+                else:
+                    experts_shard = fused_weight
+                start = 0
+            elif is_per_expert_fused_w13:
+                shard_index = 0 if shard_id == "w1" else 1
+                experts_shard = loaded_weight.chunk(2, dim=0)[
+                    shard_index
+                ].unsqueeze(0)
+                start = expert_id
+            else:
+                # loaded_weight is a single expert weight, so we add a dummy expert
+                # dimension to unify the loading logic with the fused case
+                experts_shard = loaded_weight.unsqueeze(0)
+                start = expert_id
+
+            # Unified loading logic for fused and non-fused experts
+            loaded_experts = experts_shard.unbind()
+            for expert_id, loaded_expert in enumerate(loaded_experts, start=start):
+                success = param.weight_loader(
+                    param=param,
+                    loaded_weight=loaded_expert,
+                    weight_name=weight_name,
+                    shard_id=shard_id,
+                    expert_id=expert_id,
+                    return_success=True,
+                )
+                if success:
+                    logger.debug(
+                        "Loaded expert %d of shard %s into %s for layer %s",
+                        expert_id,
+                        shard_id,
+                        param_name,
+                        self.layer_name,
                     )
-                    if success:
-                        logger.debug(
-                            "Loaded expert %d of shard %s into %s for layer %s",
-                            expert_id,
-                            shard_id,
-                            param_name,
-                            self.layer_name,
-                        )
-                        yield param_name
+                    yield param_name
 """
 
 
@@ -548,8 +565,8 @@ class IluRoutedExperts(RoutedExperts):
                     f"{w4a8_format!r} for fused w2_scale loading."
                 )
         raise ValueError(f"Unsupported W4A8 fused w2 parameter {param_name!r}.")
-    
-       # Isolate W8A8 fused w13 / w13 scale physical-layout loading.
+
+    # Isolate W8A8 fused w13 / w13 scale physical-layout loading.
     def _load_w8a8_fused_w13_shard(
         self,
         *,
@@ -624,90 +641,112 @@ class IluRoutedExperts(RoutedExperts):
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterable[str]:
         expert_mapping = self.get_expert_mapping(include_fused=True)
+        mapping_by_expert = _index_expert_mapping(expert_mapping)
+        # >>> ILU MODIFICATION >>>
         unpadded_hidden = (
             self.moe_config.hidden_dim_unpadded or self.moe_config.hidden_dim
         )
         quant_method_name = self.quant_method.__class__.__name__
+        # <<< ILU MODIFICATION <<<
+
         for expert_name, loaded_weight in weights:
             qual_name = f"{self.layer_name}.{expert_name}"
-            # Fused expert weights can be identified by their 3D tensors
             is_fused = loaded_weight.dim() == 3
+            # Fused tensors and ambiguous names keep the full mapping.
+            candidates = expert_mapping
+            if not is_fused and qual_name.count("experts.") == 1:
+                expert_key = qual_name.partition("experts.")[2].partition(".")[0]
+                candidates = mapping_by_expert.get(expert_key, expert_mapping)
+
             matched = False
-            for param_name, weight_name, expert_id, shard_id in expert_mapping:
+            for param_name, weight_name, expert_id, shard_id in candidates:
                 if weight_name not in qual_name:
                     if matched and is_fused:
+                        # Fused tensors use the first contiguous run of matches.
                         break
                     continue
                 matched = True
+                is_per_expert_fused_w13 = (
+                    not is_fused
+                    and shard_id in {"w1", "w3"}
+                    and any(
+                        f".{fused_name}." in qual_name
+                        for fused_name in ("gate_up_proj", "w13")
+                    )
+                )
                 weight_name = qual_name.replace(weight_name, param_name)
                 param_name = weight_name.removeprefix(f"{self.layer_name}.")
-                param = getattr(self, param_name)
+                param = getattr(self, param_name, None)
+                if param is None:
+                    if param_name.endswith(("w13_bias", "w2_bias")):
+                        continue
+                    raise AttributeError(
+                        f"Layer {self.layer_name} has no parameter {param_name!r} "
+                        f"for checkpoint weight {qual_name!r}"
+                    )
                 if is_fused:
-                    # w1 and w3 share one fused tensor; use a local copy so the
-                    # transpose below doesn't mutate loaded_weight across
-                    # iterations (else w3 is transposed twice and wrongly chunked)
-                    fused_weight = loaded_weight
-                    if shard_id in {"w1", "w3"}:
-                        if quant_method_name == "IluCompressedTensorsW4A8Int8MoEMethod":
-                            # >>> ILU MODIFICATION >>>
-                            # W4A8 fused w13 tensors may already be in ixformer
-                            # kernel layout; delegate format-specific splitting.
+                    quant_method = getattr(param, "quant_method", None)
+                    # Block scales share the weight's two-dimensional layout.
+                    # Other quantization metadata can use independent layouts.
+                    uses_weight_layout = (
+                        "scale" not in weight_name
+                        or quant_method == FusedMoeWeightScaleSupported.BLOCK.value
+                    )
+                    # >>> ILU MODIFICATION >>>
+                    if quant_method_name == "IluCompressedTensorsW4A8Int8MoEMethod":
+                        # W4A8 fused tensors may already be in ixformer kernel
+                        # layout; delegate format-specific splitting (bypass
+                        # _orient_fused_weight, which would double-orient).
+                        if shard_id in {"w1", "w3"}:
                             experts_shard = self._load_w4a8_fused_w13_shard(
-                                fused_weight=fused_weight,
+                                fused_weight=loaded_weight,
                                 param_name=param_name,
                                 expert_id=expert_id,
                                 unpadded_hidden=unpadded_hidden,
                             )
-                            # <<< ILU MODIFICATION <<<
-                        elif (
-                            quant_method_name
-                            == "IluCompressedTensorsW8A8Int8MoEMethod"
-                        ):
-                            # >>> ILU MODIFICATION >>>
-                            # W8A8 fused w13 tensors carry TN or NN layout;
-                            # split gate/up on N and keep scale on N.
-                            experts_shard = self._load_w8a8_fused_w13_shard(
-                                fused_weight=fused_weight,
-                                param_name=param_name,
-                                expert_id=expert_id,
-                                unpadded_hidden=unpadded_hidden,
-                            )
-                            # <<< ILU MODIFICATION <<<
                         else:
-                            if fused_weight.shape[-1] != unpadded_hidden:
-                                # [..., hidden, intermediate] -> [..., intermediate, hidden]
-                                fused_weight = fused_weight.transpose(-1, -2)
-                            experts_shard = fused_weight.chunk(2, dim=1)[expert_id]
-                    else:
-                        if quant_method_name == "IluCompressedTensorsW4A8Int8MoEMethod":
-                            # >>> ILU MODIFICATION >>>
-                            # W4A8 fused w2 tensors may already be in ixformer
-                            # kernel layout; delegate format-specific handling.
                             experts_shard = self._load_w4a8_fused_w2_shard(
-                                fused_weight=fused_weight,
+                                fused_weight=loaded_weight,
                                 param_name=param_name,
                                 unpadded_hidden=unpadded_hidden,
                             )
-                        
-                            # <<< ILU MODIFICATION <<<
-                        elif (
-                            quant_method_name
-                            == "IluCompressedTensorsW8A8Int8MoEMethod"
-                        ):
-                            # >>> ILU MODIFICATION >>>
-                            # W8A8 fused w2 tensors carry TN or NN layout.
-                            experts_shard = self._load_w8a8_fused_w2_shard(
-                                fused_weight=fused_weight,
+                    elif quant_method_name == "IluCompressedTensorsW8A8Int8MoEMethod":
+                        # W8A8 fused tensors carry TN or NN layout; delegate
+                        # format-specific splitting.
+                        if shard_id in {"w1", "w3"}:
+                            experts_shard = self._load_w8a8_fused_w13_shard(
+                                fused_weight=loaded_weight,
                                 param_name=param_name,
+                                expert_id=expert_id,
                                 unpadded_hidden=unpadded_hidden,
                             )
-                            # <<< ILU MODIFICATION <<<
                         else:
-                            if fused_weight.shape[-2] != unpadded_hidden:
-                                # [..., intermediate, hidden] -> [..., hidden, intermediate]
-                                fused_weight = fused_weight.transpose(-1, -2)
+                            experts_shard = self._load_w8a8_fused_w2_shard(
+                                fused_weight=loaded_weight,
+                                param_name=param_name,
+                                unpadded_hidden=unpadded_hidden,
+                            )
+                    else:
+                        # <<< ILU MODIFICATION <<<
+                        # w1 and w3 share one fused tensor; use a local copy so the
+                        # transpose below doesn't mutate loaded_weight across
+                        # iterations (else w3 is transposed twice and wrongly chunked)
+                        fused_weight = self._orient_fused_weight(
+                            loaded_weight,
+                            self.is_fused_checkpoint_transposed and uses_weight_layout,
+                        )
+                        if shard_id in {"w1", "w3"}:
+                            # Repurpose expert_id for deconcatenating w1 and w3
+                            experts_shard = fused_weight.chunk(2, dim=1)[expert_id]
+                        else:
                             experts_shard = fused_weight
                     start = 0
+                elif is_per_expert_fused_w13:
+                    shard_index = 0 if shard_id == "w1" else 1
+                    experts_shard = loaded_weight.chunk(2, dim=0)[
+                        shard_index
+                    ].unsqueeze(0)
+                    start = expert_id
                 else:
                     # loaded_weight is a single expert weight, so we add a dummy expert
                     # dimension to unify the loading logic with the fused case
@@ -793,22 +832,22 @@ class IluRoutedExperts(RoutedExperts):
         # Hereafter, `expert_id` is local physical id
 
         # is_transposed: if the dim to shard the weight
-        # should be flipped. Required by GPTQ, compressed-tensors
+        # should be flipped. Required by GPTQ/AWQ (K-first format).
         # should be whatever dimension intermediate_size_per_partition is
         is_transposed = getattr(param, "is_transposed", False)
 
         # compressed-tensors checkpoints with packed weights are stored flipped
         # TODO (mgoin): check self.quant_method.quant_config.quant_format
         # against known CompressionFormat enum values that have this quality
-        if quant_method_name in (
-            "CompressedTensorsWNA16MoEMethod",
-            "CompressedTensorsWNA16RDNA3MoEMethod",
-            "CompressedTensorsW4A16FlydslMoEMethod",
+        if (
+            quant_method_name
+            in (
+                "CompressedTensorsWNA16MoEMethod",
+                "CompressedTensorsW4A16FlydslMoEMethod",
+            )
+            and is_transposed
         ):
-            if is_transposed:
-                loaded_weight = loaded_weight.t().contiguous()
-            else:
-                loaded_weight = loaded_weight
+            loaded_weight = loaded_weight.t().contiguous()
 
         if shard_id not in ("w1", "w2", "w3"):
             raise ValueError(f"shard_id must be ['w1','w2','w3'] but got {shard_id}.")
@@ -817,44 +856,6 @@ class IluRoutedExperts(RoutedExperts):
         # based on the shard id. This will be whatever
         # dimension intermediate_size_per_partition is used.
         SHARD_ID_TO_SHARDED_DIM = {"w1": 0, "w2": 1, "w3": 0}
-
-        # Case for BitsAndBytes
-        use_bitsandbytes_4bit = getattr(param, "use_bitsandbytes_4bit", False)
-        if use_bitsandbytes_4bit:
-            shard_dim = 0
-
-            expert_data = param.data[expert_id]
-            if shard_id == "w2":
-                # BnB params are stored as flat packed tensors (e.g.
-                # (packed_size, 1)), not in the logical weight layout.
-                # Narrowing packed data for hidden-dim padding is not
-                # meaningful, so require an exact shape match.
-                if expert_data.shape != loaded_weight.shape:
-                    raise ValueError(
-                        "BitsAndBytes quantization with padded hidden_size "
-                        "(e.g., from DeepEP) is not supported. "
-                        f"Parameter shape {tuple(expert_data.shape)} != "
-                        f"checkpoint shape {tuple(loaded_weight.shape)}"
-                    )
-                expert_data.copy_(loaded_weight)
-            elif shard_id in ("w1", "w3"):
-                # BnB stores weights as flat packed tensors.  _load_w13 is
-                # still used to split the w1/w3 portions along shard_dim.
-                # _narrow_expert_data_for_padding will be a no-op since
-                # packed sizes should already match; if DeepEP padding
-                # causes a mismatch the copy_() will fail with a clear
-                # shape error.
-                full_load = True
-                self._load_w13(
-                    shard_id=shard_id,
-                    shard_dim=shard_dim,
-                    loaded_weight=loaded_weight,
-                    expert_data=expert_data,
-                    tp_rank=self.moe_config.tp_rank,
-                    load_full=full_load,
-                )
-            return True if return_success else None
-
         shard_dim = SHARD_ID_TO_SHARDED_DIM[shard_id]
         if is_transposed:
             shard_dim = int(not shard_dim)
@@ -929,17 +930,6 @@ class IluRoutedExperts(RoutedExperts):
             )
             return True if return_success else None
 
-        # Case g_idx
-        if "g_idx" in weight_name:
-            self._load_g_idx(
-                shard_dim=0,
-                shard_id=shard_id,
-                loaded_weight=loaded_weight,
-                expert_data=expert_data,
-                tp_rank=self.moe_config.tp_rank,
-            )
-            return True if return_success else None
-
         # TODO @dsikka: ModelOpt should follow the proper MoE loading pattern
         if "ModelOpt" in quant_method_name:
             # Determine per-tensor weight scale patterns based on variant
@@ -1001,6 +991,9 @@ class IluRoutedExperts(RoutedExperts):
                     expert_data=expert_data,
                     tp_rank=self.moe_config.tp_rank,
                 )
+                # >>> ILU MODIFICATION >>>
+                _release_load_staging(expert_data.device)
+                # <<< ILU MODIFICATION <<<
             return True if return_success else None
 
         # Case weight scales, zero_points and offset, weight/input global scales
@@ -1023,13 +1016,27 @@ class IluRoutedExperts(RoutedExperts):
                 FusedMoeWeightScaleSupported.GROUP.value,
                 FusedMoeWeightScaleSupported.BLOCK.value,
             ]:
+                scale_refine = getattr(self.quant_method, "weight_scale_refine", None)
+                if (
+                    quant_method == FusedMoeWeightScaleSupported.BLOCK.value
+                    and scale_refine is not None
+                ):
+                    # FP8 block scales are stored per (block_n, block_k) tile
+                    # of the unsharded weight, while the TP-sharded parameters
+                    # use a refined block grid (see Fp8MoEMethod). Upsample the
+                    # scales to the refined grid (lossless: the refined block
+                    # divides the checkpoint block) so per-rank slicing stays
+                    # exact. Dim -2 is the weight's N dim, dim -1 is K.
+                    loaded_weight = loaded_weight.repeat_interleave(
+                        scale_refine[0], dim=-2
+                    ).repeat_interleave(scale_refine[1], dim=-1)
                 self._load_model_weight_or_group_weight_scale(
                     shard_id=shard_id,
                     shard_dim=shard_dim,
                     loaded_weight=loaded_weight,
                     expert_data=expert_data,
                     tp_rank=self.moe_config.tp_rank,
-                    load_full_w2=getattr(param, "load_full_w2", False),
+                    is_scale=True,
                 )
             elif quant_method == FusedMoeWeightScaleSupported.TENSOR.value:
                 self._load_per_tensor_weight_scale(
@@ -1062,6 +1069,9 @@ class IluRoutedExperts(RoutedExperts):
                 expert_data=expert_data,
                 tp_rank=self.moe_config.tp_rank,
             )
+            # >>> ILU MODIFICATION >>>
+            _release_load_staging(expert_data.device)
+            # <<< ILU MODIFICATION <<<
             return True if return_success else None
 
         return False if return_success else None

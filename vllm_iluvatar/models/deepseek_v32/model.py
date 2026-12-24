@@ -1,7 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# Upstream reference: vLLM v0.27.1 (6e448d0),
-# vllm/models/deepseek_v32/nvidia/model.py.
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Iluvatar DeepSeek V3.2 causal LM implementation.
 
@@ -9,7 +6,7 @@ Corresponds to: vllm/models/deepseek_v32/nvidia/model.py and the DeepSeek V3.2
 DSA-specific portions previously embedded in
 vllm/model_executor/models/deepseek_v2.py.
 
-Baseline : main_6e448d0 + paired Iluvatar DSA fork
+Baseline : v0.31.0 (db9527a468) + paired Iluvatar DSA fork
 Why      : keep DeepSeek V3.2 DSA model logic in the plugin package while the
            community DeepSeek V2 model can be restored to upstream boundaries.
 How      : ModelRegistry.register_model points the public DeepSeek V3.2 arch at
@@ -59,6 +56,11 @@ from vllm.model_executor.models.utils import (
     sequence_parallel_chunk,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
+
+from vllm_iluvatar.v1.attention.backends.mla.hisparse_helper import (
+    make_hisparse_index_group_builder,
+)
 
 from .attention import IluDeepseekV32Attention
 
@@ -82,6 +84,7 @@ class IluDeepseekV32DecoderLayer(torch.nn.Module):
         prefix: str,
         config=None,
         topk_indices_buffer: torch.Tensor | None = None,
+        index_group_builder: SparseMLAIndexGroupBuilder | None = None,
     ) -> None:
         super().__init__()
 
@@ -112,6 +115,7 @@ class IluDeepseekV32DecoderLayer(torch.nn.Module):
             prefix=f"{prefix}.self_attn",
             topk_indices_buffer=topk_indices_buffer,
             reduce_results=not self.use_sequence_parallel_moe,
+            index_group_builder=index_group_builder,
         )
 
         if is_moe_layer:
@@ -206,6 +210,11 @@ class IluDeepseekV32Model(torch.nn.Module):
             dtype=torch.int32,
             device=self.device,
         )
+        # Index groups allocate per-group GPU workspace + side stream; only
+        # needed when HiSparse is enabled.
+        index_group_builder = make_hisparse_index_group_builder(
+            vllm_config, topk_indices_buffer
+        )
 
         if get_pp_group().is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
@@ -223,6 +232,7 @@ class IluDeepseekV32Model(torch.nn.Module):
                 vllm_config=vllm_config,
                 prefix=prefix,
                 topk_indices_buffer=topk_indices_buffer,
+                index_group_builder=index_group_builder,
             ),
             prefix=f"{prefix}.layers",
         )

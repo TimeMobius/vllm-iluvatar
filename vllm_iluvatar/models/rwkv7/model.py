@@ -3118,6 +3118,14 @@ class RWKV7ForCausalLM(nn.Module, HasInnerState, IsAttentionFree):
         (temporal,) = MambaStateCopyFuncCalculator.linear_attention_state_copy_func()
         return (temporal, temporal, temporal)
 
+    @classmethod
+    def get_mamba_state_copy_funcs(
+        cls, mamba_types: set[MambaAttentionBackendEnum]
+    ) -> dict[MambaAttentionBackendEnum, tuple[MambaStateCopyFunc, ...]]:
+        # vLLM 0.31's MambaHybridModelState queries the per-backend mapping.
+        copy_funcs = cls.get_mamba_state_copy_func()
+        return {mamba_type: copy_funcs for mamba_type in mamba_types}
+
     @staticmethod
     def get_model_state_cls():
         # The V2 runner's MambaHybridModelState owns block-boundary state

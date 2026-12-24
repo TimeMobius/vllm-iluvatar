@@ -1,8 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Upstream reference: vLLM v0.27.1 (6e448d0),
-# vllm/models/minimax_m3/common/sparse_attention.py.
-# Modified by Shanghai Iluvatar CoreX Semiconductor Co., Ltd. for the Iluvatar plugin.
 """Iluvatar MiniMax-M3 W4A8 block-sparse attention.
 
 Sparse attn kernels via ``ixformer.inference.functions`` (same pattern as
@@ -13,7 +9,7 @@ This module is the W4A8 token-major ``[Q,H,K]`` path.
 """
 
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import ixformer.inference.functions as ixfops
 import torch
@@ -31,10 +27,16 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends.utils import (
-    get_kv_cache_layout,
     split_decodes_and_prefills,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, is_quantized_kv_cache
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheLayout,
+    is_quantized_kv_cache,
+)
+
+if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheSpec
 
 # One sparse block == one KV page (matches ixformer / upstream MiniMax-M3).
 SPARSE_BLOCK_SIZE = 128
@@ -105,7 +107,9 @@ class IluMiniMaxM3SparseBackend(AttentionBackend):
         return [128]
 
     @staticmethod
-    def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
+    def get_supported_kernel_block_sizes(
+        kv_cache_spec: "KVCacheSpec | None" = None,
+    ) -> list[int | MultipleOf]:
         # Page size == sparse block size (one sparse block per KV page).
         return [128]
 
@@ -113,31 +117,9 @@ class IluMiniMaxM3SparseBackend(AttentionBackend):
     def is_sparse(cls) -> bool:
         return True
 
-    @staticmethod
-    def get_kv_cache_shape(
-        num_blocks: int,
-        block_size: int,
-        num_kv_heads: int,
-        head_size: int,
-        cache_dtype_str: str = "auto",
-    ) -> tuple[int, ...]:
-        return (num_blocks, 2, block_size, num_kv_heads, head_size)
-
-    @staticmethod
-    def get_kv_cache_stride_order(
-        include_num_layers_dimension: bool = False,
-    ) -> tuple[int, ...]:
-        if include_num_layers_dimension:
-            raise NotImplementedError  # no cross-layer KV blocks in M3
-        # Native sparse kernels require NHD [B, 2, block, H, D] (size(2)==block).
-        # Identity stride order is correct for that layout; reject HND from the
-        # resolved layout (env override or connector default), not only the env.
-        if get_kv_cache_layout() == "HND":
-            raise ValueError(
-                "Iluvatar MiniMax-M3 sparse attention requires NHD KV cache "
-                "layout; HND is not supported"
-            )
-        return (0, 1, 2, 3, 4)
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...] | None:
+        return super().supported_kv_cache_layouts()
 
 
 @dataclass
@@ -417,7 +399,6 @@ class IluMiniMaxM3SparseImpl(AttentionImplBase[IluMiniMaxM3SparseMetadata]):
                 p.cu_seqlens_q,
                 p.seq_lens,
                 p.context_lens,
-                p.max_query_len,
                 self.num_kv_heads,
                 self.scale,
                 out[num_decode:],

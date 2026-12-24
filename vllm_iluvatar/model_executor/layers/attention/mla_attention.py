@@ -5,7 +5,7 @@
 Corresponds to: vllm/model_executor/layers/attention/mla_attention.py
 
 Target   : ``MLAAttention`` instances created by the plugin MLA wrapper.
-Baseline : main_6e448d0
+Baseline : v0.31.0 (db9527a468)
 Why      : Iluvatar MLA backends apply rope/cache updates inside the backend
            ``forward_full`` path and need speculative-decode decode rows expanded
            to token granularity. Keep those deltas out of community vLLM.
@@ -39,11 +39,11 @@ _COMMUNITY_PROCESS_WEIGHTS_AFTER_LOADING = (
 
 
 def wrap_determine_chunked_prefill_workspace_size(
-    community_func: Callable[["VllmConfig"], int],
-) -> Callable[["VllmConfig"], int]:
+    community_func: Callable[[VllmConfig], int],
+) -> Callable[[VllmConfig], int]:
     """Cap workspace rows at ``VLLM_ILU_MLA_CHUNKED_PREFILL_MAX_WS_SIZE``."""
 
-    def determine_chunked_prefill_workspace_size(vllm_config: "VllmConfig") -> int:
+    def determine_chunked_prefill_workspace_size(vllm_config: VllmConfig) -> int:
         original_size = community_func(vllm_config)
         max_ws = envs.VLLM_ILU_MLA_CHUNKED_PREFILL_MAX_WS_SIZE
         if max_ws > 0:
@@ -51,7 +51,6 @@ def wrap_determine_chunked_prefill_workspace_size(
         return original_size
 
     return determine_chunked_prefill_workspace_size
-
 
 
 def install_ilu_mla_attention_overrides(
@@ -81,6 +80,11 @@ def _ilu_mla_attention_forward(
 ) -> torch.Tensor:
     forward_full = getattr(self.impl, "forward_full", None)
     if not callable(forward_full):
+        if self.rotary_emb is not None:
+            assert position is not None
+            q[..., self.qk_nope_head_dim :], k_pe = self.rotary_emb(
+                position, q[..., self.qk_nope_head_dim :], k_pe
+            )
         return _COMMUNITY_FORWARD(
             self,
             q,
@@ -90,8 +94,8 @@ def _ilu_mla_attention_forward(
             q_dcp_replicated=q_dcp_replicated,
         )
 
-    assert position is not None and getattr(self, "rotary_emb", None) is not None, (
-        "Iluvatar MLA forward_full requires positions and rotary_emb; "
+    assert position is not None, (
+        "Iluvatar MLA forward_full requires positions: "
         "falling back to community MLAAttention.forward is not supported for "
         f"{self.impl.__class__.__name__}."
     )
@@ -99,7 +103,7 @@ def _ilu_mla_attention_forward(
         "q_dcp_replicated is not supported by the Iluvatar MLA full-forward path"
     )
     attn_metadata = _get_mla_attn_metadata(self.layer_name)
-    output = torch.zeros(
+    output = torch.empty(
         output_shape if output_shape is not None else q.shape,
         dtype=q.dtype,
         device=q.device,

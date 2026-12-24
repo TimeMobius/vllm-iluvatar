@@ -63,7 +63,36 @@ def test_returns_true_when_ilu_arch_among_multiple():
     assert wrapped(self_) is True
 
 
+def test_returns_true_for_hy_v4_mtp_without_delegating():
+    calls = []
+    wrapped = make_model_returns_tuple(_orig(calls, ret=False))
+
+    self_ = _fake_proposer("mtp", ["HYV4MTPModel"])
+
+    assert wrapped(self_) is True
+    assert calls == []
+
+
+def test_returns_true_for_glm_loop_mtp_without_delegating():
+    calls = []
+    wrapped = make_model_returns_tuple(_orig(calls, ret=False))
+
+    self_ = _fake_proposer("mtp", ["GlmLoopMTPModel"])
+
+    assert wrapped(self_) is True
+    assert calls == []
+
+
 # --- factory: delegation ----------------------------------------------------
+
+
+def test_v32_mtp_delegates_to_orig():
+    calls = []
+    wrapped = make_model_returns_tuple(_orig(calls, ret=False))
+    proposer = _fake_proposer("mtp", ["DeepseekV32MTPModel"])
+
+    assert wrapped(proposer) is False
+    assert calls == [proposer]
 
 
 def test_mtp_non_ilu_arch_delegates_to_orig():
@@ -121,7 +150,7 @@ def test_preserves_orig_metadata():
 def test_patch_binds_wrapper_on_class():
     from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
 
-    from vllm_iluvatar.ilu_patch.general_patches import patch_llm_base_proposer
+    from vllm_iluvatar.ilu_patch.general_patches.models import patch_llm_base_proposer
 
     patch_llm_base_proposer.register()
 
@@ -133,7 +162,7 @@ def test_patch_binds_wrapper_on_class():
 def test_patch_short_circuits_ilu_arch_via_class():
     from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
 
-    from vllm_iluvatar.ilu_patch.general_patches import patch_llm_base_proposer
+    from vllm_iluvatar.ilu_patch.general_patches.models import patch_llm_base_proposer
 
     patch_llm_base_proposer.register()
 
@@ -144,11 +173,14 @@ def test_patch_short_circuits_ilu_arch_via_class():
 def test_patch_delegates_to_community_for_deepseek_via_class():
     from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
 
-    from vllm_iluvatar.ilu_patch.general_patches import patch_llm_base_proposer
+    from vllm_iluvatar.ilu_patch.general_patches.models import patch_llm_base_proposer
 
     patch_llm_base_proposer.register()
 
-    # Community path: only DeepSeekMTPModel returns True for the mtp method.
+    for method, expected in (("mtp", True), ("draft_model", False)):
+        proposer = _fake_proposer(method, ["DeepseekV32MTPModel"])
+        assert SpecDecodeBaseProposer.model_returns_tuple(proposer) is expected
+
     assert (
         SpecDecodeBaseProposer.model_returns_tuple(
             _fake_proposer("mtp", ["DeepSeekMTPModel"])
@@ -166,7 +198,7 @@ def test_patch_delegates_to_community_for_deepseek_via_class():
 def test_patch_register_is_idempotent():
     from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
 
-    from vllm_iluvatar.ilu_patch.general_patches import patch_llm_base_proposer
+    from vllm_iluvatar.ilu_patch.general_patches.models import patch_llm_base_proposer
 
     patch_llm_base_proposer.register()
     first = SpecDecodeBaseProposer.model_returns_tuple

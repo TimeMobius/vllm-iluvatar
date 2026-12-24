@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Iluvatar standard-layout W4A8 MoE expert implementation.
 
-Corresponds to:
-    vllm/model_executor/layers/quantization/compressed_tensors/
-    compressed_tensors_moe/*
+Corresponds to: vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/*
 Target   : W4A8 standard-layout expert kernel for Iluvatar MoE.
-Baseline : plugin/vllm 0.24.0 runtime source
+Baseline : v0.31.0 (db9527a468) plugin runtime source
 Why      : Iluvatar W4A8 MoE uses ixformer kernels with fork-specific format
            and metadata handling.
 How      : subclass ``BaseStandardExperts`` and route W4A8 compute through
@@ -26,6 +24,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
 )
 
+from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.ilu_moe_standard_experts import (
     BaseStandardExperts,
 )
@@ -77,6 +76,13 @@ class IluMoEStandardExpertsW4A8(BaseStandardExperts):
         self.gemm1_info = gemm1_info
         self.gemm2_info = gemm2_info
 
+    def moe_problem_size(self, a1, w1, w2, topk_ids):
+        # BaseStandardExperts reads N from w1.shape[1], which is K for NN.
+        experts, tokens, _, hidden, topk = super().moe_problem_size(
+            a1, w1, w2, topk_ids
+        )
+        return experts, tokens, self.gemm1_info.get_pad_n(), hidden, topk
+
     def apply(
         self,
         output: torch.Tensor,
@@ -97,14 +103,21 @@ class IluMoEStandardExpertsW4A8(BaseStandardExperts):
     ):
         assert self.local_num_experts is not None
 
-        ep_rank = get_ep_group().rank
-        local_num_experts = self.local_num_experts
+        moe_config = getattr(self, "moe_config", None)
+        if moe_config is not None:
+            ep_rank = moe_config.ep_rank
+            ep_size = getattr(moe_config, "ep_size", None)
+        else:
+            ep_group = get_ep_group()
+            ep_rank = ep_group.rank_in_group
+            ep_size = getattr(ep_group, "world_size", None)
         topk = topk_ids.shape[-1]
 
-        start_eid = ep_rank * local_num_experts
-        end_eid = min(
-            (ep_rank + 1) * local_num_experts,
+        start_eid, end_eid = local_expert_range(
             global_num_experts,
+            self.local_num_experts,
+            ep_rank,
+            ep_size,
         )
 
         dtype = hidden_states.dtype
@@ -139,6 +152,11 @@ class IluMoEStandardExpertsW4A8(BaseStandardExperts):
             topk=topk_weights.shape[-1],
         )
 
+        if self.gemm1_info.format == 2 and w1.shape[0] == 1:
+            raise ValueError(
+                "W4A8 TN moe_w4a8_group_gemm requires at least 2 local experts; "
+                "use NN runtime layout."
+            )
         pt_output_1 = ixff.moe_w4a8_group_gemm(
             input=i8_hidden_states,
             weight=w1,
@@ -192,7 +210,6 @@ class IluMoEStandardExpertsW4A8(BaseStandardExperts):
             scaling_factor=self.runner_scaling_factor,
             mask=reduce_mask,
             output=output,
-            # extra_residual=shared_experts_input,
         )
 
         return out
@@ -228,6 +245,8 @@ class IluMoEStandardExpertsW4A8(BaseStandardExperts):
         sorted_token_ids,
         output_format=None,
         activation: MoEActivation = None,
+        check_valid: bool = False,
+        expand_tokens_gpu: torch.Tensor | None = None,
     ):
         # unpad
         input = unpad_tensor(input, self.gemm1_info.get_n(), contiguous=True)
@@ -247,6 +266,8 @@ class IluMoEStandardExpertsW4A8(BaseStandardExperts):
         )
         if output_format is not None:
             kwargs["output_format"] = output_format
+        if check_valid:
+            kwargs["check_valid"] = True
         kwargs["output_padding"] = hidden_padding(
             self.gemm1_info.get_n() // 2, self.gemm2_info.pad_k
         )
@@ -261,10 +282,14 @@ class IluMoEStandardExpertsW4A8(BaseStandardExperts):
         elif act_value == "swiglustep":
             kwargs["bias"] = None
             kwargs["act_type"] = "swiglustep"
+            if expand_tokens_gpu is not None:
+                kwargs["expand_tokens_gpu"] = expand_tokens_gpu
             output, scale = ixff.activation_dynamic_scaled_int8(**kwargs)
         elif act_value in ("silu", "swiglu"):
             kwargs["bias"] = None
             kwargs["act_type"] = "swiglu"
+            if expand_tokens_gpu is not None:
+                kwargs["expand_tokens_gpu"] = expand_tokens_gpu
             output, scale = ixff.activation_dynamic_scaled_int8(**kwargs)
         else:
             raise ValueError(
