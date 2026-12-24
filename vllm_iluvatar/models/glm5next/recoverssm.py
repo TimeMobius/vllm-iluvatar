@@ -6,10 +6,19 @@ from __future__ import annotations
 import weakref
 
 import torch
-from ixformer.inference.functions.ops.linear_attn.float.kda_recoverssm import (
-    KDARecoverSSMFoldContext,
-    kda_recoverssm_fold,
-)
+try:
+    from ixformer.inference.functions.ops.linear_attn.float.kda_recoverssm import (
+        KDARecoverSSMFoldContext,
+        kda_recoverssm_fold,
+    )
+    _HAS_KDA_RECOVERSSM = True
+except ImportError:
+    # Older ixformer builds lack the KDA recoverssm primitives.  Keep the
+    # module importable for every other model; GLM RecoverSSM raises only if
+    # that optional feature is actually enabled.
+    KDARecoverSSMFoldContext = None
+    kda_recoverssm_fold = None
+    _HAS_KDA_RECOVERSSM = False
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 

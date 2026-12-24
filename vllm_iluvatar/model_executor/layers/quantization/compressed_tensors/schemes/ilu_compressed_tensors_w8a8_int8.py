@@ -12,9 +12,22 @@ import ixformer.inference.functions as ixf_ops
 import torch
 from compressed_tensors.quantization import QuantizationStrategy
 from ixformer.inference.functions import w8a8_gemm, w8a8_gemv
-from ixformer.inference.functions.ops.gemm.int8.w8a8_shapes import (
-    w8a8_perf_gemv_supported,
-)
+try:
+    from ixformer.inference.functions.ops.gemm.int8.w8a8_shapes import (
+        w8a8_perf_gemv_supported,
+    )
+except ImportError:
+    # Older ixformer builds use the flat module path (or do not ship the
+    # predicate at all).  Fall back to the legacy path / conservative False.
+    try:
+        from ixformer.inference.functions.w8a8_shapes import (
+            w8a8_perf_gemv_supported,
+        )
+    except ImportError:
+        def w8a8_perf_gemv_supported(m: int, n: int, k: int) -> bool:
+            del m, n, k
+            return False
+
 from vllm import _custom_ops as ops
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import LinearMethodBase

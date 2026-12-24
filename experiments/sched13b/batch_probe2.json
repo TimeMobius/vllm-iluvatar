@@ -1,0 +1,55 @@
+{
+  "batch": "probe2",
+  "variants": [
+    {
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "env": {
+        "VLLM_LOG_STATS_INTERVAL": "1.0"
+      },
+      "tag": "q_base",
+      "desc": "align block16 bt2048 baseline: exact prefix probes + output consistency",
+      "prefix_caching": "align",
+      "prefix_metrics": true,
+      "benches": [
+        "prefix_targets",
+        "outputs",
+        "outputs_long"
+      ],
+      "prefix_target_tokens": [
+        194,
+        1024,
+        2520,
+        4096,
+        8192
+      ]
+    },
+    {
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "env": {
+        "VLLM_LOG_STATS_INTERVAL": "1.0"
+      },
+      "tag": "q_off",
+      "desc": "prefix off + mamba none: exact prefix probes (expect 0 hits) + output consistency",
+      "prefix_caching": "none",
+      "prefix_metrics": false,
+      "benches": [
+        "prefix_targets",
+        "outputs",
+        "outputs_long"
+      ],
+      "prefix_target_tokens": [
+        194,
+        1024,
+        2520,
+        4096,
+        8192
+      ]
+    }
+  ]
+}

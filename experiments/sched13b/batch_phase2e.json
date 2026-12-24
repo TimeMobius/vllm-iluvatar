@@ -1,0 +1,59 @@
+{
+  "batch": "phase2e",
+  "variants": [
+    {
+      "tag": "e_fe_min",
+      "desc": "frontend plugin tokenizer only (no reasoning/tool parser, no auto tool choice)",
+      "benches": [
+        "std32",
+        "targets"
+      ],
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "frontend": "plugin_min",
+      "extra_args": [
+        "--block-size",
+        "512"
+      ]
+    },
+    {
+      "tag": "e_fe_notools",
+      "desc": "frontend plugin tokenizer + reasoning parser, no tool parser/auto tool choice",
+      "benches": [
+        "std32",
+        "targets"
+      ],
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "frontend": "plugin_notools",
+      "extra_args": [
+        "--block-size",
+        "512"
+      ]
+    },
+    {
+      "tag": "e_fe_checkpoint",
+      "desc": "frontend checkpoint tokenizer (--trust-remote-code), no plugin parsers",
+      "benches": [
+        "std32",
+        "targets"
+      ],
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "frontend": "checkpoint",
+      "extra_args": [
+        "--block-size",
+        "512"
+      ]
+    }
+  ]
+}

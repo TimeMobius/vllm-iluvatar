@@ -1,0 +1,70 @@
+{
+  "batch": "phase1",
+  "variants": [
+    {
+      "tag": "p1_none",
+      "desc": "V2 non-eager vLLM FULL_DECODE_ONLY; 32768/16/util0.90/align/bt2048",
+      "max_model_len": 32768, "max_num_seqs": 16, "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.90, "prefix_caching": "align",
+      "benches": ["std32", "c1_128", "prefix"]
+    },
+    {
+      "tag": "p1_eager",
+      "desc": "V2 --enforce-eager (private decode+logits graphs); 32768/16/util0.90/align/bt2048",
+      "max_model_len": 32768, "max_num_seqs": 16, "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.90, "prefix_caching": "align",
+      "enforce_eager": true,
+      "benches": ["std32", "c1_128", "prefix"]
+    },
+    {
+      "tag": "p1_eager_nologits",
+      "desc": "V2 --enforce-eager, RWKV7_USE_LOGITS_GRAPH=0 (private decode graph only)",
+      "env": {"RWKV7_USE_LOGITS_GRAPH": "0"},
+      "max_model_len": 32768, "max_num_seqs": 16, "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.90, "prefix_caching": "align",
+      "enforce_eager": true,
+      "benches": ["std32", "c1_128"]
+    },
+    {
+      "tag": "p1_eager_nograph",
+      "desc": "V2 --enforce-eager, RWKV7_USE_DECODE_GRAPH=0 + LOGITS_GRAPH=0 (pure eager)",
+      "env": {"RWKV7_USE_DECODE_GRAPH": "0", "RWKV7_USE_LOGITS_GRAPH": "0"},
+      "max_model_len": 32768, "max_num_seqs": 16, "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.90, "prefix_caching": "align",
+      "enforce_eager": true,
+      "benches": ["std32", "c1_128"]
+    },
+    {
+      "tag": "p1_compnone",
+      "desc": "V2 non-eager with compilation-config cudagraph_mode=NONE (private graphs only, no vLLM graph)",
+      "max_model_len": 32768, "max_num_seqs": 16, "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.90, "prefix_caching": "align",
+      "extra_args": ["--compilation-config", "{\"cudagraph_mode\": \"NONE\"}"],
+      "benches": ["std32", "c1_128"]
+    },
+    {
+      "tag": "p1_v1_none",
+      "desc": "Model Runner V1, non-eager vLLM FULL_DECODE_ONLY graph; same config",
+      "env": {"VLLM_USE_V2_MODEL_RUNNER": "0"},
+      "max_model_len": 32768, "max_num_seqs": 16, "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.90, "prefix_caching": "align",
+      "benches": ["std32", "c1_128"]
+    },
+    {
+      "tag": "p1_v1_eager",
+      "desc": "Model Runner V1, --enforce-eager; same config",
+      "env": {"VLLM_USE_V2_MODEL_RUNNER": "0"},
+      "max_model_len": 32768, "max_num_seqs": 16, "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.90, "prefix_caching": "align",
+      "enforce_eager": true,
+      "benches": ["std32", "c1_128"]
+    },
+    {
+      "tag": "p1_none_rep",
+      "desc": "repeat of p1_none for noise estimate",
+      "max_model_len": 32768, "max_num_seqs": 16, "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.90, "prefix_caching": "align",
+      "benches": ["std32", "c1_128"]
+    }
+  ]
+}

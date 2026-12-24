@@ -1,0 +1,127 @@
+{
+  "batch": "phase2b2",
+  "variants": [
+    {
+      "tag": "b_bt512",
+      "desc": "align block512, max-num-batched-tokens 512",
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "env": {
+        "VLLM_LOG_STATS_INTERVAL": "1.0"
+      },
+      "target_tokens": [
+        1024,
+        2520,
+        4096,
+        8192
+      ],
+      "max_num_batched_tokens": 512,
+      "extra_args": [
+        "--block-size",
+        "512"
+      ],
+      "benches": [
+        "ex194",
+        "targets",
+        "prefix_targets"
+      ],
+      "prefix_target_tokens": [
+        2520,
+        8192
+      ],
+      "prefix_metrics": true
+    },
+    {
+      "tag": "b_bt4096",
+      "desc": "align block512, max-num-batched-tokens 4096",
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "env": {
+        "VLLM_LOG_STATS_INTERVAL": "1.0"
+      },
+      "target_tokens": [
+        1024,
+        2520,
+        4096,
+        8192
+      ],
+      "max_num_batched_tokens": 4096,
+      "extra_args": [
+        "--block-size",
+        "512"
+      ],
+      "benches": [
+        "ex194",
+        "targets",
+        "prefix_targets"
+      ],
+      "prefix_target_tokens": [
+        2520,
+        8192
+      ],
+      "prefix_metrics": true
+    },
+    {
+      "tag": "b_bt8192",
+      "desc": "align block512, max-num-batched-tokens 8192",
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "env": {
+        "VLLM_LOG_STATS_INTERVAL": "1.0"
+      },
+      "target_tokens": [
+        1024,
+        2520,
+        4096,
+        8192
+      ],
+      "max_num_batched_tokens": 8192,
+      "extra_args": [
+        "--block-size",
+        "512"
+      ],
+      "benches": [
+        "ex194",
+        "targets",
+        "prefix_targets"
+      ],
+      "prefix_target_tokens": [
+        2520,
+        8192
+      ],
+      "prefix_metrics": true
+    },
+    {
+      "tag": "b_bt8192_off",
+      "desc": "prefix off + mamba none, block512, max-num-batched-tokens 8192",
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "none",
+      "env": {
+        "VLLM_LOG_STATS_INTERVAL": "1.0"
+      },
+      "target_tokens": [
+        1024,
+        2520,
+        4096,
+        8192
+      ],
+      "max_num_batched_tokens": 8192,
+      "extra_args": [
+        "--block-size",
+        "512"
+      ],
+      "benches": [
+        "ex194",
+        "targets"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,147 @@
+{
+  "batch": "phase2c",
+  "variants": [
+    {
+      "tag": "c_ms16_u88",
+      "desc": "maxseq16 util0.88 align (lower memory bound)",
+      "max_model_len": 32768,
+      "max_num_batched_tokens": 2048,
+      "prefix_caching": "align",
+      "max_num_seqs": 16,
+      "gpu_memory_utilization": 0.88,
+      "benches": [
+        "tp64"
+      ],
+      "extra_args": [
+        "--block-size",
+        "512"
+      ]
+    },
+    {
+      "tag": "c_ms16_u95",
+      "desc": "maxseq16 util0.95 align",
+      "max_model_len": 32768,
+      "max_num_batched_tokens": 2048,
+      "prefix_caching": "align",
+      "max_num_seqs": 16,
+      "gpu_memory_utilization": 0.95,
+      "benches": [
+        "tp64"
+      ],
+      "extra_args": [
+        "--block-size",
+        "512"
+      ]
+    },
+    {
+      "tag": "c_ms16_u98",
+      "desc": "maxseq16 util0.98 align (startup feasibility)",
+      "max_model_len": 32768,
+      "max_num_batched_tokens": 2048,
+      "prefix_caching": "align",
+      "max_num_seqs": 16,
+      "gpu_memory_utilization": 0.98,
+      "benches": [
+        "tp64"
+      ],
+      "extra_args": [
+        "--block-size",
+        "512"
+      ]
+    },
+    {
+      "tag": "c_ms24_u90",
+      "desc": "maxseq24 util0.90 align (48/53 blocks)",
+      "max_model_len": 32768,
+      "max_num_batched_tokens": 2048,
+      "prefix_caching": "align",
+      "max_num_seqs": 24,
+      "gpu_memory_utilization": 0.9,
+      "benches": [
+        "tp64"
+      ],
+      "extra_args": [
+        "--block-size",
+        "512"
+      ]
+    },
+    {
+      "tag": "c_ms24_u95",
+      "desc": "maxseq24 util0.95 align",
+      "max_model_len": 32768,
+      "max_num_batched_tokens": 2048,
+      "prefix_caching": "align",
+      "max_num_seqs": 24,
+      "gpu_memory_utilization": 0.95,
+      "benches": [
+        "tp64"
+      ],
+      "extra_args": [
+        "--block-size",
+        "512"
+      ]
+    },
+    {
+      "tag": "c_ms32_u95",
+      "desc": "maxseq32 util0.95 align (64/77 blocks, real C32)",
+      "max_model_len": 32768,
+      "max_num_batched_tokens": 2048,
+      "prefix_caching": "align",
+      "max_num_seqs": 32,
+      "gpu_memory_utilization": 0.95,
+      "benches": [
+        "tp64",
+        "targets"
+      ],
+      "target_tokens": [
+        1024,
+        2520,
+        4096,
+        8192
+      ],
+      "extra_args": [
+        "--block-size",
+        "512"
+      ]
+    },
+    {
+      "tag": "c_ms32_u97",
+      "desc": "maxseq32 util0.97 align",
+      "max_model_len": 32768,
+      "max_num_batched_tokens": 2048,
+      "prefix_caching": "align",
+      "max_num_seqs": 32,
+      "gpu_memory_utilization": 0.97,
+      "benches": [
+        "tp64"
+      ],
+      "extra_args": [
+        "--block-size",
+        "512"
+      ]
+    },
+    {
+      "tag": "c_ms32_u90_off",
+      "desc": "maxseq32 util0.90 prefix off/mamba none (32/53 blocks)",
+      "max_model_len": 32768,
+      "max_num_batched_tokens": 2048,
+      "prefix_caching": "none",
+      "max_num_seqs": 32,
+      "gpu_memory_utilization": 0.9,
+      "benches": [
+        "tp64",
+        "targets"
+      ],
+      "target_tokens": [
+        1024,
+        2520,
+        4096,
+        8192
+      ],
+      "extra_args": [
+        "--block-size",
+        "512"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "model": "xiaoke-5-13b",
+  "url": "http://127.0.0.1:8204",
+  "max_tokens": 32,
+  "prompt_length": 0,
+  "unique_mode": "prefix",
+  "tag_style": "short",
+  "tag_nonce": "333333",
+  "prompt_file": "/mnt/data/Codes/experiments/sched13b/prompts/bench_1024.txt",
+  "nonce": "b_bs1024_pmu1-1797968690-T1024",
+  "levels": [
+    {
+      "concurrency": 1,
+      "num_requests": 1,
+      "ok": 1,
+      "failed": 0,
+      "wall_s": 2.145454722995055,
+      "prompt_tokens": 1024,
+      "completion_tokens_sum": 32,
+      "output_tps": 14.915253003022128,
+      "ttft_mean": 0.5559527089935727,
+      "ttft_p50": 0.5559527089935727,
+      "ttft_p95": 0.5559527089935727,
+      "latency_mean": 2.1453560090012616,
+      "latency_p95": 2.1453560090012616,
+      "tpot_mean": 0.051271074193796416,
+      "tpot_p50": 0.051271074193796416,
+      "tpot_p95": 0.051271074193796416,
+      "per_request": [
+        {
+          "ok": true,
+          "status": 200,
+          "ttft": 0.5559527089935727,
+          "latency": 2.1453560090012616,
+          "completion_tokens": 32,
+          "prompt_tokens": 1024,
+          "tpot": 0.051271074193796416,
+          "error": null
+        }
+      ]
+    }
+  ]
+}

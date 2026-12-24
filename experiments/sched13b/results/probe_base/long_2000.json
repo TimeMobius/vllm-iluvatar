@@ -1,0 +1,40 @@
+{
+  "model": "xiaoke-5-13b",
+  "url": "http://127.0.0.1:8204",
+  "max_tokens": 32,
+  "prompt_length": 2000,
+  "unique_mode": "prefix",
+  "nonce": "probe_base-1797964024-L2000",
+  "levels": [
+    {
+      "concurrency": 1,
+      "num_requests": 1,
+      "ok": 1,
+      "failed": 0,
+      "wall_s": 2.677191862996551,
+      "prompt_tokens": 1689,
+      "completion_tokens_sum": 32,
+      "output_tps": 11.952822822411672,
+      "ttft_mean": 1.0190433449897682,
+      "ttft_p50": 1.0190433449897682,
+      "ttft_p95": 1.0190433449897682,
+      "latency_mean": 2.6769321210013004,
+      "latency_p95": 2.6769321210013004,
+      "tpot_mean": 0.0534802830971462,
+      "tpot_p50": 0.0534802830971462,
+      "tpot_p95": 0.0534802830971462,
+      "per_request": [
+        {
+          "ok": true,
+          "status": 200,
+          "ttft": 1.0190433449897682,
+          "latency": 2.6769321210013004,
+          "completion_tokens": 32,
+          "prompt_tokens": 1689,
+          "tpot": 0.0534802830971462,
+          "error": null
+        }
+      ]
+    }
+  ]
+}

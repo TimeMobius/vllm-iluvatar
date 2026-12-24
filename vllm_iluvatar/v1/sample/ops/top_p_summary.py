@@ -16,10 +16,23 @@ from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
 
 logger = init_logger("vllm.iluvatar.top_p_summary")
 
+try:
+    from ixformer.inference.functions.ops.sampling.float.top_p_summary import (  # noqa: F401
+        sample_top_p_summary,
+        top_p_summary,
+        top_p_summary_buffers,
+    )
+    _HAS_IXF_TOP_P_SUMMARY = True
+except ImportError:
+    # Older ixformer builds (CoreX 5.0/5.1 daily) lack the compact sampling
+    # primitives; vLLM's upstream sampler remains the fallback.
+    _HAS_IXF_TOP_P_SUMMARY = False
+
 
 def eligible(sampler, logits, idx_mapping_np, *, return_logprobs=False):
     if (
-        current_cuda_arch() not in ("ivcore11", "ivcore30")
+        not _HAS_IXF_TOP_P_SUMMARY
+        or current_cuda_arch() not in ("ivcore11", "ivcore30")
         or not getattr(sampler, "_ilu_summary_replicated_batch", False)
         or sampler.use_fp64_gumbel
         or sampler.return_sampling_mask

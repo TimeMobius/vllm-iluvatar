@@ -1,0 +1,63 @@
+{
+    "schema_version": 1,
+    "name": "rwkv7_ffn_no_edge_layers_w8a8",
+    "load_device": "cpu",
+    "model_config_patch": {
+        "compression_config": null
+    },
+    "default_action": "keep",
+    "rules": [
+        {
+            "id": "keep_sensitive_tensor",
+            "priority": 1000,
+            "match": {
+                "regex": [
+                    "^lm_head\\.weight$",
+                    "^model\\.embed_tokens\\.weight$",
+                    "^model\\.norm\\.(weight|bias)$",
+                    "^model\\.layers\\.\\d+\\.(attn_norm|ffn_norm|pre_norm)\\.(weight|bias)$",
+                    "^model\\.layers\\.\\d+\\.attn\\.(g_norm|k_a|k_k|r_k|x_a|x_g|x_k|x_r|x_v|x_w)\\.weight$",
+                    "^model\\.layers\\.\\d+\\.attn\\.(w_lora|a_lora|v_lora|g_lora)\\.lora\\.\\d+\\.(weight|bias)$",
+                    "^model\\.layers\\.\\d+\\.ffn\\.x_k$"
+                ]
+            },
+            "action": "keep"
+        },
+        {
+            "id": "dense_float_to_w8a8",
+            "priority": 800,
+            "match": {
+                "regex": [
+                    "^model\\.layers\\.(?!0\\.|60\\.)\\d+\\.ffn\\.(key|value)\\.weight$"
+                ],
+                "dtypes": [
+                    "bfloat16"
+                ],
+                "ndims": [
+                    2
+                ]
+            },
+            "action": "convert",
+            "config_group": "dense_linears",
+            "work_device": true,
+            "dequant": {
+                "method": "to_float32"
+            },
+            "quant": {
+                "method": "int8_per_channel",
+                "options": {
+                    "group_size": -1,
+                    "symmetric": true,
+                    "gemm_format": "TN"
+                }
+            },
+            "iluvatar": {
+                "mixed_strategy": "CHANNEL",
+                "gemm_mode": "PERF"
+            },
+            "outputs": {
+                "weight_scale": ".weight_scale"
+            }
+        }
+    ]
+}

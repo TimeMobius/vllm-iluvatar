@@ -1,0 +1,92 @@
+{
+  "batch": "phase2d",
+  "variants": [
+    {
+      "tag": "d_base",
+      "desc": "final-code baseline block512 align bt2048 maxseq16 util0.90",
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "extra_args": [
+        "--block-size",
+        "512"
+      ],
+      "benches": [
+        "c1_128",
+        "std32",
+        "targets"
+      ]
+    },
+    {
+      "tag": "d_capdef",
+      "desc": "maxseq24 util0.90 align block512, default capture sizes",
+      "max_model_len": 32768,
+      "max_num_seqs": 24,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "extra_args": [
+        "--block-size",
+        "512"
+      ],
+      "benches": [
+        "pad64"
+      ]
+    },
+    {
+      "tag": "d_capcustom",
+      "desc": "maxseq24 util0.90 align block512, capture sizes [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24]",
+      "max_model_len": 32768,
+      "max_num_seqs": 24,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "extra_args": [
+        "--block-size",
+        "512",
+        "--compilation-config",
+        "{\"cudagraph_mode\": \"FULL_DECODE_ONLY\", \"cudagraph_capture_sizes\": [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24]}"
+      ],
+      "benches": [
+        "pad64"
+      ]
+    },
+    {
+      "tag": "d_capdense",
+      "desc": "maxseq24 util0.90 align block512, capture sizes 1..24",
+      "max_model_len": 32768,
+      "max_num_seqs": 24,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "extra_args": [
+        "--block-size",
+        "512",
+        "--compilation-config",
+        "{\"cudagraph_mode\": \"FULL_DECODE_ONLY\", \"cudagraph_capture_sizes\": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]}"
+      ],
+      "benches": [
+        "pad64"
+      ]
+    },
+    {
+      "tag": "d_capeager",
+      "desc": "maxseq24 util0.90 align block512, --enforce-eager private exact-B graphs",
+      "max_model_len": 32768,
+      "max_num_seqs": 24,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "extra_args": [
+        "--block-size",
+        "512"
+      ],
+      "benches": [
+        "pad64"
+      ],
+      "enforce_eager": true
+    }
+  ]
+}

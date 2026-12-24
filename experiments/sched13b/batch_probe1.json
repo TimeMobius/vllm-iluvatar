@@ -1,0 +1,19 @@
+{
+  "batch": "probe1",
+  "variants": [
+    {
+      "tag": "probe_base",
+      "desc": "V2 non-eager FULL_DECODE_ONLY; 32768/16/util0.90/align/bt2048; bench2 + prefix metrics probe",
+      "env": {"VLLM_USE_V2_MODEL_RUNNER": "1", "VLLM_LOG_STATS_INTERVAL": "1.0"},
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.90,
+      "prefix_caching": "align",
+      "prefix_metrics": true,
+      "prefix_chars_list": [4000, 1200],
+      "benches": ["std32", "c1_128", "prefix", "long"],
+      "long_prompt_chars": [2000, 4000, 8000, 16000]
+    }
+  ]
+}

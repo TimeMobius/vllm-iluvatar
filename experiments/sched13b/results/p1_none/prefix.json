@@ -1,0 +1,108 @@
+{
+  "url": "http://127.0.0.1:8204/v1/chat/completions",
+  "model": "xiaoke-5-13b",
+  "nonce": "p1_none-1797964400",
+  "prefix_chars": 4000,
+  "max_tokens": 32,
+  "results": [
+    {
+      "ok": true,
+      "status": 200,
+      "ttft": 1.8438893399870722,
+      "latency": 3.3980776719981804,
+      "prompt_tokens": 3308,
+      "completion_tokens": 32,
+      "tpot": 0.0501351074842293,
+      "text": "收到。您提供的材料已确认，核心信息如下：\n\n**模型架构与特性总结：",
+      "case": "warmup"
+    },
+    {
+      "ok": true,
+      "status": 200,
+      "ttft": 0.7895596070011379,
+      "latency": 2.3267120419914136,
+      "prompt_tokens": 3305,
+      "completion_tokens": 32,
+      "tpot": 0.04958556241904115,
+      "text": "收到。您提供的材料已确认，核心信息如下：\n\n**关于“小可”模型的技",
+      "case": "cold"
+    },
+    {
+      "ok": true,
+      "status": 200,
+      "ttft": 0.12298455600102898,
+      "latency": 1.6573453760065604,
+      "prompt_tokens": 3305,
+      "completion_tokens": 32,
+      "tpot": 0.049495510322759076,
+      "text": "收到。您提供的材料已确认，核心信息如下：\n\n**关于“小可”模型的技",
+      "case": "repeat"
+    },
+    {
+      "ok": true,
+      "status": 200,
+      "ttft": 0.11893553099071141,
+      "latency": 1.6540988939959789,
+      "prompt_tokens": 3305,
+      "completion_tokens": 32,
+      "tpot": 0.04952139880662153,
+      "text": "收到。您提供的材料已确认，核心信息如下：\n\n**关于“小可”模型的技",
+      "case": "repeat2"
+    },
+    {
+      "ok": true,
+      "status": 200,
+      "ttft": 0.7834592739964137,
+      "latency": 2.3198866909951903,
+      "prompt_tokens": 3327,
+      "completion_tokens": 32,
+      "tpot": 0.04956217474189602,
+      "text": "小可模型基于RWKV7架构，通过逐token递推状态实现高效推理，且无需依赖",
+      "case": "shared_suffix"
+    },
+    {
+      "ok": true,
+      "status": 200,
+      "ttft": 0.7975122589996317,
+      "latency": 2.333828610004275,
+      "prompt_tokens": 3322,
+      "completion_tokens": 32,
+      "tpot": 0.049558591967891724,
+      "text": "根据您提供的材料，其中反复强调了以下**三个核心要点**：\n\n1.  **",
+      "case": "shared_suffix2"
+    },
+    {
+      "ok": true,
+      "status": 200,
+      "ttft": 1.0176651209912961,
+      "latency": 2.555788110999856,
+      "prompt_tokens": 1684,
+      "completion_tokens": 32,
+      "tpot": 0.04961687064543742,
+      "text": "收到，已确认您提供的核心信息：**小可模型基于 RWKV7 架构**，其核",
+      "case": "warmup_half"
+    },
+    {
+      "ok": true,
+      "status": 200,
+      "ttft": 1.0268149120092858,
+      "latency": 2.563942289998522,
+      "prompt_tokens": 1705,
+      "completion_tokens": 32,
+      "tpot": 0.049584754128685044,
+      "text": "小可模型基于RWKV7架构，通过逐token递推状态实现高效推理，且无需依赖",
+      "case": "shared_half"
+    },
+    {
+      "ok": true,
+      "status": 200,
+      "ttft": 0.7783314949920168,
+      "latency": 2.3148422749945894,
+      "prompt_tokens": 3307,
+      "completion_tokens": 32,
+      "tpot": 0.049564863871050725,
+      "text": "收到，已确认您提供的核心信息：**小可模型基于 RWKV7 架构**，其核",
+      "case": "miss_same_len"
+    }
+  ]
+}

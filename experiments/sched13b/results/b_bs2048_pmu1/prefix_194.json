@@ -1,0 +1,183 @@
+{
+  "url": "http://127.0.0.1:8204/v1/chat/completions",
+  "model": "xiaoke-5-13b",
+  "nonce": "b_bs2048_pmu1-1797968996-P194",
+  "prefix_chars": 4000,
+  "max_tokens": 32,
+  "prompt_file": "/mnt/data/Codes/experiments/sched13b/prompts/prefix_194.txt",
+  "warm_file": "/mnt/data/Codes/experiments/sched13b/prompts/prefix_warm_194.txt",
+  "miss_file": "/mnt/data/Codes/experiments/sched13b/prompts/prefix_miss_194.txt",
+  "results": [
+    {
+      "ok": true,
+      "status": 200,
+      "ttft": 0.18679671100107953,
+      "latency": 1.7713122710119933,
+      "prompt_tokens": 194,
+      "completion_tokens": 32,
+      "tpot": 0.05111340516164238,
+      "text": "think>\n\n您提供的文本包含两部分内容：\n\n1. **技术描述**（重复两次）",
+      "text_sha1": "b24d8b111580df964dfaa13bb884123495b7608d",
+      "text_len": 41,
+      "metrics_delta": {
+        "vllm:prefix_cache_queries_total": 194.0,
+        "vllm:prefix_cache_hits_total": 0.0,
+        "vllm:prompt_tokens_total": 194.0,
+        "vllm:generation_tokens_total": 32.0
+      },
+      "case": "warmup"
+    },
+    {
+      "ok": true,
+      "status": 200,
+      "ttft": 0.18095159700897057,
+      "latency": 1.7610676540061831,
+      "prompt_tokens": 194,
+      "completion_tokens": 32,
+      "tpot": 0.050971485709587504,
+      "text": "think>\n\n您提供的文本包含两部分内容：\n\n1. **技术描述**（重复两次）",
+      "text_sha1": "b24d8b111580df964dfaa13bb884123495b7608d",
+      "text_len": 41,
+      "metrics_delta": {
+        "vllm:prefix_cache_queries_total": 194.0,
+        "vllm:prefix_cache_hits_total": 0.0,
+        "vllm:prompt_tokens_total": 194.0,
+        "vllm:generation_tokens_total": 32.0
+      },
+      "case": "cold"
+    },
+    {
+      "ok": true,
+      "status": 200,
+      "ttft": 0.18292912900506053,
+      "latency": 1.7624783600040246,
+      "prompt_tokens": 194,
+      "completion_tokens": 32,
+      "tpot": 0.05095320099996658,
+      "text": "think>\n\n您提供的文本包含两部分内容：\n\n1. **技术描述**（重复两次）",
+      "text_sha1": "b24d8b111580df964dfaa13bb884123495b7608d",
+      "text_len": 41,
+      "metrics_delta": {
+        "vllm:prefix_cache_queries_total": 194.0,
+        "vllm:prefix_cache_hits_total": 0.0,
+        "vllm:prompt_tokens_total": 194.0,
+        "vllm:generation_tokens_total": 32.0
+      },
+      "case": "repeat"
+    },
+    {
+      "ok": true,
+      "status": 200,
+      "ttft": 0.18998238300264347,
+      "latency": 1.7692703109933063,
+      "prompt_tokens": 194,
+      "completion_tokens": 32,
+      "tpot": 0.050944771870666546,
+      "text": "think>\n\n您提供的文本包含两部分内容：\n\n1. **技术描述**（重复两次）",
+      "text_sha1": "b24d8b111580df964dfaa13bb884123495b7608d",
+      "text_len": 41,
+      "metrics_delta": {
+        "vllm:prefix_cache_queries_total": 194.0,
+        "vllm:prefix_cache_hits_total": 0.0,
+        "vllm:prompt_tokens_total": 194.0,
+        "vllm:generation_tokens_total": 32.0
+      },
+      "case": "repeat2"
+    },
+    {
+      "ok": true,
+      "status": 200,
+      "ttft": 0.18858831400575582,
+      "latency": 1.7689293489966076,
+      "prompt_tokens": 216,
+      "completion_tokens": 32,
+      "tpot": 0.050978743064221024,
+      "text": "小可模型基于RWKV7架构，通过逐token递推状态实现高效推理，无需传统注",
+      "text_sha1": "6a92794ceafd3024473d0fc14591b04c24fb108c",
+      "text_len": 38,
+      "metrics_delta": {
+        "vllm:prefix_cache_queries_total": 216.0,
+        "vllm:prefix_cache_hits_total": 0.0,
+        "vllm:prompt_tokens_total": 216.0,
+        "vllm:generation_tokens_total": 32.0
+      },
+      "case": "shared_suffix"
+    },
+    {
+      "ok": true,
+      "status": 200,
+      "ttft": 0.17560830699221697,
+      "latency": 1.7540229379956145,
+      "prompt_tokens": 211,
+      "completion_tokens": 32,
+      "tpot": 0.0509166010001096,
+      "text": "1. 小可模型采用 RWKV7 架构。\n2. 状态在层间逐 token 递推。\n3.",
+      "text_sha1": "bf9c8e0e321cac91b57d48c2f935a27483760d21",
+      "text_len": 42,
+      "metrics_delta": {
+        "vllm:prefix_cache_queries_total": 211.0,
+        "vllm:prefix_cache_hits_total": 0.0,
+        "vllm:prompt_tokens_total": 211.0,
+        "vllm:generation_tokens_total": 32.0
+      },
+      "case": "shared_suffix2"
+    },
+    {
+      "ok": true,
+      "status": 200,
+      "ttft": 0.12515859799168538,
+      "latency": 1.6991925879992777,
+      "prompt_tokens": 113,
+      "completion_tokens": 32,
+      "tpot": 0.050775290000244916,
+      "text": "根据您提供的材料（关于“小可模型”及其底层架构），这是一个基于 **RW",
+      "text_sha1": "6909c19777c7bf5bdc02827b369ca2b8b442dc1d",
+      "text_len": 36,
+      "metrics_delta": {
+        "vllm:prefix_cache_queries_total": 113.0,
+        "vllm:prefix_cache_hits_total": 0.0,
+        "vllm:prompt_tokens_total": 113.0,
+        "vllm:generation_tokens_total": 32.0
+      },
+      "case": "warmup_half"
+    },
+    {
+      "ok": true,
+      "status": 200,
+      "ttft": 0.1697217629989609,
+      "latency": 1.7492292130045826,
+      "prompt_tokens": 135,
+      "completion_tokens": 32,
+      "tpot": 0.050951853225987796,
+      "text": "小可模型基于RWKV7架构，通过逐token递推状态实现高效推理，无需传统注",
+      "text_sha1": "6a92794ceafd3024473d0fc14591b04c24fb108c",
+      "text_len": 38,
+      "metrics_delta": {
+        "vllm:prefix_cache_queries_total": 135.0,
+        "vllm:prefix_cache_hits_total": 0.0,
+        "vllm:prompt_tokens_total": 135.0,
+        "vllm:generation_tokens_total": 32.0
+      },
+      "case": "shared_half"
+    },
+    {
+      "ok": true,
+      "status": 200,
+      "ttft": 0.1805351639923174,
+      "latency": 1.7583147199911764,
+      "prompt_tokens": 194,
+      "completion_tokens": 32,
+      "tpot": 0.05089611470964061,
+      "text": "根据您提供的材料（关于“小可模型”采用 RWKV7 架构、状态递推及无",
+      "text_sha1": "5bbfc6c96436ec349c1b5a30f0987a81b14e3402",
+      "text_len": 35,
+      "metrics_delta": {
+        "vllm:prefix_cache_queries_total": 194.0,
+        "vllm:prefix_cache_hits_total": 0.0,
+        "vllm:prompt_tokens_total": 194.0,
+        "vllm:generation_tokens_total": 32.0
+      },
+      "case": "miss_same_len"
+    }
+  ]
+}

@@ -1,0 +1,100 @@
+{
+  "batch": "phase2f",
+  "variants": [
+    {
+      "tag": "f_maxlen2048",
+      "desc": "max-model-len 2048 (memory-neutral check)",
+      "benches": [
+        "std32",
+        "targets"
+      ],
+      "max_model_len": 2048,
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "target_tokens": [
+        194,
+        1024
+      ],
+      "extra_args": [
+        "--block-size",
+        "512"
+      ]
+    },
+    {
+      "tag": "f_maxlen86016",
+      "desc": "max-model-len 86016 (max_position_embeddings)",
+      "benches": [
+        "std32",
+        "targets"
+      ],
+      "max_model_len": 86016,
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "target_tokens": [
+        194,
+        8192,
+        24576
+      ],
+      "extra_args": [
+        "--block-size",
+        "512"
+      ]
+    },
+    {
+      "tag": "f_longpref256",
+      "desc": "align + --long-prefill-token-threshold 256 (finer state checkpoints)",
+      "benches": [
+        "std32",
+        "targets",
+        "prefix_targets"
+      ],
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "extra_args": [
+        "--block-size",
+        "512",
+        "--long-prefill-token-threshold",
+        "256"
+      ],
+      "target_tokens": [
+        1024,
+        2520,
+        4096,
+        8192
+      ],
+      "prefix_target_tokens": [
+        2520,
+        8192
+      ],
+      "prefix_metrics": true,
+      "env": {
+        "VLLM_LOG_STATS_INTERVAL": "1.0"
+      }
+    },
+    {
+      "tag": "f_async_off",
+      "desc": "align + --no-async-scheduling",
+      "benches": [
+        "std32",
+        "c1_128"
+      ],
+      "max_model_len": 32768,
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "prefix_caching": "align",
+      "extra_args": [
+        "--block-size",
+        "512",
+        "--no-async-scheduling"
+      ]
+    }
+  ]
+}

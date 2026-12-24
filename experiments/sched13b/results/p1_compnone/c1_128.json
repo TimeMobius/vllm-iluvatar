@@ -1,0 +1,51 @@
+{
+  "model": "xiaoke-5-13b",
+  "url": "http://127.0.0.1:8204",
+  "max_tokens": 128,
+  "prompt_length": 0,
+  "unique_mode": "prefix",
+  "tag_style": "long",
+  "nonce": "p1_compnone-1797965122-c1_128",
+  "levels": [
+    {
+      "concurrency": 1,
+      "num_requests": 2,
+      "ok": 2,
+      "failed": 0,
+      "wall_s": 13.484389784003724,
+      "prompt_tokens": 208,
+      "completion_tokens_sum": 256,
+      "output_tps": 18.984915454141493,
+      "ttft_mean": 0.17610513549880125,
+      "ttft_p50": 0.17128918500384316,
+      "ttft_p95": 0.18092108599375933,
+      "latency_mean": 6.742022273501789,
+      "latency_p95": 6.75133406999521,
+      "tpot_mean": 0.05170013494490541,
+      "tpot_p50": 0.05166473458271279,
+      "tpot_p95": 0.051735535307098034,
+      "per_request": [
+        {
+          "ok": true,
+          "status": 200,
+          "ttft": 0.17128918500384316,
+          "latency": 6.732710477008368,
+          "completion_tokens": 128,
+          "prompt_tokens": 208,
+          "tpot": 0.05166473458271279,
+          "error": null
+        },
+        {
+          "ok": true,
+          "status": 200,
+          "ttft": 0.18092108599375933,
+          "latency": 6.75133406999521,
+          "completion_tokens": 128,
+          "prompt_tokens": 208,
+          "tpot": 0.051735535307098034,
+          "error": null
+        }
+      ]
+    }
+  ]
+}

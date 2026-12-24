@@ -1,0 +1,43 @@
+{
+  "batch": "phase2a",
+  "variants": [
+    {
+      "tag": "p2_none",
+      "desc": "83e808b V2 non-eager FULL_DECODE_ONLY + full-graph logits graph; 32768/16/util0.90/align/bt2048",
+      "max_model_len": 32768, "max_num_seqs": 16, "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.90, "prefix_caching": "align",
+      "benches": ["std32", "c1_128", "targets"]
+    },
+    {
+      "tag": "p2_eager",
+      "desc": "83e808b V2 --enforce-eager (private decode+logits graphs)",
+      "max_model_len": 32768, "max_num_seqs": 16, "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.90, "prefix_caching": "align",
+      "enforce_eager": true,
+      "benches": ["std32", "c1_128", "targets"]
+    },
+    {
+      "tag": "p2_compnone",
+      "desc": "83e808b V2 non-eager with compilation-config cudagraph_mode=NONE (private graphs only)",
+      "max_model_len": 32768, "max_num_seqs": 16, "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.90, "prefix_caching": "align",
+      "extra_args": ["--compilation-config", "{\"cudagraph_mode\": \"NONE\"}"],
+      "benches": ["std32", "c1_128", "targets"]
+    },
+    {
+      "tag": "p2_none_rep",
+      "desc": "repeat p2_none for noise estimate",
+      "max_model_len": 32768, "max_num_seqs": 16, "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.90, "prefix_caching": "align",
+      "benches": ["std32", "c1_128"]
+    },
+    {
+      "tag": "p2_eager_rep",
+      "desc": "repeat p2_eager for noise estimate",
+      "max_model_len": 32768, "max_num_seqs": 16, "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.90, "prefix_caching": "align",
+      "enforce_eager": true,
+      "benches": ["std32", "c1_128"]
+    }
+  ]
+}

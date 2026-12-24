@@ -1,0 +1,457 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Ported from vllm-ascend (XiaoKe fork)
+# ``vllm_ascend/tool_parsers/rwkv_tool_parser.py`` (Apache-2.0).
+"""RWKV tool-call parser (``<tool_call>`` XML invokes + legacy JSON calls).
+
+Changes for vllm_iluvatar (vLLM 0.27.1):
+
+* ``make_tool_call_id`` comes from ``vllm.entrypoints.chat_utils`` and the
+  delta/extraction protocol classes come from
+  ``vllm.entrypoints.openai.engine.protocol`` (the 0.27.1 module layout).
+* Legacy ``<tool_call>{...}</tool_call>`` JSON payloads are accepted in
+  addition to the native ``<invoke>/<parameter>`` XML payloads.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Sequence
+from typing import Any
+
+from openai.types.responses import ToolChoiceFunction
+from vllm.entrypoints.chat_utils import make_tool_call_id
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionNamedToolChoiceParam,
+    ChatCompletionRequest,
+)
+from vllm.entrypoints.generate.base.protocol import (
+    DeltaFunctionCall,
+    DeltaMessage,
+    DeltaToolCall,
+    ExtractedToolCallInformation,
+    FunctionCall,
+    ToolCall,
+)
+from vllm.tokenizers import TokenizerLike
+from vllm.tool_parsers.abstract_tool_parser import ToolParser
+
+
+class RWKVToolParser(ToolParser):
+    tool_call_start_token = "<tool_call>"
+    tool_call_end_token = "</tool_call>"
+    supports_required_and_named = False
+
+    def __init__(
+        self,
+        tokenizer: TokenizerLike,
+        tools: list[Any] | None = None,
+    ):
+        super().__init__(tokenizer, tools)
+
+        self.current_tool_index = 0
+        self.emitted_content_len = 0
+        self.prev_tool_call_arr: list[dict[str, str]] = []
+        self.streamed_args_for_tool: list[str] = []
+        self.tool_call_complete_regex = re.compile(
+            r"<tool_call>(.*?)</tool_call>", re.DOTALL
+        )
+        self.invoke_complete_regex = re.compile(
+            r"<invoke\s+name\s*=\s*(['\"])(.*?)\1\s*>(.*?)</invoke>",
+            re.DOTALL,
+        )
+        self.parameter_complete_regex = re.compile(
+            r"<parameter\s+name\s*=\s*(['\"])(.*?)\1\s*>(.*?)</parameter>",
+            re.DOTALL,
+        )
+
+    def adjust_request(self, request: ChatCompletionRequest) -> ChatCompletionRequest:
+        if request.tools:
+            tool_choice = request.tool_choice
+            if tool_choice == "required" or isinstance(
+                tool_choice, (ChatCompletionNamedToolChoiceParam, ToolChoiceFunction)
+            ):
+                # RWKV emits native <tool_call><invoke>...</invoke></tool_call>
+                # XML. The base adjust_request would set structured_outputs and
+                # force JSON guided decoding for required/named choices, which
+                # conflicts with that native syntax and crashes with a 500.
+                # Skip it so the model emits its native format (mirrors Gemma4).
+                request.skip_special_tokens = False
+                return request
+        request = super().adjust_request(request)
+        if request.tools and request.tool_choice != "none":
+            # <tool_call> is an SP special token. Keep it in the decoded
+            # output so the parser can recognize the complete XML block.
+            request.skip_special_tokens = False
+        return request
+
+    @staticmethod
+    def _extract_types_from_schema(schema: Any) -> list[str]:
+        if not isinstance(schema, dict):
+            return ["string"]
+
+        types: set[str] = set()
+        type_value = schema.get("type")
+        if isinstance(type_value, str):
+            types.add(type_value)
+        elif isinstance(type_value, list):
+            types.update(
+                type_item for type_item in type_value if isinstance(type_item, str)
+            )
+
+        enum_values = schema.get("enum")
+        if isinstance(enum_values, list):
+            for value in enum_values:
+                if value is None:
+                    types.add("null")
+                elif isinstance(value, bool):
+                    types.add("boolean")
+                elif isinstance(value, int):
+                    types.add("integer")
+                elif isinstance(value, float):
+                    types.add("number")
+                elif isinstance(value, str):
+                    types.add("string")
+                elif isinstance(value, list):
+                    types.add("array")
+                elif isinstance(value, dict):
+                    types.add("object")
+
+        for key in ("anyOf", "oneOf", "allOf"):
+            choices = schema.get(key)
+            if isinstance(choices, list):
+                for choice in choices:
+                    types.update(RWKVToolParser._extract_types_from_schema(choice))
+
+        return sorted(types) if types else ["string"]
+
+    @classmethod
+    def _get_param_types(
+        cls,
+        function_name: str,
+        param_name: str,
+        tools: list[Any] | None,
+    ) -> list[str]:
+        if not tools:
+            return ["string"]
+
+        for tool in tools:
+            function = getattr(tool, "function", None)
+            if function is None or getattr(function, "name", None) != function_name:
+                continue
+
+            parameters = getattr(function, "parameters", None)
+            if not isinstance(parameters, dict):
+                return ["string"]
+
+            properties = parameters.get("properties", {})
+            if not isinstance(properties, dict):
+                return ["string"]
+
+            return cls._extract_types_from_schema(properties.get(param_name))
+
+        return ["string"]
+
+    @staticmethod
+    def _convert_param_value(value: str, param_types: list[str]) -> Any:
+        value = value.strip()
+        normalized = {param_type.lower() for param_type in param_types}
+
+        if value.lower() in {"null", "none", "nil"} and "null" in normalized:
+            return None
+
+        if normalized & {"integer", "int"}:
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                pass
+
+        if normalized & {"number", "float"}:
+            try:
+                numeric = float(value)
+                return int(numeric) if numeric.is_integer() else numeric
+            except (TypeError, ValueError):
+                pass
+
+        if normalized & {"boolean", "bool"}:
+            if value.lower() in {"true", "1", "yes", "on"}:
+                return True
+            if value.lower() in {"false", "0", "no", "off"}:
+                return False
+
+        if normalized & {"object", "array"}:
+            try:
+                return json.loads(value)
+            except json.JSONDecodeError:
+                pass
+
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value
+
+    def _parse_single_invoke(
+        self,
+        invoke_match: re.Match[str],
+        tools: list[Any] | None,
+    ) -> ToolCall | None:
+        function_name = invoke_match.group(2).strip()
+        invoke_body = invoke_match.group(3)
+        if not function_name:
+            return None
+
+        arguments: dict[str, Any] = {}
+        for parameter_match in self.parameter_complete_regex.finditer(invoke_body):
+            param_name = parameter_match.group(2).strip()
+            if not param_name:
+                continue
+            raw_value = parameter_match.group(3)
+            param_types = self._get_param_types(function_name, param_name, tools)
+            arguments[param_name] = self._convert_param_value(raw_value, param_types)
+
+        return ToolCall(
+            type="function",
+            function=FunctionCall(
+                name=function_name,
+                arguments=json.dumps(arguments, ensure_ascii=False),
+            ),
+        )
+
+    @staticmethod
+    def _normalize_json_arguments(arguments: Any) -> str:
+        """Return ``arguments`` as the JSON string expected by the API."""
+        if isinstance(arguments, str):
+            try:
+                parsed = json.loads(arguments)
+            except (TypeError, ValueError):
+                return json.dumps(arguments, ensure_ascii=False)
+            return json.dumps(parsed, ensure_ascii=False)
+        return json.dumps(arguments, ensure_ascii=False)
+
+    def _parse_json_tool_call_payload(self, payload: Any) -> list[ToolCall]:
+        """Handle the legacy ``<tool_call>{...}</tool_call>`` JSON payload."""
+        if isinstance(payload, list):
+            tool_calls: list[ToolCall] = []
+            for item in payload:
+                tool_calls.extend(self._parse_json_tool_call_payload(item))
+            return tool_calls
+
+        if not isinstance(payload, dict):
+            return []
+
+        function = payload.get("function")
+        if isinstance(function, dict):
+            name = function.get("name")
+            arguments = function.get("arguments", {})
+        else:
+            name = payload.get("name") or payload.get("tool_name")
+            arguments = payload.get("arguments")
+            if arguments is None:
+                arguments = payload.get("parameters", {})
+
+        if not isinstance(name, str) or not name.strip():
+            return []
+
+        return [
+            ToolCall(
+                type="function",
+                function=FunctionCall(
+                    name=name.strip(),
+                    arguments=self._normalize_json_arguments(arguments),
+                ),
+            )
+        ]
+
+    def _parse_json_tool_call_block(self, block: str) -> list[ToolCall]:
+        text = block.strip()
+        if not text:
+            return []
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            # Be forgiving about stray text around the JSON object.
+            start = min(
+                (idx for idx in (text.find("{"), text.find("[")) if idx >= 0),
+                default=-1,
+            )
+            end = max(text.rfind("}"), text.rfind("]"))
+            if start < 0 or end <= start:
+                return []
+            try:
+                payload = json.loads(text[start : end + 1])
+            except ValueError:
+                return []
+        return self._parse_json_tool_call_payload(payload)
+
+    def _parse_tool_calls(
+        self,
+        text: str,
+        request: ChatCompletionRequest | None,
+    ) -> list[ToolCall]:
+        tools = request.tools if request is not None else None
+        tool_calls: list[ToolCall] = []
+        for tool_call_match in self.tool_call_complete_regex.finditer(text):
+            block = tool_call_match.group(1)
+            invoke_matches = list(self.invoke_complete_regex.finditer(block))
+            if invoke_matches:
+                for invoke_match in invoke_matches:
+                    tool_call = self._parse_single_invoke(invoke_match, tools)
+                    if tool_call is not None:
+                        tool_calls.append(tool_call)
+            else:
+                # Legacy checkpoints may emit a JSON payload inside
+                # ``<tool_call>...</tool_call>`` instead of XML invokes.
+                tool_calls.extend(self._parse_json_tool_call_block(block))
+        return tool_calls
+
+    def _generate_tool_call_id(self, function_name: str, idx: int) -> str:
+        return make_tool_call_id(
+            id_type="random",
+            func_name=function_name,
+            idx=idx,
+        )
+
+    def _complete_tool_calls(
+        self,
+        current_text: str,
+        tools: list[Any] | None,
+    ) -> list[ToolCall]:
+        """All complete tool calls in document order (XML first per block)."""
+        entries: list[tuple[int, ToolCall]] = []
+        for invoke_match in self.invoke_complete_regex.finditer(current_text):
+            tool_call = self._parse_single_invoke(invoke_match, tools)
+            if tool_call is not None:
+                entries.append((invoke_match.start(), tool_call))
+
+        for block_match in self.tool_call_complete_regex.finditer(current_text):
+            block = block_match.group(1)
+            if self.invoke_complete_regex.search(block):
+                continue
+            for tool_call in self._parse_json_tool_call_block(block):
+                entries.append((block_match.start(), tool_call))
+
+        entries.sort(key=lambda entry: entry[0])
+        return [tool_call for _, tool_call in entries]
+
+    def _extract_delta_tool_calls(
+        self,
+        current_text: str,
+        request: ChatCompletionRequest,
+    ) -> list[DeltaToolCall]:
+        complete_tool_calls = self._complete_tool_calls(current_text, request.tools)
+        delta_tool_calls: list[DeltaToolCall] = []
+
+        while len(complete_tool_calls) > self.current_tool_index:
+            tool_call = complete_tool_calls[self.current_tool_index]
+            index = self.current_tool_index
+            self.current_tool_index += 1
+            self.prev_tool_call_arr.append(
+                {
+                    "name": tool_call.function.name,
+                    "arguments": tool_call.function.arguments,
+                }
+            )
+            self.streamed_args_for_tool.append(tool_call.function.arguments)
+            delta_tool_calls.append(
+                DeltaToolCall(
+                    index=index,
+                    id=self._generate_tool_call_id(tool_call.function.name, index),
+                    function=DeltaFunctionCall(
+                        name=tool_call.function.name,
+                        arguments=tool_call.function.arguments,
+                    ),
+                    type="function",
+                )
+            )
+
+        return delta_tool_calls
+
+    def _partial_tool_start_suffix_len(self, text: str) -> int:
+        max_len = min(len(text), len(self.tool_call_start_token) - 1)
+        for suffix_len in range(max_len, 0, -1):
+            if self.tool_call_start_token.startswith(text[-suffix_len:]):
+                return suffix_len
+        return 0
+
+    def extract_tool_calls(
+        self, model_output: str, request: ChatCompletionRequest
+    ) -> ExtractedToolCallInformation:
+        if self.tool_call_start_token not in model_output:
+            return ExtractedToolCallInformation(
+                tools_called=False,
+                tool_calls=[],
+                content=model_output,
+            )
+
+        try:
+            tool_calls = self._parse_tool_calls(model_output, request)
+        except (IndexError, KeyError, TypeError, ValueError, re.error):
+            return ExtractedToolCallInformation(
+                tools_called=False,
+                tool_calls=[],
+                content=model_output,
+            )
+
+        if not tool_calls:
+            return ExtractedToolCallInformation(
+                tools_called=False,
+                tool_calls=[],
+                content=model_output,
+            )
+
+        self.prev_tool_call_arr = [
+            {"name": call.function.name, "arguments": call.function.arguments}
+            for call in tool_calls
+        ]
+        start = model_output.find(self.tool_call_start_token)
+        return ExtractedToolCallInformation(
+            tools_called=True,
+            tool_calls=tool_calls,
+            content=model_output[:start] if start > 0 else None,
+        )
+
+    def extract_tool_calls_streaming(
+        self,
+        previous_text: str,
+        current_text: str,
+        delta_text: str,
+        previous_token_ids: Sequence[int],
+        current_token_ids: Sequence[int],
+        delta_token_ids: Sequence[int],
+        request: ChatCompletionRequest,
+    ) -> DeltaMessage | None:
+        del previous_token_ids, current_token_ids, delta_token_ids
+
+        if not previous_text:
+            self.current_tool_index = 0
+            self.emitted_content_len = 0
+            self.prev_tool_call_arr.clear()
+            self.streamed_args_for_tool.clear()
+
+        start_idx = current_text.find(self.tool_call_start_token)
+        if start_idx < 0:
+            safe_end = len(current_text) - self._partial_tool_start_suffix_len(
+                current_text
+            )
+            if safe_end <= self.emitted_content_len:
+                return None
+            content = current_text[self.emitted_content_len : safe_end]
+            self.emitted_content_len = safe_end
+            return DeltaMessage(content=content) if content else None
+
+        content_before = None
+        previous_start_idx = previous_text.find(self.tool_call_start_token)
+        if previous_start_idx < 0:
+            before = current_text[self.emitted_content_len : start_idx]
+            self.emitted_content_len = start_idx
+            content_before = before if before else None
+
+        delta_tool_calls = self._extract_delta_tool_calls(current_text, request)
+        if content_before or delta_tool_calls:
+            return DeltaMessage(
+                content=content_before,
+                tool_calls=delta_tool_calls,
+            )
+
+        return None

@@ -137,6 +137,74 @@ def register_platform() -> str:
     os.environ.setdefault(STARTUP_PATCH_ENV, "1")
     _load_import_compat_patch()
 
+    # Register the out-of-tree RWKV7 HuggingFace config with transformers as
+    # early as possible.  ModelConfig parses config.json before general
+    # plugins are loaded; without this AutoConfig would treat the checkpoint's
+    # configuration_rwkv7.py as remote code and require --trust-remote-code.
+    try:
+        from transformers import AutoConfig
+
+        from vllm_iluvatar.models.rwkv7.configuration_rwkv7 import RWKV7Config
+
+        AutoConfig.register("rwkv7", RWKV7Config, exist_ok=True)
+    except Exception:
+        # Config registration is best-effort at platform activation; the
+        # general plugin installs it into vLLM's registry as well.
+        pass
+
+    # CoreX torch 2.13 does not expose ``get_allocator_backend`` on
+    # torch.cuda.memory, while vLLM 0.31's Worker._scoped_allocator_max_split
+    # queries it during model loading.  Report a non-native backend so vLLM
+    # skips the CUDA allocator-settings path instead of raising AttributeError.
+    try:
+        import torch as _torch
+
+        _memory = getattr(getattr(_torch, "cuda", None), "memory", None)
+        if _memory is not None and not hasattr(
+            _memory, "get_allocator_backend"
+        ):
+            _memory.get_allocator_backend = lambda: "iluvatar"
+    except Exception:
+        pass
+
+    # vLLM 0.31 tracks the current stream in a Python TLS cache by patching
+    # ``torch.cuda.set_stream``.  torch_iluvatar's ``torch.cuda.stream`` context
+    # switches streams inside the runtime without calling that Python setter,
+    # so vLLM sees the default stream and rejects CUDA-graph capture.  Mirror
+    # every CoreX stream context into vLLM's tracked setter.
+    try:
+        import torch as _torch
+
+        if not getattr(_torch.cuda, "_ilu_stream_tracking_installed", False):
+            _orig_stream_ctx = _torch.cuda.stream
+
+            def _ilu_stream_ctx(stream):
+                class _Ctx:
+                    def __enter__(self_inner):
+                        target = (
+                            stream
+                            if stream is not None
+                            else _torch.cuda.default_stream()
+                        )
+                        self_inner._prev = _torch.cuda.current_stream()
+                        self_inner._ctx = _orig_stream_ctx(target)
+                        result = self_inner._ctx.__enter__()
+                        _torch.cuda.set_stream(target)
+                        return result
+
+                    def __exit__(self_inner, exc_type, exc, tb):
+                        try:
+                            return self_inner._ctx.__exit__(exc_type, exc, tb)
+                        finally:
+                            _torch.cuda.set_stream(self_inner._prev)
+
+                return _Ctx()
+
+            _torch.cuda.stream = _ilu_stream_ctx
+            _torch.cuda._ilu_stream_tracking_installed = True
+    except Exception:
+        pass
+
     # Inject Iluvatar env defaults + canonical/legacy readers (needs vllm.envs,
     # so it is done here rather than at .pth-time startup).
     from vllm_iluvatar.envs import apply as _apply_ilu_envs
